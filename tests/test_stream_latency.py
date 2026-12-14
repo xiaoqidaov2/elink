@@ -74,7 +74,92 @@ class WindowsCaptureFallbackTests(unittest.TestCase):
         frame = bytes(range(16))
         with patch.object(source, "_read", side_effect=[frame, None]):
             self.assertEqual(source.read().data, frame)
+            self.assertFalse(source.reused)
             self.assertEqual(source.read().data, frame)
+            self.assertTrue(source.reused)
+
+    def test_dxgi_reuses_composite_only_until_cursor_changes(self):
+        from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
+        from backend.media.video.cursor.capture import CursorState
+        from backend.media.video.cursor.overlay import CursorOverlay
+
+        desktop = DesktopCapture(CaptureConfig(backend='dxgi'))
+        desktop.backend = 'dxgi'
+        desktop._source = Mock(reused=True, wait_ms=.1, copy_ms=0)
+        desktop._source.read.side_effect = lambda: Frame(bytes(16), width=2, height=2)
+        desktop.cursor = Mock()
+        pointer = CursorState(0, 0, 1, 1, image=b'\xff' * 4)
+        desktop.cursor.read.side_effect = [pointer, pointer, CursorState(1, 0, 1, 1, image=pointer.image)]
+        with patch.object(CursorOverlay, 'composite', autospec=True, side_effect=CursorOverlay.composite) as draw:
+            first = desktop.read()
+            again = desktop.read()
+            moved = desktop.read()
+        self.assertIsNot(first, again)
+        self.assertIs(first.data, again.data)
+        self.assertNotEqual(first.data, moved.data)
+        self.assertEqual(draw.call_count, 2)
+        desktop.reconfigure(1920, 1080, 120)
+        desktop._source.close.assert_not_called()
+        self.assertEqual(desktop.config.fps, 120)
+
+    def test_pointer_only_notification_releases_dxgi_frame_without_copy(self):
+        from backend.media.video.capture.windows import dxgi_capture as dxgi
+        source = dxgi.DxgiCapture(None)
+        source._last = bytes(16)
+        with patch.object(dxgi, '_call', return_value=0) as call, patch.object(dxgi, '_query') as query:
+            self.assertIsNone(source._read(0))
+        query.assert_not_called()
+        self.assertEqual([entry.args[1] for entry in call.call_args_list], [8, 14])
+        self.assertEqual(source.copy_ms, 0)
+
+
+class VideoBudgetTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stale_frame_skipped_before_conversion_and_pts_preserved(self):
+        from backend.transport.webrtc.media_track import DesktopTrack
+        track = DesktopTrack.__new__(DesktopTrack)
+        track._closed, track._lock = threading.Event(), threading.Lock()
+        track.ready = asyncio.Event()
+        track._latest = old = Mock()
+        track._captured_at, track._max_age = time.perf_counter() - 1, .1
+        track.stale_frames, track.origin_pts = 0, 9000
+        track.ready.set()
+        receive = asyncio.create_task(track.recv())
+        await asyncio.sleep(0)
+        old.with_data.assert_not_called()
+        self.assertEqual(track.stale_frames, 1)
+        track._latest = Frame(data=bytes(16), width=2, height=2, pts=13500)
+        track._captured_at = time.perf_counter()
+        track.ready.set()
+        self.assertEqual((await asyncio.wait_for(receive, 1)).pts, 4500)
+
+    async def test_pacer_measures_video_only_and_resets_window(self):
+        from backend.qos.pacing import RtpPacer
+        pacer = RtpPacer(10000000, 60)
+        packet = bytes([128, 224]) + bytes(10)
+        await pacer.send(packet, AsyncMock(), retransmit=True)
+        self.assertEqual(pacer.take_wait_ms(), 0)
+        start = time.perf_counter() + 1
+        with patch('backend.qos.pacing.time.perf_counter', side_effect=[start, start + .080]):
+            await pacer.send(packet, AsyncMock())
+        self.assertAlmostEqual(pacer.take_wait_ms(), 80)
+        self.assertEqual(pacer.take_wait_ms(), 0)
+
+    def test_nvenc_rate_changes_coalesce_but_explicit_refresh_is_immediate(self):
+        from backend.media.video.codec.inprocess import InprocessEncoder
+        cfg = VideoEncodeConfig(encoder='h264_nvenc', bitrate_kbps=10000, on_demand_keyframes=True)
+        encoder = InprocessEncoder(StreamInfo(width=16, height=16), cfg)
+        context = Mock(is_open=True, pix_fmt='yuv420p', bit_rate=10000000)
+        context.encode.return_value = []
+        encoder._context = context
+        frame = Frame(data=bytes(1024), width=16, height=16)
+        with patch('backend.media.video.codec.inprocess.time.monotonic', side_effect=[1, 2, 4, 5, 6]):
+            for target, expected in [(10000, 10000), (6000, 10000), (5000, 5000), (3000, 5000)]:
+                encoder.target_bitrate = target * 1000
+                encoder.encode(frame)
+                self.assertEqual(context.bit_rate, expected * 1000)
+            encoder.force_keyframe = True
+            encoder.encode(frame)
+            self.assertEqual(context.bit_rate, 3000000)
 
 
 class RtcRecoveryTests(unittest.IsolatedAsyncioTestCase):

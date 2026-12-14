@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes as ct
+import time
 from ctypes import wintypes as wt
 from uuid import UUID
 
@@ -153,6 +154,9 @@ class DxgiCapture:
         self._device, self._context, self._duplication, self._staging = (_PTR() for _ in range(4))
         self._last = None
         self._first_pending = False
+        self.reused = False
+        self.wait_ms = self.copy_ms = 0.0
+        self.adapter_name = None
 
     def open(self):
         try:
@@ -166,6 +170,9 @@ class DxgiCapture:
             raise
 
     def _open_output(self, adapter, output, desc, _device_index, _output_index):
+        device = _AdapterDesc()
+        if _call(adapter, 10, _HR, (ct.POINTER(_AdapterDesc),), ct.byref(device)) >= 0:
+            self.adapter_name = device.name
         create = ct.WinDLL("d3d11").D3D11CreateDevice
         create.restype = _HR
         create.argtypes = (_PTR, wt.UINT, wt.HMODULE, wt.UINT, _PTR, wt.UINT,
@@ -186,12 +193,19 @@ class DxgiCapture:
 
     def _read(self, timeout_ms):
         info, resource = _FrameInfo(), _PTR()
+        started = time.perf_counter()
         result = _call(self._duplication, 8, _HR, (wt.UINT, ct.POINTER(_FrameInfo), _OUT),
                        timeout_ms, ct.byref(info), ct.byref(resource))
+        acquired = time.perf_counter()
+        self.wait_ms = (acquired - started) * 1000
+        self.copy_ms = 0.0
         if result & 0xffffffff == _WAIT_TIMEOUT:
             return None
         _check(result, "AcquireNextFrame")
         try:
+            # Pointer-only notifications do not change the desktop texture.
+            if not info.present_time and self._last is not None:
+                return None
             texture = _query(resource, "6f15aaf2-d208-4e89-9ab4-489535d34f9c")
             try:
                 if not self._staging:
@@ -204,7 +218,9 @@ class DxgiCapture:
                 _call(self._context, 47, None, (_PTR, _PTR), self._staging, texture)
             finally:
                 _release(texture)
-            return self._read_staging()
+            data = self._read_staging()
+            self.copy_ms = (time.perf_counter() - acquired) * 1000
+            return data
         finally:
             _release(resource)
             _call(self._duplication, 14, _HR)
@@ -217,6 +233,9 @@ class DxgiCapture:
                                              ct.POINTER(_MappedResource)),
                      self._staging, 0, 1, 0, ct.byref(mapped)), "Map")
         try:
+            if not self._rotation and not self.offset[0] and mapped.row_pitch == self.width * 4:
+                return ct.string_at(mapped.data + self.offset[1] * mapped.row_pitch,
+                                    self.height * mapped.row_pitch)
             pixels = np.ndarray(
                 (self._surface_height, self._surface_width, 4), dtype=np.uint8,
                 buffer=(ct.c_ubyte * (self._surface_height * mapped.row_pitch)).from_address(mapped.data),
@@ -231,8 +250,10 @@ class DxgiCapture:
     def read(self):
         if self._first_pending:
             self._first_pending = False
+            self.reused = False
         else:
             data = self._read(0)
+            self.reused = data is None
             if data is not None:
                 self._last = data
         return Frame(data=self._last, width=self.width, height=self.height)

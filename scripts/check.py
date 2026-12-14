@@ -22,6 +22,8 @@ SUITES = (
     "tests/test_desktop_settings.py",
     "tests/test_remote_input.py",
     "tests/test_stream_latency.py",
+    "tests/test_stream_throughput.py",
+    "tests/test_resource_adaptation.py",
     "tests/test_codec_selection.py",
     "tests/test_error_report.py",
     "tests/test_packaging.py",

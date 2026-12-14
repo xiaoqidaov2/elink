@@ -170,6 +170,7 @@ class RtcSession:
         from aiortc import RTCConfiguration, RTCPeerConnection
         from backend.control_channel.datachannel import RtcControlChannel
         self.service, self.config, self.settings = service, config, settings
+        self.metrics = service._video_metrics
         self.renderer = renderer
         self.loop = asyncio.get_running_loop()
         self.pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
@@ -181,8 +182,13 @@ class RtcSession:
         self._loss = {}
         self._last_stats = time.monotonic()
         self._last_bytes = self._last_frames = 0
+        self._last_payload = 0
         self._connected = False
         self._closing = False
+        self._update_lock = asyncio.Lock()
+        self._adjusting = False
+        self._feedback_stamp = self._feedback_at = None
+        self._last_captured = 0
         self.pc.on("datachannel", self.control.attach)
         self.pc.on("track", self._track)
         self.pc.on("connectionstatechange", self._state)
@@ -297,6 +303,8 @@ class RtcSession:
     def _track(self, track):
         from backend.transport.webrtc.media_track import LatestQueue
         track._queue = LatestQueue(maxsize=1 if track.kind == "video" else 3)
+        if track.kind == 'video':
+            track._queue.metrics = self.metrics
         self._task(self._consume(track))
 
     async def _consume(self, track):
@@ -319,7 +327,9 @@ class RtcSession:
             while not self.service._stop.is_set():
                 image = await track.recv()
                 if track.kind == "video":
-                    self.renderer.render(Frame.from_av(image, native=True))
+                    frame = Frame.from_av(image, native=True)
+                    self.metrics.record('delivered', frame.pts)
+                    self.renderer.render(frame)
                 else:
                     for audio in resampler.resample(image):
                         output.write_samples(audio.to_ndarray().T.copy())
@@ -381,17 +391,23 @@ class RtcSession:
         self.service._control = self.control
         if host:
             from backend.input_injection.session import InputSession
+            from backend.qos.congestion_control import VideoAdaptation
+            from backend.qos.stats import HostResources
+            self._resources = HostResources()
+            self._resource_read = None
+            self._effective_fps = self.settings.fps
+            self._adaptation = VideoAdaptation(self.settings.fps, self.settings.bitrate_kbps)
             self.service._input_session = InputSession(self.service._inject_remote_input)
             self.control.on_message(lambda event: self.service._on_remote_input(event, self.settings))
             capture = build_capture(self.config)
             self.service._pipeline.capture = capture
-            video = DesktopTrack(capture, self.fail)
+            video = DesktopTrack(capture, self.fail, self.metrics)
             self.tracks.append(video)
             self.encoder = registry.create_encoder(codec, self.settings.encoder, stream, self.config.encode)
             if not isinstance(self.encoder, InprocessEncoder):
                 raise NetworkError("WebRTC 编码器需要可用的进程内实现")
             sender = self.pc.addTrack(video)
-            sender._RTCRtpSender__encoder = SelectedEncoder(self.encoder, stats, self.fail)
+            sender._RTCRtpSender__encoder = SelectedEncoder(self.encoder, stats, self.fail, video)
             self._encode_ahead = EncodeAhead(sender)
             self.tracks.append(LoopbackTrack(
                 lambda exc: self.service.log.emit(f"系统声音采集不可用：{exc}", "warn")))
@@ -404,8 +420,9 @@ class RtcSession:
             self.pc.addTransceiver("audio", direction="recvonly")
             self.adapter = registry.create_decoder(codec, self.settings.decoder, stream, self.config.encode)
             self.adapter.output_callback = None
-            self._receiver_cleanup = tune_receiver(transceiver.receiver, self.adapter, self.fail, stats)
+            self._receiver_cleanup = tune_receiver(transceiver.receiver, self.adapter, self.fail, stats, self.metrics)
             self.adapter = self._receiver_cleanup.decoder
+            self.renderer.metrics = self.metrics
             self.renderer.open()
             if hasattr(self.renderer, "prepare_ms"):
                 stats.extra["display_prepare_ms"] = self.renderer.prepare_ms
@@ -420,7 +437,7 @@ class RtcSession:
             self.settings.encoder if host else self.settings.decoder)
         if host:
             stats.extra["capture_ms"] = video.capture_ms
-        install_rtp_pacer(self.pc, self.config.encode.bitrate_kbps * 1000, self.config.capture.fps)
+        install_rtp_pacer(self.pc, self.config.encode.bitrate_kbps * 1000, self.config.capture.fps, self.metrics)
         for transport in {t.sender.transport for t in self.pc.getTransceivers()}:
             original = transport._send_rtp
 
@@ -451,10 +468,21 @@ class RtcSession:
             self.service.rtc_signal.emit({"type": "answer", "sdp": self.pc.localDescription.sdp})
 
     async def reconfigure(self, picture, selection):
+        from dataclasses import replace
+        from backend.qos.congestion_control import VideoAdaptation
+        async with self._update_lock:
+            await self._apply_picture(picture, selection)
+            self.settings = replace(self.settings, **picture, encoder=selection["encoder"])
+            self.service._host_live = self.settings
+            self._adaptation = VideoAdaptation(self.settings.fps, self.settings.bitrate_kbps)
+            self.service.stats.extra.pop("adaptation_reason", None)
+
+    async def _apply_picture(self, picture, selection):
         import asyncio
         from dataclasses import replace
         from backend.qos.pacing import install_rtp_pacer
-        previous = {key: getattr(self.settings, key) for key in ("width", "height", "fps", "bitrate_kbps")}
+        previous = dict(width=self.encoder.stream.width, height=self.encoder.stream.height,
+                        fps=self._effective_fps, bitrate_kbps=self.config.encode.bitrate_kbps)
         track = next(t for t in self.tracks if t.kind == "video")
         capture_changed = any(picture[k] != previous[k] for k in ("width", "height", "fps"))
         async with self._encode_ahead.ordered_update():
@@ -472,13 +500,70 @@ class RtcSession:
                     await asyncio.wrap_future(track.request_update(previous))
                 raise
         self.config.encode = config
-        self.settings = replace(self.settings, **picture, encoder=selection["encoder"])
-        self.service._host_live = self.settings
+        self._effective_fps = picture["fps"]
         self.service._pipeline.stream = stream
         self.service._pipeline.stats.extra["encoder"] = selection["encoder"]
-        if hasattr(self, "_congestion"):
-            del self._congestion
         install_rtp_pacer(self.pc, picture["bitrate_kbps"] * 1000, picture["fps"])
+
+    async def _adjust_video(self, controller, fps, kbps, reason):
+        try:
+            async with self._update_lock:
+                if controller is not self._adaptation or self._closing or self.service._stop.is_set():
+                    return
+                picture = dict(width=self.encoder.stream.width, height=self.encoder.stream.height,
+                               fps=fps, bitrate_kbps=kbps)
+                await self._apply_picture(picture, {"encoder": self.settings.encoder})
+                self.service.stats.extra["adaptation_reason"] = reason
+                logger.info("WebRTC video %s: %s fps, %s kbps", reason, fps, kbps)
+        except Exception:
+            self.service.stats.extra["adaptation_reason"] = reason + "-failed"
+            logger.warning("WebRTC video update failed: %s, %s fps, %s kbps", reason, fps, kbps,
+                           exc_info=True)
+        finally:
+            self._adjusting = False
+
+    def _sample_video(self, now, feedback, stats, pipeline):
+        from backend.qos.stats import QualitySample
+
+        video = next(t for t in self.tracks if t.kind == "video")
+        captured = video.frames
+        def recent_mean(values, count):
+            recent = list(values.copy())[-min(count, 240):] if values and count > 0 else []
+            return sum(recent) / len(recent) if recent else None
+
+        # Never count repeated getStats snapshots as new RTCP reports.
+        if feedback is not None and feedback.timestamp != self._feedback_stamp:
+            self._feedback_stamp, self._feedback_at = feedback.timestamp, now
+            if feedback.roundTripTime is not None:
+                stats.extra.update(rtt_ms=feedback.roundTripTime * 1000, rtt_sampled_at=now)
+        pacers = {getattr(t.sender.transport, "_elink_pacer", None) for t in self.pc.getTransceivers()}
+        resources = {}
+        if self._resource_read is not None and self._resource_read.done():
+            resources = self._resource_read.result()
+            self._resource_read = None
+        if self._resource_read is None:
+            self._resource_read = self.loop.run_in_executor(None, self._resources.sample)
+        sample = QualitySample(
+            timestamp=now, actual_fps=stats.fps, bitrate_kbps=stats.bitrate_kbps,
+            feedback_age=now - self._feedback_at if self._feedback_at is not None else None,
+            loss_rate=feedback.fractionLost / 256 if feedback else 0,
+            jitter_ms=feedback.jitter / 90 if feedback else 0,
+            rtt_ms=(feedback.roundTripTime or 0) * 1000 if feedback else 0,
+            capture_ms=recent_mean(video.capture_ms, captured - self._last_captured),
+            encode_ms=recent_mean(pipeline.extra.get("encode_ms"), pipeline.frames_encoded - self._last_frames),
+            send_wait_ms=max((p.take_wait_ms() for p in pacers if p), default=0),
+            **resources)
+        self._last_captured = captured
+        controller = self._adaptation
+        stats.extra.update(video_load=vars(sample), stale_frames=video.stale_frames,
+                           requested_fps=controller.target_fps, requested_kbps=controller.target_kbps,
+                           effective_fps=self._effective_fps, effective_kbps=self.config.encode.bitrate_kbps)
+        if self._adjusting or self._update_lock.locked() or not self._connected:
+            return
+        change = controller.decide(sample, self._effective_fps, self.config.encode.bitrate_kbps)
+        if change:
+            self._adjusting = True
+            self._task(self._adjust_video(controller, *change))
 
     async def run(self):
         import asyncio
@@ -515,15 +600,17 @@ class RtcSession:
             await self.close()
 
     async def sample_stats(self):
-        from backend.qos.congestion_control import CongestionController
-        from backend.qos.stats import QualitySample
         from backend.control_channel.protocol import ControlCommand
         stats = self.service.stats
         extra = stats.extra
         extra.pop("packet_loss_percent", None)
         report = await self.pc.getStats()
         network_bytes = 0
+        payload_bytes = 0
+        feedback = None
         for item in report.values():
+            if item.type == 'outbound-rtp' and item.kind == 'video':
+                payload_bytes += item.bytesSent
             if item.type == "transport":
                 network_bytes += item.bytesSent if self.service.mode == "host" else item.bytesReceived
             if item.type in {"inbound-rtp", "remote-inbound-rtp"} and item.kind == "video":
@@ -534,21 +621,7 @@ class RtcSession:
                     extra["packet_loss_percent"] = min(100, loss * 100)
                 self._loss[item.id] = (total, item.packetsLost)
                 if item.type == "remote-inbound-rtp":
-                    if item.roundTripTime is not None:
-                        extra.update(rtt_ms=item.roundTripTime * 1000, rtt_sampled_at=time.monotonic())
-                    if not hasattr(self, "_congestion"):
-                        limit = self.config.encode.bitrate_kbps
-                        self._congestion = CongestionController(initial_kbps=limit, max_kbps=limit)
-                    self._congestion.on_sample(QualitySample(
-                        loss_rate=item.fractionLost / 256, rtt_ms=(item.roundTripTime or 0) * 1000,
-                        jitter_ms=item.jitter / 90))
-                    rate = round(self._congestion.state.target_kbps * 1000)
-                    if self.encoder:
-                        self.encoder.target_bitrate = rate
-                    for transceiver in self.pc.getTransceivers():
-                        budget = getattr(transceiver.sender.transport, "_elink_pacer", None)
-                        if budget:
-                            budget.rate = rate * 1.08
+                    feedback = item
         now = time.monotonic()
         interval = now - self._last_stats
         pipeline_stats = self.service._pipeline.stats
@@ -559,6 +632,26 @@ class RtcSession:
         stats.bytes_out = network_bytes
         stats.frames_out = frames
         stats.elapsed_s = now - self.service._started_at
+        if host:
+            self._sample_video(now, feedback, stats, pipeline_stats)
+        window = self.metrics.snapshot(interval)
+        window['transport_kbps'] = round(stats.bitrate_kbps, 2)
+        window['loss_percent'] = extra.get('packet_loss_percent')
+        if host:
+            capture = self.service._pipeline.capture
+            window['counts']['payload_bytes'] = max(0, payload_bytes - self._last_payload)
+            self._last_payload = payload_bytes
+            window.update(requested_fps=extra['requested_fps'], requested_kbps=extra['requested_kbps'],
+                          effective_fps=self._effective_fps, effective_kbps=extra['effective_kbps'],
+                          adapted=(self._effective_fps != extra['requested_fps'] or
+                                   extra['effective_kbps'] != extra['requested_kbps']),
+                          last_action=extra.get('adaptation_reason'),
+                          capture_backend=getattr(capture, 'backend', None),
+                          capture_adapter=getattr(getattr(capture, '_source', None), 'adapter_name', None),
+                          encoder=self.encoder.name, encoder_target_bps=self.encoder.target_bitrate,
+                          encoder_context_bps=self.encoder.applied_bps,
+                          payload_kbps=round(window['counts']['payload_bytes'] * 8 / interval / 1000, 2))
+        extra['video_window'] = window
         self._last_frames, self._last_bytes, self._last_stats = frames, network_bytes, now
         extra.update(sampled_at=now, codec=self.config.encode.codec, **pipeline_stats.extra)
         if self.adapter and hasattr(self.adapter, "decode_ms") and self.adapter.decode_ms:
@@ -570,6 +663,9 @@ class RtcSession:
             self.control.send_command(ControlCommand("host_stats", {
                 "encoder": self.settings.encoder,
                 "rtt_ms": extra.get("rtt_ms"),
+                "video": {k: window[k] for k in ('requested_fps', 'requested_kbps', 'effective_fps',
+                                                  'effective_kbps', 'adapted', 'last_action', 'fps',
+                                                  'payload_kbps', 'transport_kbps', 'last_pts')},
             }))
         self.service.stats_changed.emit(stats)
 

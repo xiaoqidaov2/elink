@@ -123,6 +123,10 @@ class InprocessEncoder(BaseEncoder):
         self._replacement = replacement
         self.force_keyframe = False
         self.target_bitrate = config.bitrate_kbps * 1000
+        self._last_refresh = None
+        self._reformatter = av.video.reformatter.VideoReformatter()
+        self.convert_ms = self.codec_ms = None
+        self.applied_bps = None
         self._updates = queue.Queue(maxsize=1)
 
     def request_update(self, stream, config):
@@ -228,6 +232,9 @@ class InprocessEncoder(BaseEncoder):
                     self._amf_adapter, self._delegate = replacement._amf_adapter, replacement._delegate
                     self.config, self.stream, self.name = config, stream, config.encoder
                     self.target_bitrate = config.bitrate_kbps * 1000
+                    self.convert_ms, self.codec_ms = replacement.convert_ms, replacement.codec_ms
+                    self.applied_bps = replacement.applied_bps
+                    self._last_refresh = time.monotonic()
                     self.force_keyframe = False
                     self._opened = True
                     future.set_result(None)
@@ -237,8 +244,10 @@ class InprocessEncoder(BaseEncoder):
             self._delegate.target_bitrate = self.target_bitrate
             self.force_keyframe = False
             return self._delegate.encode(frame)
-        image = frame.to_av().reformat(width=self.stream.width, height=self.stream.height,
-                                       format=self._context.pix_fmt)
+        started = time.perf_counter()
+        image = self._reformatter.reformat(frame.to_av(), width=self.stream.width,
+                                           height=self.stream.height, format=self._context.pix_fmt)
+        self.convert_ms = (time.perf_counter() - started) * 1000
         if int(image.colorspace) in (1, 5, 6):
             self._context.colorspace = image.colorspace
         if int(image.color_range) in (1, 2):
@@ -246,15 +255,31 @@ class InprocessEncoder(BaseEncoder):
         if not self._context.is_open:
             self._context.open()
         requested = self.force_keyframe
+        rate = min(self.config.bitrate_kbps * 1000, self.target_bitrate)
+        on_demand_nvenc = self.config.on_demand_keyframes and self.name.endswith("_nvenc")
+        if on_demand_nvenc:
+            # Coalesce changing receiver estimates; never delay an explicit PLI.
+            now = time.monotonic()
+            current = self._context.bit_rate
+            if self._last_refresh is None:
+                self._last_refresh = now
+            elif current and abs(current - rate) >= current * .2 and now - self._last_refresh >= 3:
+                requested = True
+            if requested:
+                self._last_refresh = now
         if requested:
             image.pict_type = av.video.frame.PictureType.I
             self.force_keyframe = False
         else:
             image.pict_type = av.video.frame.PictureType.NONE
         # NVENC reconfigures bitrate by forcing an IDR; combine it with a requested refresh.
-        if requested or not (self.config.on_demand_keyframes and self.name.endswith("_nvenc")):
-            self._context.bit_rate = min(self.config.bitrate_kbps * 1000, self.target_bitrate)
-        return self._packets(self._context.encode(image))
+        if requested or not on_demand_nvenc:
+            self._context.bit_rate = rate
+        self.applied_bps = self._context.bit_rate
+        started = time.perf_counter()
+        packets = self._context.encode(image)
+        self.codec_ms = (time.perf_counter() - started) * 1000
+        return self._packets(packets)
 
     def _packets(self, packets):
         from backend.media.packet import Packet

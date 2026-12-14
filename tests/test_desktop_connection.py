@@ -809,7 +809,89 @@ class LiveConnectionTests(unittest.TestCase):
         self.assertFalse(self.errors)
 
 
+class AdaptiveConnectionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import asyncio
+        from types import SimpleNamespace
+        from backend.qos.congestion_control import VideoAdaptation
+        from backend.transport.webrtc.peer_connection import RtcSession
+
+        self.rtc = RtcSession.__new__(RtcSession)
+        self.rtc._update_lock = asyncio.Lock()
+        self.rtc._closing = False
+        self.rtc._adaptation = VideoAdaptation(60, 10000)
+        self.rtc.settings = HostSettings(fps=60, bitrate_kbps=10000)
+        self.rtc.encoder = SimpleNamespace(stream=SimpleNamespace(width=1920, height=1080))
+        self.rtc.service = SimpleNamespace(_stop=threading.Event(), _host_live=self.rtc.settings,
+                                           stats=SimpleNamespace(extra={}))
+
+    async def test_manual_picture_replaces_previous_recovery_and_reconnect_starts_clean(self):
+        from unittest.mock import AsyncMock
+        rtc = self.rtc
+        rtc._apply_picture = AsyncMock()
+        old = rtc._adaptation
+        await rtc._adjust_video(old, 45, 8000, 'resource')
+        self.assertEqual((rtc.service._host_live.fps, rtc.service._host_live.bitrate_kbps), (60, 10000))
+        await rtc.reconfigure(dict(width=1920, height=1080, fps=30, bitrate_kbps=4000),
+                              {'encoder': 'libx264'})
+        await rtc._adjust_video(old, 60, 10000, 'recover')
+        self.assertEqual(rtc._apply_picture.await_count, 2)
+        self.assertEqual((rtc._adaptation.target_fps, rtc._adaptation.target_kbps), (30, 4000))
+        self.assertNotIn('adaptation_reason', rtc.service.stats.extra)
+        rtc.service._stop.set()
+        await rtc._adjust_video(rtc._adaptation, 20, 3000, 'network')
+        self.assertEqual(rtc._apply_picture.await_count, 2)
+
+    async def test_failed_downshift_rolls_back_capture_without_stopping_control(self):
+        from contextlib import nullcontext
+        from concurrent.futures import Future
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from backend.config.schema import VideoEncodeConfig
+        from backend.media.stream import StreamInfo
+        rtc = self.rtc
+        rtc._effective_fps = 60
+        rtc.config = SimpleNamespace(encode=VideoEncodeConfig(bitrate_kbps=10000))
+        rtc._encode_ahead = SimpleNamespace(ordered_update=nullcontext)
+        success, failure = Future(), Future()
+        success.set_result(None)
+        failure.set_exception(RuntimeError('encoder refused new settings'))
+        rtc.encoder.stream = StreamInfo(width=1920, height=1080, framerate=60)
+        rtc.encoder.request_update = Mock(return_value=failure)
+        video = SimpleNamespace(kind='video', request_update=Mock(return_value=success))
+        rtc.tracks = [video]
+        await rtc._adjust_video(rtc._adaptation, 45, 8000, 'resource')
+        self.assertEqual([call.args[0]['fps'] for call in video.request_update.call_args_list], [45, 60])
+        self.assertEqual((rtc._effective_fps, rtc.config.encode.bitrate_kbps), (60, 10000))
+        self.assertFalse(rtc.service._stop.is_set())
+        self.assertEqual(rtc.service.stats.extra['adaptation_reason'], 'resource-failed')
+
+
 class MediaIntegrationTests(unittest.TestCase):
+    def test_live_pressure_keeps_cursor_and_manual_update_on_same_connection(self):
+        from dataclasses import replace
+        from backend.qos.congestion_control import VideoAdaptation
+        from scripts.benchmark_remote import run
+
+        decide = VideoAdaptation.decide
+        applied = []
+
+        def pressure(controller, sample, fps, kbps):
+            applied.append((fps, kbps))
+            return decide(controller, replace(sample, available_mb=500, encode_ms=70), fps, kbps)
+
+        with patch.object(VideoAdaptation, 'decide', pressure):
+            result = run(seconds=3.6, width=320, height=240, fps=60, bitrate=4, synthetic=True,
+                         warmup=0, display='cpu', decoder='h264', updates=[(320, 240, 30)])
+        self.assertFalse(result['errors'])
+        self.assertIn((45, 3200), applied)
+        self.assertGreater(result['cursor']['pts'], 90000 * 2)
+        change, = result['updates']
+        self.assertTrue(change['control_preserved'] and change['transport_preserved'])
+        self.assertEqual(change['applied']['fps'], 30)
+        self.assertTrue(change['pts_monotonic'])
+        self.assertTrue(result['closed_cleanly'] and result['workers_stopped'])
+
     def test_webrtc_handshake_reports_transport_state(self):
         from scripts.benchmark_remote import run
 

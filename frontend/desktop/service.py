@@ -47,6 +47,7 @@ from backend.media.video.codec.probe import probe_video_codecs, public_capabilit
 from backend.media.video.filter.pixel_format import BaseVideoFilter
 from backend.media.video.filter.scaler import Scaler
 from backend.logging.logger import get_logger
+from backend.qos.stats import VideoMetrics
 
 from .paths import resource_dir
 from .error_report import error_details, remember, save_error
@@ -153,6 +154,7 @@ class _QtRenderer:
         self._closed = False
         self._worker = None
         self.prepare_ms = deque(maxlen=4096)
+        self.metrics = None
 
     def open(self) -> None:
         self._worker = threading.Thread(target=self._loop, name="preview-prepare", daemon=True)
@@ -162,7 +164,9 @@ class _QtRenderer:
         self.frames += 1
         with self._condition:
             if not self._closed:
-                self._pending = frame
+                if self.metrics and self._pending is not None:
+                    self.metrics.record(counts={'preview_replaced': 1})
+                self._pending = frame, time.perf_counter()
                 self._condition.notify()
         return True
 
@@ -172,8 +176,10 @@ class _QtRenderer:
                 self._condition.wait_for(lambda: self._closed or self._pending is not None)
                 if self._closed:
                     return
-                frame, self._pending = self._pending, None
+                (frame, queued), self._pending = self._pending, None
             started = time.perf_counter()
+            if self.metrics:
+                self.metrics.record(preview_queue_ms=(started - queued) * 1000)
             try:
                 self._emit(frame)
             except Exception:
@@ -294,6 +300,7 @@ class SessionService(QObject):
         self._latest_frame = None
         self._frame_notified = False
         self._presented = 0
+        self._video_metrics = VideoMetrics()
         self._frame_pending.connect(self._deliver_frame, Qt.ConnectionType.QueuedConnection)
         self.log.connect(lambda message, level: remember(f"{level}: {message}"))
         self.codec_capabilities: dict | None = None
@@ -381,6 +388,8 @@ class SessionService(QObject):
             with self._frame_lock:
                 if generation != self._frame_generation or self._stop.is_set():
                     return
+                if self._latest_frame is not None:
+                    self._video_metrics.record(counts={'ui_replaced': 1})
                 self._latest_frame = (frame, time.perf_counter())
                 if self._frame_notified:
                     return
@@ -397,10 +406,15 @@ class SessionService(QObject):
         if latest is not None:
             frame, entered = latest
             self._stats.extra["delivery_ms"] = (time.perf_counter() - entered) * 1000
+            self._video_metrics.record('submitted', frame.pts, ui_queue_ms=self._stats.extra['delivery_ms'])
             self.frame_ready.emit(frame)
 
     def frame_presented(self) -> None:
         self._presented += 1
+        paint = getattr(self.sender(), 'last_paint', None)
+        if paint is not None:
+            pts, elapsed, total = paint
+            self._video_metrics.record('drawn', pts, paint_ms=elapsed, submit_to_draw_ms=total)
 
     # ---- 查询 ----
     @property
@@ -527,6 +541,7 @@ class SessionService(QObject):
         self._stop.clear()
         self._clear_frames()
         self._presented = 0
+        self._video_metrics = VideoMetrics()
         self._stats = SessionStats()
         while not self._rtc_inbox.empty():
             self._rtc_inbox.get_nowait()
@@ -1058,6 +1073,8 @@ class SessionService(QObject):
                 self.cursor_changed.emit(message.args)
             elif message.name == "host_stats":
                 self._stats.extra["encoder"] = str(message.args.get("encoder", "--"))
+                if isinstance(message.args.get('video'), dict):
+                    self._stats.extra['host_video'] = message.args['video']
                 self._stats.extra["host_sampled_at"] = time.monotonic()
                 rtt = message.args.get("rtt_ms")
                 if isinstance(rtt, (int, float)) and rtt >= 0:

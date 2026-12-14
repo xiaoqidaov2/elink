@@ -43,12 +43,17 @@ class DesktopCapture:
         self._draw_mouse = False
         self._retry_at = 0.0
         self._gpu = None
+        self._last_cursor = None
+        self.dxgi_sample = None
 
     def reconfigure(self, width, height, fps):
         from dataclasses import replace
         previous = self.config
         previous_start = self._start
         self.config = replace(previous, width=width, height=height, fps=fps)
+        if self.backend == 'dxgi':
+            # DXGI reads the original output region; scaling happens in the encoder.
+            return
         try:
             self.open()
         except Exception:
@@ -116,6 +121,7 @@ class DesktopCapture:
     def read(self):
         import av
         import numpy as np
+        self.dxgi_sample = None
         try:
             if self.backend == "d3d11":
                 if self._draw_mouse != (self.cursor_mode != "local"):
@@ -135,6 +141,7 @@ class DesktopCapture:
                               height=pixels.shape[0], owner=pixels)
             elif self.backend == "dxgi":
                 frame = self._source.read()
+                self.dxgi_sample = (self._source.reused, self._source.wait_ms, self._source.copy_ms)
             else:
                 raise CaptureError("采集器未打开")
             if self.backend in {"dxcam", "dxgi"}:
@@ -146,8 +153,15 @@ class DesktopCapture:
                 state = self.cursor.read()
                 self.cursor_visible = state.visible
                 if not state.is_empty and self.cursor_mode != "local":
-                    region = self.config.clamped_region()
-                    frame = CursorOverlay(origin=region[:2] if region else (0, 0)).composite(frame, state)
+                    if (self.dxgi_sample and self.dxgi_sample[0] and self._last is not None
+                            and state == self._last_cursor):
+                        frame = self._last.with_data(self._last.data)
+                    else:
+                        region = self.config.clamped_region()
+                        frame = CursorOverlay(origin=region[:2] if region else (0, 0)).composite(frame, state)
+                    self._last_cursor = state
+                else:
+                    self._last_cursor = None
             frame.pts = self.timebase.ticks(time.perf_counter() - self._start)
             self.cursor_applied_mode = self.cursor_mode
             self._last = frame
@@ -163,13 +177,15 @@ class DesktopCapture:
                 finally:
                     self._start = start
             if self._last is not None:
-                return self._last
+                self.dxgi_sample = None
+                return self._last.with_data(self._last.data)
             raise
 
     def close(self):
         source, self._source = self._source, None
         self.backend = ""
         self._last = None
+        self._last_cursor = None
         if self._gpu is not None:
             self._gpu.close()
             self._gpu = None

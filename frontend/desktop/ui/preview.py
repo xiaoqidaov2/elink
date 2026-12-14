@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import sys
+import time
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
@@ -86,6 +87,8 @@ class PreviewWidget(QWidget):
         self.display_mode = "auto"
         self.actual_display_mode = None
         self._drawn_frame = None
+        self.last_paint = None
+        self._submitted_at = 0.0
 
     # ---- 数据 ----
     def set_display_mode(self, mode):
@@ -95,15 +98,20 @@ class PreviewWidget(QWidget):
         if self._native_frame is not None:
             self.set_frame(self._native_frame)
 
-    def frame_drawn(self, mode):
+    def frame_drawn(self, mode, started):
         self.actual_display_mode = mode
-        if self._native_frame is not self._drawn_frame:
+        if self._native_frame is not None and self._native_frame is not self._drawn_frame:
             self._drawn_frame = self._native_frame
+            now = time.perf_counter()
+            self.last_paint = (self._drawn_frame.pts, (now - started) * 1000,
+                               (now - self._submitted_at) * 1000)
             self.presented.emit()
 
     def set_frame(self, frame: Frame) -> None:
         if frame.width <= 0 or frame.height <= 0:
             return
+        if frame is not self._native_frame:
+            self._submitted_at = time.perf_counter()
         self._native_frame = frame
         if (frame.owner is not None and frame.pixel_format.value in {"nv12", "yuv420p"}
                 and self.display_mode != "cpu"
@@ -175,6 +183,7 @@ class PreviewWidget(QWidget):
         self._image = None
         self._native_frame = None
         self._drawn_frame = self.actual_display_mode = None
+        self.last_paint = None
         if self._surface:
             self._surface.frame = None
             self._surface.hide()
@@ -523,6 +532,7 @@ class PreviewWidget(QWidget):
         return QRect(left, top, width, height)
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        started = time.perf_counter()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.fillRect(self.rect(), QColor("#0B1220"))
@@ -547,7 +557,7 @@ class PreviewWidget(QWidget):
         painter.restore()
         if self._paint_pending:
             self._paint_pending = False
-            self.frame_drawn("cpu")
+            self.frame_drawn("cpu", started)
         self._paint_overlays(painter, target)
 
     def _paint_overlays(self, painter, target):

@@ -104,6 +104,67 @@ class CongestionController:
         self.allocator.reset()
 
 
+class VideoAdaptation:
+    """Host-only decisions at one-second intervals. The caller owns applied values."""
+
+    def __init__(self, fps: float, kbps: int):
+        self.target_fps, self.target_kbps = fps, kbps
+        self._network = self._resource = self._stable = 0
+        self._cooldown_until = 0.0
+        self._base_rtt = self._base_jitter = None
+
+    def decide(self, sample: QualitySample, fps: float, kbps: int):
+        period = 1000 / fps
+        low_memory = ((sample.available_mb is not None and sample.available_mb < 1536)
+                      or (sample.memory_load or 0) >= 92)
+        busy = low_memory or (sample.cpu_busy or 0) >= 90
+        slow = max(sample.capture_ms or 0, sample.encode_ms or 0) > period
+        behind = sample.actual_fps is not None and sample.actual_fps < fps * .85
+        resource = (busy and (slow or behind)) or (slow and behind)
+
+        fresh = sample.feedback_age == 0
+        stale = sample.feedback_age is not None and sample.feedback_age >= 4
+        congested = stale or sample.send_wait_ms > max(50, 2 * period)
+        if fresh:
+            if sample.rtt_ms > 0:
+                self._base_rtt = min(self._base_rtt or sample.rtt_ms, sample.rtt_ms)
+                congested |= sample.rtt_ms > max(150, self._base_rtt + 80)
+            if self._base_jitter is None:
+                self._base_jitter = sample.jitter_ms
+            congested |= sample.loss_rate > .03 or sample.jitter_ms > self._base_jitter + 30
+            self._base_jitter += .1 * (sample.jitter_ms - self._base_jitter)
+
+        self._resource = self._resource + 1 if resource else 0
+        if congested or fresh or stale:
+            self._network = self._network + 1 if congested else 0
+        if busy or congested or slow or behind or sample.feedback_age is None:
+            self._stable = 0
+        elif fresh and sample.actual_fps is not None:
+            self._stable += 1
+
+        if sample.timestamp < self._cooldown_until:
+            return None
+        new_fps, new_kbps = fps, kbps
+        if self._network >= 2 or self._resource >= 2:
+            reason = "resource" if self._resource >= 2 else "network"
+            if reason == "resource" or kbps < self.target_kbps or kbps <= 300:
+                new_fps = max(5, round(fps * .75))
+            new_kbps = max(300, round(kbps * (.65 if reason == "network" else .8)))
+        elif self._stable >= 6:
+            reason = "recover"
+            if fps < self.target_fps:
+                new_fps = min(self.target_fps, round(fps / .75))
+            else:
+                new_kbps = min(self.target_kbps, round(kbps * 1.25))
+        else:
+            return None
+        if (new_fps, new_kbps) == (fps, kbps):
+            return None
+        self._network = self._resource = self._stable = 0
+        self._cooldown_until = sample.timestamp + 3
+        return new_fps, new_kbps, reason
+
+
 class FixedRateController:
     """固定码率（调试/局域网用），保持与 ``CongestionController`` 相同的接口。"""
 

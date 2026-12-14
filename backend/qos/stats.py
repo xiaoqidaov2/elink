@@ -10,12 +10,52 @@
 
 from __future__ import annotations
 
+import ctypes
 import enum
+import sys
 import threading
 import time
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 
 from backend.metrics.stats import LatencyTracker, LossTracker, SlidingWindow
+
+
+class VideoMetrics:
+    """One local clock and sampling boundary for all threads of a video session."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._last = {}
+        self._counts = Counter()
+        self._samples = defaultdict(lambda: deque(maxlen=512))
+
+    def record(self, stage=None, pts=None, *, counts=None, **timings):
+        with self._lock:
+            if stage:
+                now = time.perf_counter()
+                if stage in self._last:
+                    self._samples[stage + '_gap_ms'].append((now - self._last[stage][0]) * 1000)
+                self._last[stage] = now, pts
+                self._counts[stage] += 1
+            if counts:
+                self._counts.update(counts)
+            for name, value in timings.items():
+                self._samples[name].append(value)
+
+    def snapshot(self, seconds):
+        with self._lock:
+            counts, self._counts = self._counts, Counter()
+            samples, self._samples = self._samples, defaultdict(lambda: deque(maxlen=512))
+            pts = {stage: stamp for stage, (_, stamp) in self._last.items() if counts[stage]}
+        result = {'seconds': round(seconds, 4), 'counts': dict(counts), 'last_pts': pts,
+                  'fps': {stage: round(counts[stage] / seconds, 2) for stage in pts},
+                  'timings': {}}
+        for name, values in samples.items():
+            ordered = sorted(values)
+            result['timings'][name] = {'p95': round(ordered[int(.95 * (len(ordered) - 1))], 3),
+                                       'max': round(ordered[-1], 3)}
+        return result
 
 
 class QualityLevel(str, enum.Enum):
@@ -35,6 +75,50 @@ class QualitySample:
     bitrate_kbps: float = 0.0
     audio_enabled: bool = True
     timestamp: float = field(default_factory=time.monotonic)
+    available_mb: int | None = None
+    memory_load: int | None = None
+    cpu_busy: float | None = None
+    capture_ms: float | None = None
+    encode_ms: float | None = None
+    actual_fps: float | None = None
+    send_wait_ms: float = 0.0
+    feedback_age: float | None = None
+
+
+class _MemoryStatus(ctypes.Structure):
+    _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
+                ("total", ctypes.c_uint64), ("available", ctypes.c_uint64),
+                ("unused", ctypes.c_uint64 * 5)]
+
+
+class HostResources:
+    """Per-session CPU deltas. Unsupported or unavailable metrics stay unknown."""
+
+    def __init__(self):
+        self._previous = None
+
+    def sample(self):
+        if sys.platform != "win32":
+            return {}
+        result = {}
+        kernel = ctypes.windll.kernel32
+        memory = _MemoryStatus(length=ctypes.sizeof(_MemoryStatus))
+        try:
+            if kernel.GlobalMemoryStatusEx(ctypes.byref(memory)):
+                result.update(available_mb=memory.available >> 20, memory_load=memory.load)
+        except (OSError, AttributeError):
+            pass
+        idle, system, user = ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_uint64()
+        try:
+            if kernel.GetSystemTimes(ctypes.byref(idle), ctypes.byref(system), ctypes.byref(user)):
+                total = system.value + user.value  # Kernel time includes idle time.
+                previous, self._previous = self._previous, (total, idle.value)
+                if previous and total > previous[0]:
+                    busy = 1 - (idle.value - previous[1]) / (total - previous[0])
+                    result["cpu_busy"] = round(max(0, min(1, busy)) * 100, 1)
+        except (OSError, AttributeError):
+            pass
+        return result
 
 
 class QualityStats:

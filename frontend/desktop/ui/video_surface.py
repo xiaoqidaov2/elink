@@ -1,6 +1,7 @@
 """YUV texture presentation adapted from the previous desktop player."""
 
 import struct
+import time
 
 from shiboken6 import VoidPtr
 from PySide6.QtCore import Qt, Signal
@@ -152,6 +153,7 @@ class YuvSurface(QOpenGLWidget):
     def paintGL(self):
         if self.broken or self.frame is None or self.program is None:
             return
+        started = time.perf_counter()
         try:
             gl = self.context().functions()
             for capability in (0x0BE2, 0x0B71, 0x0B90, 0x0C11, 0x0B44):
@@ -188,7 +190,7 @@ class YuvSurface(QOpenGLWidget):
             if error:
                 raise RuntimeError(f"Video OpenGL error: {error}")
             if self.pending:
-                self.preview.frame_drawn("gpu")
+                self.preview.frame_drawn("gpu", started)
             self.pending = False
         except Exception as exc:
             self.fail(exc)

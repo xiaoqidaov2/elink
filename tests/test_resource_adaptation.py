@@ -1,0 +1,108 @@
+"""Deterministic host load, feedback and recovery windows."""
+
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from backend.qos.congestion_control import VideoAdaptation
+from backend.qos.stats import HostResources, QualitySample
+
+
+class ResourceTests(unittest.TestCase):
+    def test_windows_cpu_delta_and_missing_memory(self):
+        times = iter([(100, 200, 100), (110, 230, 120)])
+
+        def read_times(*args):
+            for field, value in zip(args, next(times)):
+                field._obj.value = value
+            return True
+
+        kernel = SimpleNamespace(GetSystemTimes=read_times, GlobalMemoryStatusEx=lambda _: False)
+        with patch('backend.qos.stats.sys.platform', 'win32'), patch(
+                'backend.qos.stats.ctypes.windll', SimpleNamespace(kernel32=kernel), create=True):
+            monitor = HostResources()
+            self.assertEqual(monitor.sample(), {})
+            self.assertEqual(monitor.sample(), {'cpu_busy': 80.0})
+
+    def test_unsupported_system_keeps_media_samples_available(self):
+        with patch('backend.qos.stats.sys.platform', 'linux'):
+            self.assertEqual(HostResources().sample(), {})
+
+
+class AdaptationTests(unittest.TestCase):
+    def setUp(self):
+        self.control = VideoAdaptation(60, 10000)
+        self.fps, self.rate, self.now = 60, 10000, 0
+
+    def tick(self, **changes):
+        self.now += 1
+        values = dict(timestamp=self.now, actual_fps=self.fps, feedback_age=0, rtt_ms=20)
+        values.update(changes)
+        decision = self.control.decide(QualitySample(**values), self.fps, self.rate)
+        if decision:
+            self.fps, self.rate, reason = decision
+            return reason
+
+    def test_isolated_spikes_and_low_memory_alone_do_not_cut_quality(self):
+        for _ in range(8):
+            self.assertIsNone(self.tick(available_mb=450))
+        self.assertIsNone(self.tick(loss_rate=.2, cpu_busy=99, capture_ms=40))
+        self.assertIsNone(self.tick())
+        self.assertIsNone(self.tick(loss_rate=.2, cpu_busy=99, capture_ms=40))
+
+    def test_memory_and_slow_encode_then_staged_recovery(self):
+        for _ in range(2):
+            reason = self.tick(available_mb=900, encode_ms=24)
+        self.assertEqual((reason, self.fps, self.rate), ('resource', 45, 8000))
+        for _ in range(5):
+            self.assertIsNone(self.tick())
+        self.assertIsNone(self.tick(cpu_busy=97))
+        for expected in [(60, 8000), (60, 10000)]:
+            for _ in range(5):
+                self.assertIsNone(self.tick())
+            self.assertEqual(self.tick(), 'recover')
+            self.assertEqual((self.fps, self.rate), expected)
+        for _ in range(8):
+            self.assertIsNone(self.tick())
+
+    def test_cpu_contention_and_missing_os_metrics(self):
+        self.assertIsNone(self.tick(cpu_busy=95, capture_ms=35))
+        self.assertEqual(self.tick(cpu_busy=96, capture_ms=32), 'resource')
+        for _ in range(2):
+            self.assertIsNone(self.tick(actual_fps=15, encode_ms=45))
+        self.assertEqual(self.tick(actual_fps=15, encode_ms=45), 'resource')
+
+    def test_zero_loss_backlog_reduces_rate_before_fps_and_respects_bounds(self):
+        self.assertIsNone(self.tick(send_wait_ms=80))
+        self.assertEqual(self.tick(send_wait_ms=120), 'network')
+        self.assertEqual((self.fps, self.rate), (60, 6500))
+        for _ in range(70):
+            self.tick(send_wait_ms=900)
+        self.assertEqual((self.fps, self.rate), (5, 300))
+
+    def test_rtt_growth_and_feedback_expiry(self):
+        self.tick()
+        self.assertIsNone(self.tick(rtt_ms=220))
+        self.assertIsNone(self.tick(rtt_ms=220, feedback_age=1))
+        self.assertEqual(self.tick(rtt_ms=310), 'network')
+        for age in (1, 2, 3, 4):
+            self.assertIsNone(self.tick(feedback_age=age))
+        self.assertEqual(self.tick(feedback_age=5), 'network')
+        for _ in range(10):
+            self.assertIsNone(self.tick(feedback_age=None))
+
+    def test_one_loss_report_is_not_reused(self):
+        self.assertIsNone(self.tick(loss_rate=.5))
+        for age in (1, 2, 3):
+            self.assertIsNone(self.tick(loss_rate=.5, feedback_age=age))
+        self.assertIsNone(self.tick())
+        self.assertIsNone(self.tick(loss_rate=.1))
+        self.assertEqual(self.tick(loss_rate=.05), 'network')
+
+
+if __name__ == '__main__':
+    unittest.main()

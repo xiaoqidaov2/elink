@@ -129,14 +129,19 @@ from backend.media.frame import Frame
 
 class DesktopTrack(MediaStreamTrack):
     kind = "video"
+    metrics = None
 
-    def __init__(self, capture, failure):
+    def __init__(self, capture, failure, metrics=None):
         super().__init__()
+        self.metrics = metrics
         self.capture, self.failure = capture, failure
         self.loop = asyncio.get_running_loop()
         self.ready = asyncio.Event()
         self._closed = threading.Event()
         self._latest = None
+        self._captured_at = 0.0
+        self._max_age = 2 / capture.config.fps
+        self.stale_frames = 0
         self._lock = threading.Lock()
         self.capture_ms = deque(maxlen=4096)
         self.frames = 0
@@ -161,22 +166,42 @@ class DesktopTrack(MediaStreamTrack):
                         try:
                             self.capture.reconfigure(picture["width"], picture["height"], picture["fps"])
                             clock = FrameClock(picture["fps"])
+                            with self._lock:
+                                self._latest = None
+                                self._max_age = 2 / picture["fps"]
                         except Exception as exc:
                             future.set_exception(exc)
                         else:
                             future.set_result(None)
-                clock.wait()
+                skipped, late_ms = clock.wait()
                 begin = time.perf_counter()
                 frame = self.capture.read()
-                self.capture_ms.append((time.perf_counter() - begin) * 1000)
-                frame.pts = round((time.perf_counter() - started) * 90000)
+                captured = time.perf_counter()
+                self.capture_ms.append((captured - begin) * 1000)
+                frame.pts = round((captured - started) * 90000)
                 self.capture.cursor_state = {"mode": self.capture.cursor_applied_mode,
                                             "visible": self.capture.cursor_visible,
                                             "pts": frame.pts - (self.origin_pts or 0)}
                 with self._lock:
+                    replaced = self._latest is not None
                     self._latest = frame
+                    self._captured_at = captured
+                if self.metrics:
+                    counts = {'clock_skips': skipped, 'capture_replaced': int(replaced)}
+                    timings = {}
+                    dxgi = getattr(self.capture, 'dxgi_sample', None)
+                    if dxgi:
+                        reused, wait, copy = dxgi
+                        counts['dxgi_reused' if reused else 'dxgi_new'] = 1
+                        timings['dxgi_wait_ms'] = wait
+                        if not reused:
+                            timings['dxgi_copy_ms'] = copy
+                    pts = frame.pts - self.origin_pts if self.origin_pts is not None else 0
+                    self.metrics.record('captured', pts, counts=counts,
+                                        capture_ms=self.capture_ms[-1], clock_late_ms=late_ms, **timings)
                 self.frames += 1
-                self.loop.call_soon_threadsafe(self.ready.set)
+                if not replaced:
+                    self.loop.call_soon_threadsafe(self.ready.set)
         except Exception as exc:
             if not self._closed.is_set():
                 self.failure(exc)
@@ -190,11 +215,21 @@ class DesktopTrack(MediaStreamTrack):
             self.ready.clear()
             with self._lock:
                 frame, self._latest = self._latest, None
+                age = time.perf_counter() - self._captured_at
+                if frame is not None and age > self._max_age:
+                    self.stale_frames += 1
+                    if self.metrics:
+                        self.metrics.record(counts={'stale': 1})
+                    continue
             if frame is not None:
                 if self.origin_pts is None:
                     self.origin_pts = frame.pts
                 frame = frame.with_data(frame.data, pts=frame.pts - self.origin_pts)
-                return frame.to_av()
+                image = frame.to_av()
+                if self.metrics:
+                    self.metrics.record('dequeued', frame.pts, capture_queue_ms=age * 1000)
+                    self.dispatched_at = time.perf_counter()
+                return image
         raise MediaStreamError
 
     def request_update(self, picture):
@@ -269,13 +304,14 @@ class EncodeAhead:
 
 
 class SelectedEncoder(H264Encoder):
-    def __init__(self, adapter, stats, failure):
+    def __init__(self, adapter, stats, failure, track=None):
         super().__init__()
         self.adapter = adapter
         self.stats = stats
         self._opened = False
         self.failure = failure
         self._parameter_sets = {}
+        self.track = track
 
     @property
     def target_bitrate(self):
@@ -294,6 +330,7 @@ class SelectedEncoder(H264Encoder):
             raise
 
     def _encode(self, image, force_keyframe):
+        started = time.perf_counter()
         if not self._opened:
             self.adapter.open()
             self._opened = True
@@ -303,9 +340,11 @@ class SelectedEncoder(H264Encoder):
         packets = self.adapter.encode(frame)
         self.stats.extra.setdefault("encode_ms", deque(maxlen=4096)).append(
             (time.perf_counter() - begin) * 1000)
-        self.stats.frames_encoded += 1
-        self.stats.bytes_written += sum(p.size for p in packets)
-        self.stats.keyframes += sum(p.keyframe for p in packets)
+        self.stats.frames_encoded += int(bool(packets))
+        encoded_bytes = sum(p.size for p in packets)
+        keyframes = sum(p.keyframe for p in packets)
+        self.stats.bytes_written += encoded_bytes
+        self.stats.keyframes += keyframes
         payloads = []
         for packet in packets:
             if packet.codec is not CodecId.H264:
@@ -320,21 +359,35 @@ class SelectedEncoder(H264Encoder):
                 nals = [self._parameter_sets[k] for k in (7, 8)
                         if k not in types and k in self._parameter_sets] + nals
             payloads.extend(self._packetize(iter(nals)))
+        if self.track and self.track.metrics and payloads:
+            timings = {'executor_ms': (started - self.track.dispatched_at) * 1000,
+                       'encode_ms': self.stats.extra['encode_ms'][-1]}
+            if self.adapter.convert_ms is not None:
+                timings.update(convert_ms=self.adapter.convert_ms, codec_ms=self.adapter.codec_ms)
+            self.track.metrics.record('encoded', frame.pts, counts={
+                'encoded_bytes': encoded_bytes, 'keyframes': keyframes,
+                'keyframe_bytes': sum(p.size for p in packets if p.keyframe)}, **timings)
         return payloads, frame.pts
 
 
 class LatestQueue(asyncio.Queue):
     async def put(self, item):
+        self.put_latest(item)
+
+    def put_latest(self, item):
         if self.full():
             self.get_nowait()
+            if getattr(self, 'metrics', None):
+                self.metrics.record(counts={'decoded_replaced': 1})
         self.put_nowait(item)
 
 
 class DecodeQueue(queue.Queue):
     """Recover at IDR after overflow; never drop an arbitrary reference frame."""
 
-    def __init__(self, decode, request_keyframe, codec=CodecId.H264):
+    def __init__(self, decode, request_keyframe, codec=CodecId.H264, metrics=None):
         super().__init__(maxsize=4)
+        self.metrics = metrics
         self.decode = decode
         self.request_keyframe = request_keyframe
         self.waiting_keyframe = False
@@ -351,6 +404,8 @@ class DecodeQueue(queue.Queue):
         self.request_keyframe()
 
     def _recover(self, error=None):
+        if self.metrics:
+            self.metrics.record(counts={'decode_discarded': len(self.queue), 'recoveries': 1})
         self.queue.clear()
         self.generation += 1
         self.waiting_keyframe = True
@@ -373,6 +428,9 @@ class DecodeQueue(queue.Queue):
                 self.queue.clear()
             else:
                 encoded = item[1]
+                encoded._elink_received = time.perf_counter()
+                if self.metrics:
+                    self.metrics.record('received', encoded.timestamp, counts={'received_bytes': len(encoded.data)})
                 try:
                     if self.codec is not CodecId.H264:
                         encoded.data = depacketize_video(self.codec.value, encoded.data)
@@ -397,6 +455,8 @@ class DecodeQueue(queue.Queue):
                 encoded._elink_generation = self.generation
                 if item is None:
                     request = True
+                    if self.metrics:
+                        self.metrics.record(counts={'decode_discarded': 1})
             if item is not None or stopping:
                 self._put(item)
                 self.unfinished_tasks += 1
@@ -405,7 +465,7 @@ class DecodeQueue(queue.Queue):
             self.request_keyframe()
 
 
-def tune_receiver(receiver, adapter, failure, stats):
+def tune_receiver(receiver, adapter, failure, stats, metrics=None):
     """Pinned aiortc 1.14 decoder worker hook, with per-receiver state."""
     from aiortc import rtcrtpreceiver
     from aiortc.jitterbuffer import JitterBuffer
@@ -420,13 +480,18 @@ def tune_receiver(receiver, adapter, failure, stats):
         def worker(loop, input_q, output_q):
             if not isinstance(input_q, DecodeQueue):
                 return original(loop, input_q, output_q)
+            def publish(frame):
+                if isinstance(output_q, LatestQueue):
+                    loop.call_soon_threadsafe(output_q.put_latest, frame)
+                else:
+                    asyncio.run_coroutine_threadsafe(output_q.put(frame), loop)
             while True:
                 task = input_q.get()
                 if task is None:
-                    asyncio.run_coroutine_threadsafe(output_q.put(None), loop)
+                    publish(None)
                     return
                 for frame in input_q.decode(task[1]):
-                    asyncio.run_coroutine_threadsafe(output_q.put(frame), loop)
+                    publish(frame)
         worker._elink = True
         rtcrtpreceiver.decoder_worker = worker
 
@@ -446,7 +511,13 @@ def tune_receiver(receiver, adapter, failure, stats):
             packet = Packet(data=encoded.data, pts=encoded.timestamp, codec=adapter.stream.codec)
             if getattr(encoded, "_elink_reset", False):
                 adapter.reset(packet)
+            started = time.perf_counter()
             frames = adapter.decode(packet)
+            if metrics:
+                metrics.record(decode_queue_ms=(started - encoded._elink_received) * 1000,
+                               decode_ms=(time.perf_counter() - started) * 1000)
+                for frame in frames:
+                    metrics.record('decoded', frame.pts)
             stats.packets_read += 1
             stats.bytes_read += len(encoded.data)
             stats.frames_decoded += len(frames)
@@ -481,7 +552,7 @@ def tune_receiver(receiver, adapter, failure, stats):
                     failure(exc)
         loop.call_soon_threadsafe(lambda: asyncio.create_task(pli()))
 
-    input_q = DecodeQueue(decode, request, adapter.stream.codec)
+    input_q = DecodeQueue(decode, request, adapter.stream.codec, metrics)
     receiver._RTCRtpReceiver__decoder_queue = input_q
     receiver._RTCRtpReceiver__jitter_buffer = JitterBuffer(capacity=2048, is_video=True)
 
