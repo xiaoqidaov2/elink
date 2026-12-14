@@ -12,7 +12,7 @@ import uuid
 from typing import Any
 
 from PySide6.QtCore import QByteArray, QObject, QTimer, Signal
-from PySide6.QtNetwork import QAbstractSocket, QHostAddress, QUdpSocket
+from PySide6.QtNetwork import QAbstractSocket, QHostAddress, QNetworkProxy, QUdpSocket
 
 from . import __version__
 from .network_candidates import network_candidates
@@ -60,6 +60,7 @@ class DiscoveryService(QObject):
         self._status = ""
 
         self._socket = QUdpSocket(self)
+        self._socket.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
         self._socket.readyRead.connect(self._read_datagrams)
         self._timer = QTimer(self)
         self._timer.setInterval(2000)
@@ -191,6 +192,7 @@ class DiscoveryService(QObject):
                 self._bindings[ip] = (self._bindings[ip][0], interface)
                 continue
             bound = QUdpSocket(self)
+            bound.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
             if bound.bind(QHostAddress(ip), 0):
                 bound.readyRead.connect(lambda bound=bound: self._read_datagrams(bound))
                 self._bindings[ip] = (bound, interface)

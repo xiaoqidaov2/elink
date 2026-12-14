@@ -8,7 +8,7 @@ import uuid
 from dataclasses import replace
 
 from PySide6.QtCore import QObject, QTimer, Signal
-from PySide6.QtNetwork import QAbstractSocket, QHostAddress, QTcpServer, QTcpSocket
+from PySide6.QtNetwork import QAbstractSocket, QHostAddress, QNetworkProxy, QTcpServer, QTcpSocket
 
 from . import settings as user_settings
 from .service import HostSettings, SessionService, ViewerSettings
@@ -50,8 +50,10 @@ class DesktopConnection(QObject):
         super().__init__(parent)
         self.service, self.identity, self.host = service, identity, host
         self.server = QTcpServer(self)
+        self.server.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
         self.server.newConnection.connect(self._accept)
         self.socket: QTcpSocket | None = None
+        self._connection_context: dict = {}
         self.role = ""
         self.phase = "idle"
         self._buffer = bytearray()
@@ -291,6 +293,18 @@ class DesktopConnection(QObject):
 
     def _attach(self, sock: QTcpSocket, role: str) -> None:
         self.socket, self.role = sock, role
+        self._remote_close_timer.stop()
+        self._remote_close_pending = False
+        if role == "viewer":
+            self._connection_context = {
+                "peer": self._peer["ip"], "target_ip": self._peer["ip"],
+                "target_port": int(self._peer["session_port"]), "proxy_type": sock.proxy().type().name,
+            }
+            sock.connected.connect(lambda: self._record_endpoints(sock))
+        else:
+            # Accepted sockets report DefaultProxy even for an explicitly direct listener.
+            self._connection_context = {"proxy_type": self.server.proxy().type().name}
+            self._record_endpoints(sock)
         self._clear_failure()
         self.service.failure_id = ""
         self.service.failure_message = ""
@@ -316,6 +330,17 @@ class DesktopConnection(QObject):
         sock.errorOccurred.connect(lambda error: self._socket_error(sock, error))
         sock.disconnected.connect(lambda: self._flush_remote_close(sock))
         self.changed.emit()
+
+    def _record_endpoints(self, sock: QTcpSocket) -> None:
+        if sock is not self.socket:
+            return
+        # Qt can clear both endpoints before the final disconnect report is written.
+        self._connection_context.update(
+            local_ip=sock.localAddress().toString(), local_port=sock.localPort(),
+            peer=sock.peerAddress().toString() or self._connection_context.get("peer", ""),
+            peer_port=sock.peerPort(),
+        )
+        self._update_error_context()
 
     def _accept(self) -> None:
         while self.server.hasPendingConnections():
@@ -356,6 +381,7 @@ class DesktopConnection(QObject):
         self._desired_picture, self._desired_options = dict(picture), dict(self._preferences)
         self._applied_options = codec_options({})
         sock = QTcpSocket(self)
+        sock.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
         self._attach(sock, "viewer")
         sock.connected.connect(lambda: self._send(
             "request", target=peer["id"], control=control, picture=self._picture,
@@ -975,6 +1001,7 @@ class DesktopConnection(QObject):
             if self.phase == "stopping":
                 self._complete_disconnect()
                 return
+            self._connection_context["socket_error"] = (error if error is not None else sock.error()).name
             if error == QAbstractSocket.SocketError.RemoteHostClosedError:
                 # Qt can report RemoteHostClosedError before delivering readyRead.
                 # Defer teardown until disconnected, when all final bytes are readable.
@@ -993,7 +1020,7 @@ class DesktopConnection(QObject):
     def _update_error_context(self) -> None:
         self.service.error_context = {
             "role": self.role, "phase": self.phase, "identity": self.identity,
-            "peer": self.socket.peerAddress().toString() if self.socket else self._peer.get("ip", ""),
+            **self._connection_context,
             "picture": dict(self._picture),
             "codec_selection": self._selection, "codec_preference": self._preferences,
             "revision": self._revision,

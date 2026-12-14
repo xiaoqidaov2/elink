@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QCoreApplication, QObject, QTimer, Signal
-from PySide6.QtNetwork import QAbstractSocket, QTcpSocket
+from PySide6.QtNetwork import QAbstractSocket, QNetworkProxy, QNetworkProxyFactory, QTcpSocket
 from PySide6.QtWidgets import QApplication
 
 from frontend.desktop.connection import DesktopConnection, PROTOCOL, picture_settings
@@ -116,6 +116,66 @@ class ConnectionTests(unittest.TestCase):
     def connect(self, control=True):
         self.viewer.connect_peer(self.peer, ViewerSettings(), control)
         wait_until(lambda: self.viewer.phase == self.host.phase == "active")
+
+    def test_session_bypasses_application_proxy_before_listen_and_connect(self):
+        if QNetworkProxyFactory.usesSystemConfiguration():
+            self.addCleanup(QNetworkProxyFactory.setUseSystemConfiguration, True)
+        else:
+            self.addCleanup(QNetworkProxy.setApplicationProxy, QNetworkProxy.applicationProxy())
+        types = QNetworkProxy.ProxyType
+        connect = QTcpSocket.connectToHost
+
+        def check_connect(sock, *args):
+            self.assertEqual(sock.proxy().type(), types.NoProxy)
+            return connect(sock, *args)
+
+        with socket.socket() as proxy, patch.object(QTcpSocket, "connectToHost", check_connect):
+            proxy.bind(("127.0.0.1", 0))
+            proxy.listen()
+            proxy.setblocking(False)
+            for kind in (types.HttpProxy, types.Socks5Proxy, types.NoProxy):
+                with self.subTest(proxy=kind):
+                    QNetworkProxy.setApplicationProxy(QNetworkProxy(kind, *proxy.getsockname()))
+                    self.host.server.close()
+                    self.assertEqual(self.host.server.proxy().type(), types.NoProxy)
+                    self.assertTrue(self.host.start(0))
+                    self.peer["session_port"] = self.host.server.serverPort()
+                    self.connect()
+                    self.assertEqual(self.host_media.error_context["proxy_type"], "NoProxy")
+                    self.assertEqual(self.viewer_media.error_context["peer_port"], self.peer["session_port"])
+                    self.viewer.disconnect()
+                    wait_until(lambda: self.viewer.phase == self.host.phase == "idle")
+                    self.assertEqual(QNetworkProxy.applicationProxy().type(), kind)
+                    with self.assertRaises(BlockingIOError):
+                        proxy.accept()
+
+    def test_endpoint_survives_close_and_is_reset_before_next_connection(self):
+        self.connect()
+        local_port = self.viewer.socket.localPort()
+        self.assertEqual(self.host_media.error_context["peer_port"], local_port)
+        with patch("frontend.desktop.connection.save_error", return_value="test") as report:
+            self.host.socket.abort()
+            wait_until(lambda: bool(self.errors))
+            context = next(call.kwargs["context"] for call in report.call_args_list
+                           if call.kwargs["context"]["role"] == "viewer")
+        self.assertEqual(context["phase"], "active")
+        self.assertEqual(context["socket_error"], "RemoteHostClosedError")
+        self.assertEqual(context["peer"], self.peer["ip"])
+        self.assertEqual(context["peer_port"], self.peer["session_port"])
+        self.assertEqual(context["local_ip"], "127.0.0.1")
+        self.assertEqual(context["local_port"], local_port)
+        wait_until(lambda: self.viewer.phase == self.host.phase == "idle")
+        other = {**self.peer, "ip": "192.0.2.10", "session_port": 49321}
+        with patch.object(QTcpSocket, "connectToHost"), patch(
+                "frontend.desktop.connection.save_error", return_value="test") as report:
+            self.viewer.connect_peer(other, ViewerSettings(), True)
+            self.viewer.socket.errorOccurred.emit(QAbstractSocket.SocketError.ConnectionRefusedError)
+            context = report.call_args.kwargs["context"]
+        self.assertEqual(context["phase"], "connecting")
+        self.assertEqual(context["peer"], other["ip"])
+        self.assertEqual(context["target_port"], other["session_port"])
+        self.assertEqual(context["socket_error"], "ConnectionRefusedError")
+        self.assertNotIn("local_port", context)
 
     def test_idle_listener_does_not_start_media_and_connection_starts_both_sides(self):
         self.assertFalse(self.host_media.starts)

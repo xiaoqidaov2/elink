@@ -2,6 +2,7 @@
 
 import json
 import os
+import socket
 import sys
 import time
 import unittest
@@ -12,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QCoreApplication
-from PySide6.QtNetwork import QHostAddress, QNetworkInterface, QUdpSocket
+from PySide6.QtNetwork import QHostAddress, QNetworkInterface, QNetworkProxy, QNetworkProxyFactory, QUdpSocket
 
 from frontend.desktop.discovery import DISCOVERY_PORTS, DiscoveryService, PEER_TTL_S, PROTOCOL
 from frontend.desktop.network_candidates import candidate_addresses, network_candidates
@@ -116,6 +117,56 @@ class DiscoveryTests(unittest.TestCase):
         self.service.stop()
         self.service.deleteLater()
         APP.processEvents()
+
+    def test_listener_and_rebound_tunnel_use_direct_udp_before_bind(self):
+        if QNetworkProxyFactory.usesSystemConfiguration():
+            self.addCleanup(QNetworkProxyFactory.setUseSystemConfiguration, True)
+        else:
+            self.addCleanup(QNetworkProxy.setApplicationProxy, QNetworkProxy.applicationProxy())
+        types = QNetworkProxy.ProxyType
+        bind = QUdpSocket.bind
+
+        def check_bind(sock, *args):
+            self.assertEqual(sock.proxy().type(), types.NoProxy)
+            return bind(sock, *args)
+
+        receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(receiver.close)
+        receiver.bind(("127.0.0.1", 0))
+        receiver.settimeout(1)
+
+        def check_query(source):
+            self.service._ports = (receiver.getsockname()[1],)
+            self.service._candidates = [{"ip": "127.0.0.1", "interface_index": 2}]
+            self.service._last_targeted_queries.clear()
+            self.service._send_query()
+            data, sender = receiver.recvfrom(2048)
+            self.assertEqual(sender[0], source)
+            self.assertEqual(json.loads(data)["kind"], "query")
+
+        with socket.socket() as proxy, patch.object(QUdpSocket, "bind", check_bind), patch(
+            "frontend.desktop.discovery.network_interfaces"
+        ) as interfaces, patch("frontend.desktop.discovery.network_candidates", return_value=[]):
+            proxy.bind(("127.0.0.1", 0))
+            proxy.listen()
+            proxy.setblocking(False)
+            for kind in (types.HttpProxy, types.Socks5Proxy, types.NoProxy):
+                with self.subTest(proxy=kind):
+                    QNetworkProxy.setApplicationProxy(QNetworkProxy(kind, *proxy.getsockname()))
+                    interfaces.return_value = [interface("127.0.0.1", 32, "", can_broadcast=False)]
+                    self.service._ports = (0,)
+                    self.assertTrue(self.service.start())
+                    check_query("127.0.0.1")
+                    old = self.service._bindings["127.0.0.1"][0]
+                    interfaces.return_value = [interface("127.0.0.2", 32, "", can_broadcast=False)]
+                    self.service.refresh()
+                    self.assertFalse(old.isOpen())
+                    self.assertEqual(set(self.service._bindings), {"127.0.0.2"})
+                    check_query("127.0.0.2")
+                    self.service.stop()
+                    self.assertEqual(QNetworkProxy.applicationProxy().type(), kind)
+                    with self.assertRaises(BlockingIOError):
+                        proxy.accept()
 
     def test_interface_changes_replace_bound_sockets(self):
         interfaces = [
