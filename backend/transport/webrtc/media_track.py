@@ -189,7 +189,7 @@ class DesktopTrack(MediaStreamTrack):
                     self._captured_at = captured
                 if self.metrics:
                     counts = {'clock_skips': skipped, 'capture_replaced': int(replaced)}
-                    timings = {}
+                    timings = getattr(self.capture, 'gdi_sample', None) or {}
                     dxgi = getattr(self.capture, 'dxgi_sample', None)
                     if dxgi:
                         reused, wait, copy = dxgi

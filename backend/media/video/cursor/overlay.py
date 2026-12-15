@@ -38,7 +38,7 @@ class CursorOverlay:
             return frame
         return self.composite(frame, state)
 
-    def composite(self, frame: Frame, state: CursorState) -> Frame:
+    def composite(self, frame: Frame, state: CursorState, *, in_place: bool = False) -> Frame:
         if frame.pixel_format is not PixelFormat.BGRA:
             raise ValueError("指针合成当前只支持 BGRA")
 
@@ -52,7 +52,12 @@ class CursorOverlay:
         rows = np.minimum(state.height - 1, np.arange(top - y, bottom - y) / self.scale_y).astype(int)
         cols = np.minimum(state.width - 1, np.arange(left - x, right - x) / self.scale_x).astype(int)
         source = np.frombuffer(state.image, np.uint8).reshape(state.height, state.width, 4)[rows[:, None], cols].astype(np.int32)
-        canvas = np.frombuffer(bytes(frame.data), np.uint8).reshape(frame.height, frame.linesize).copy()
+        if in_place and not isinstance(frame.data, bytearray):
+            raise ValueError('原地合成需要独占的可写帧')
+        canvas = np.frombuffer(frame.data if in_place else bytes(frame.data), np.uint8).reshape(
+            frame.height, frame.linesize)
+        if not in_place:
+            canvas = canvas.copy()
         pixels = canvas[:, :frame.width * 4].reshape(frame.height, frame.width, 4)
         patch = pixels[top:bottom, left:right]
         if state.background:
@@ -62,7 +67,7 @@ class CursorOverlay:
             alpha = source[:, :, 3:4]
             patch[:, :, :3] = (source[:, :, :3] * alpha + patch[:, :, :3] * (255 - alpha)) // 255
         patch[:, :, 3] = 255
-        return frame.with_data(canvas.tobytes())
+        return frame if in_place else frame.with_data(canvas.tobytes())
 
     def close(self) -> None:
         self._last_state = None

@@ -175,6 +175,9 @@ class WindowsCaptureFallbackTests(unittest.TestCase):
             g.SelectObject.return_value = 23
             first = source.open()
             self.assertEqual((first.width, first.height, first.linesize), (4, 2, 16))
+            self.assertIsInstance(first.data, bytearray)
+            self.assertEqual(set(source.timings), {'gdi_check_ms', 'gdi_blit_ms', 'gdi_copy_ms'})
+            self.assertTrue(all(ms >= 0 for ms in source.timings.values()))
             self.assertEqual(g.BitBlt.call_args.args[6:8], (-4, 0))
             pixels[0] = 77
             self.assertEqual(first.data, bytes(range(32)))
@@ -215,6 +218,30 @@ class WindowsCaptureFallbackTests(unittest.TestCase):
             self.assertFalse(source.reused)
             self.assertEqual(source.read().data, frame)
             self.assertTrue(source.reused)
+
+    def test_gdi_composites_owned_pixels_without_changing_other_frames(self):
+        from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
+        from backend.media.video.cursor.capture import CursorState
+        from backend.media.video.cursor.overlay import CursorOverlay
+
+        desktop = DesktopCapture(CaptureConfig())
+        desktop.backend = 'gdi'
+        desktop._source = Mock(timings={'gdi_blit_ms': 7})
+        desktop.cursor = Mock()
+        state = CursorState(-1, 0, 2, 2, image=bytes([255, 30, 0, 128]) * 4)
+        desktop.cursor.read.return_value = state
+        pixels = bytearray(range(24))
+        frame = Frame(pixels, width=2, height=2, linesize=12)
+        expected = CursorOverlay().composite(frame, state)
+        self.assertEqual(pixels, bytes(range(24)))
+        desktop._source.read.return_value = frame
+        drawn = desktop.read()
+        self.assertIs(drawn.data, pixels)
+        self.assertEqual(drawn.data, expected.data)
+        self.assertNotEqual(pixels, bytes(range(24)))
+        self.assertEqual(desktop.gdi_sample['gdi_blit_ms'], 7)
+        self.assertGreaterEqual(desktop.gdi_sample['gdi_cursor_ms'], 0)
+        self.assertEqual(pixels[8:12], bytes(range(8, 12)))
 
     def test_dxgi_reuses_composite_only_until_cursor_changes(self):
         from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture

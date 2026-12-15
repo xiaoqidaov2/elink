@@ -21,6 +21,8 @@ class InputSession:
         self._inject = inject
         self._notify = notify
         self._expired = False
+        self._expired_at = self._recovered_at = None
+        self._recovery = None
         self._last_notice = 0.0
         self._received = self._applied = self._stale = self._reordered = 0
         self._lock = threading.RLock()
@@ -48,9 +50,14 @@ class InputSession:
                         self._notify_timeout()
                     return False
                 if epoch != self.epoch or not active:
+                    expired_at = self._expired_at
                     self.release()
                     self._motion_seq = 0
                     self._motion_total = [0, 0]
+                    if active and message.args.get('recover') is True and expired_at is not None:
+                        self._recovered_at = time.monotonic()
+                        self._recovery = dict(epoch=epoch, resume_ms=round(
+                            (self._recovered_at - expired_at) * 1000, 2))
                 self.epoch, self.active = epoch, active
                 self.heartbeat = time.monotonic()
                 self._beats += 1
@@ -117,6 +124,9 @@ class InputSession:
                 self._applied += 1
                 self._applied_seq = self._motion_seq
                 self._applied_at = time.monotonic()
+                if self._recovered_at is not None:
+                    self._recovery['first_move_ms'] = round((self._applied_at - self._recovered_at) * 1000, 2)
+                    self._recovered_at = None
             if key is not None and not message.pressed:
                 self._held.pop(key, None)
             return bool(result)
@@ -128,7 +138,8 @@ class InputSession:
                         received=self._received, applied=self._applied, seq=self._applied_seq,
                         rejected=self._received - self._applied,
                         heartbeat_age=now - self.heartbeat if self.heartbeat else None,
-                        move_age=now - self._applied_at if self._applied_at is not None else None)
+                        move_age=now - self._applied_at if self._applied_at is not None else None,
+                        **({'recovery': self._recovery.copy()} if self._recovery else {}))
 
     def release(self) -> None:
         with self._lock:
@@ -140,6 +151,7 @@ class InputSession:
             self._beats = self._applied_seq = 0
             self._applied_at = None
             self._expired = False
+            self._expired_at = self._recovered_at = self._recovery = None
             self.active = False
             first_error = None
             for key, event in list(self._held.items()):
@@ -164,5 +176,6 @@ class InputSession:
                 logger.warning('输入心跳超时 epoch=%d 间隔=%.3fs', self.epoch, gap)
                 self.release()
                 self._expired = True
+                self._expired_at = time.monotonic()
                 self._last_notice = float('-inf')
                 self._notify_timeout()

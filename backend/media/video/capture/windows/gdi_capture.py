@@ -1,6 +1,7 @@
 """Same-monitor Windows fallback, used only after desktop duplication fails."""
 
 import ctypes as ct
+import time
 from ctypes import wintypes as wt
 
 from backend.media.frame import Frame
@@ -62,6 +63,7 @@ class GdiCapture:
             raise
 
     def read(self):
+        start = time.perf_counter()
         info = _Monitor(size=ct.sizeof(_Monitor))
         if not self.dc or not user32.GetMonitorInfoW(self.monitor, ct.byref(info)):
             raise CaptureError('GDI 目标显示器已移除')
@@ -74,10 +76,16 @@ class GdiCapture:
             raise CaptureError('GDI 交互桌面不可访问')
         try:
             x, y, w, h = self.region
+            checked = time.perf_counter()
             if not gdi32.BitBlt(self.dc, 0, 0, w, h, self.screen, x, y, 0x40CC0020) or not gdi32.GdiFlush():
                 raise CaptureError('GDI 桌面复制失败', detail=str(ct.WinError(ct.get_last_error())))
-            # A 32-bit DIB is already DWORD aligned. Never expose the reusable DIB to the encoder.
-            return Frame(ct.string_at(self.bits, w * h * 4), width=w, height=h, linesize=w * 4)
+            blitted = time.perf_counter()
+            # Copy the reusable DIB once; only this frame owns the writable pixels.
+            pixels = bytearray((ct.c_ubyte * (w * h * 4)).from_address(self.bits.value))
+            self.timings = dict(gdi_check_ms=(checked - start) * 1000,
+                                gdi_blit_ms=(blitted - checked) * 1000,
+                                gdi_copy_ms=(time.perf_counter() - blitted) * 1000)
+            return Frame(pixels, width=w, height=h, linesize=w * 4)
         finally:
             user32.CloseDesktop(desktop)
 

@@ -952,6 +952,7 @@ class SessionService(QObject):
         self._last_motion = 0.0
         self._received_moves = self._merged_moves = 0
         self._retry_at = self._recover_until = 0.0
+        self._recovery_started = self._recovery_attempts = 0
         self._stall_pending = False
 
     def _input_progress(self, progress):
@@ -963,6 +964,10 @@ class SessionService(QObject):
             self._last_report = now = time.monotonic()
             self._stats.extra['input_remote'] = progress
             if self._input_captured and progress['epoch'] == self._input_epoch:
+                if (self._recovering and progress.get('active') is True and progress['beats'] > 0
+                        and progress['seq'] == 0):
+                    self.input_recovery.emit(self._control, ControlCommand('input_ready', {
+                        'epoch': self._input_epoch, 'source': 'progress', 'received_at': now}))
                 if progress['beats'] > self._last_beat:
                     self._last_beat, self._beat_at = progress['beats'], now
                 if self._last_seq < progress['seq'] <= self._moves_sent:
@@ -1022,6 +1027,12 @@ class SessionService(QObject):
                 return
             if message.name == 'input_ready':
                 if self._recovering:
+                    received = message.args.get('received_at', now)
+                    self._stats.extra['input_recovery'] = dict(
+                        epoch=self._input_epoch, attempts=self._recovery_attempts,
+                        source=message.args.get('source', 'ready'),
+                        wait_ms=round((received - self._recovery_started) * 1000, 2),
+                        ui_ms=round((now - received) * 1000, 2))
                     self._recovering = False
                     self._beat_at = self._motion_at = self._last_report = now
                     latest, self._pending_position = self._pending_position, None
@@ -1047,9 +1058,11 @@ class SessionService(QObject):
                 self._input_epoch += 1
                 self._reset_input_progress()
                 self._recovering = True
+                self._recovery_started = now
                 self._recover_until = now + 2
-                self._retry_at = now + .5
+                self._retry_at = now + .125
             try:
+                self._recovery_attempts += 1
                 channel.send_command(ControlCommand('input_focus', {
                     'active': True, 'epoch': self._input_epoch, 'recover': True}))
             except Exception as exc:
@@ -1218,7 +1231,8 @@ class SessionService(QObject):
         if isinstance(message, ControlCommand):
             if message.name in {'input_expired', 'input_ready'}:
                 if isinstance(message.args, dict) and type(message.args.get('epoch')) is int:
-                    self.input_recovery.emit(self._control, message)
+                    self.input_recovery.emit(self._control, ControlCommand(message.name, {
+                        'epoch': message.args['epoch'], 'received_at': time.monotonic()}))
             elif message.name == "cursor":
                 self._input_progress(message.args.get('input_progress'))
                 self.cursor_changed.emit(message.args)

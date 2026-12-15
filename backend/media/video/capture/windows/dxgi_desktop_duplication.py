@@ -162,6 +162,7 @@ class DesktopCapture:
     def read(self):
         import av
         self.dxgi_sample = None
+        self.gdi_sample = None
         try:
             if self.backend == "d3d11":
                 if self._draw_mouse != (self.cursor_mode != "local"):
@@ -176,6 +177,7 @@ class DesktopCapture:
                 frame = self._read_dxcam()
             elif self.backend == 'gdi':
                 frame = self._source.read()
+                cursor_start = time.perf_counter()
             elif self.backend == "dxgi":
                 frame = self._source.read()
                 self.dxgi_sample = (self._source.reused, self._source.wait_ms, self._source.copy_ms)
@@ -195,10 +197,13 @@ class DesktopCapture:
                         frame = self._last.with_data(self._last.data)
                     else:
                         region = self.config.clamped_region()
-                        frame = CursorOverlay(origin=region[:2] if region else (0, 0)).composite(frame, state)
+                        overlay = CursorOverlay(origin=region[:2] if region else (0, 0))
+                        frame = overlay.composite(frame, state, in_place=self.backend == 'gdi')
                     self._last_cursor = state
                 else:
                     self._last_cursor = None
+            if self.backend == 'gdi':
+                self.gdi_sample = dict(self._source.timings, gdi_cursor_ms=(time.perf_counter() - cursor_start) * 1000)
             frame.pts = self.timebase.ticks(time.perf_counter() - self._start)
             self.cursor_applied_mode = self.cursor_mode
             self._last = frame

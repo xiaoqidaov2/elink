@@ -49,6 +49,24 @@ def key(epoch=1, pressed=True):
 
 
 class InputSessionTests(unittest.TestCase):
+    def test_timeout_recovery_measures_first_success_once(self):
+        host = InputSession(lambda e: e.x > 0)
+        with patch('backend.input_injection.session.time.monotonic', return_value=10) as clock:
+            host.receive(focus())
+            clock.return_value = 13
+            host.watchdog()
+            clock.return_value = 13.125
+            request = ControlCommand('input_focus', dict(active=True, epoch=2, recover=True))
+            host.receive(request)
+            clock.return_value = 13.15
+            host.receive(request)
+            for i in range(3):
+                clock.return_value = 13.15 + i * .025
+                host.receive(InputEvent(EventType.MOUSE_MOVE, x=i, extra=dict(epoch=2)))
+            self.assertEqual(host.progress()['recovery'], dict(epoch=2, resume_ms=125, first_move_ms=50))
+            host.receive(focus(3, False))
+            self.assertNotIn('recovery', host.progress())
+
     def test_progress_tracks_success_age_and_repeated_recovery(self):
         notices = []
         session = InputSession(lambda e: e.x != 2, notify=notices.append)
@@ -514,6 +532,45 @@ class ServiceInputTests(unittest.TestCase):
         svc._beat_at = now - 3
         svc._input_progress(dict(epoch=0, beats=8, seq=0))
         self.assertEqual(svc._input_stall(now), '心跳无进展')
+
+    def test_early_retry_and_current_active_progress_confirm_only_once(self):
+        svc = self.service
+        channel = svc._control
+        pending = []
+        svc.input_recovery.connect(lambda c, m: pending.append(m))
+        with patch('frontend.desktop.service.time.monotonic', return_value=10) as clock:
+            svc.set_input_focus(True)
+            svc.recover_input(channel, ControlCommand('input_expired', dict(epoch=1)), True)
+            svc.send_input(InputEvent(EventType.MOUSE_MOVE, x=20, extra=dict(coordinates='normalized')))
+            clock.return_value = 10.125
+            svc.input_heartbeat(channel)
+            svc.recover_input(channel, pending.pop(), True)
+            self.assertEqual(channel.send_command.call_count, 3)
+            for epoch, active, beats in [(1, True, 1), (2, False, 1), (2, True, 0)]:
+                svc._input_progress(dict(epoch=epoch, active=active, beats=beats, seq=0))
+            self.assertFalse(pending)
+            clock.return_value = 10.2
+            svc._input_progress(dict(epoch=2, active=True, beats=1, seq=0))
+            self.assertTrue(svc._recovering)
+            clock.return_value = 10.25
+            svc.recover_input(channel, pending.pop(), True)
+            svc.recover_input(channel, ControlCommand('input_ready', dict(epoch=2)), True)
+            channel.send_reliable_event.assert_called_once()
+            self.assertEqual(svc.stats.extra['input_recovery'], dict(
+                epoch=2, attempts=2, source='progress', wait_ms=200, ui_ms=50))
+
+    def test_queued_progress_cannot_restore_focus(self):
+        svc = self.service
+        channel = svc._control
+        pending = []
+        svc.input_recovery.connect(lambda c, m: pending.append(m))
+        svc.set_input_focus(True)
+        svc.recover_input(channel, ControlCommand('input_expired', dict(epoch=1)), True)
+        svc.send_input(InputEvent(EventType.MOUSE_MOVE, x=20, extra=dict(coordinates='normalized')))
+        svc._input_progress(dict(epoch=2, active=True, beats=1, seq=0))
+        svc.recover_input(channel, pending.pop(), False)
+        self.assertFalse(svc._input_captured)
+        channel.send_reliable_event.assert_not_called()
 
     def test_recovery_survives_lost_request_and_lost_ready(self):
         svc = self.service

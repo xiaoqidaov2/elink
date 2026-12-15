@@ -409,6 +409,8 @@ def paired(role, port, scenarios, seconds, pressure, synthetic, output, display)
                         log('sample', fps=stats.fps, kbps=stats.bitrate_kbps, video=extra.get('video_window'),
                             load=extra.get('video_load'), hold=extra.get('adaptation_hold'),
                             local=extra.get('input_local'), remote=extra.get('input_remote'),
+                            input_recovery=(extra.get('input_local') or {}).get('recovery') if host else
+                            extra.get('input_recovery'),
                             channel=extra.get('input_channel'), generated=len(generated), received=len(received),
                             applied=len(applied), replies=len(replies), frames=len(frames),
                             move_gap_ms=sample_gap(applied, offsets[0], now) if host else None,
@@ -441,7 +443,9 @@ def paired(role, port, scenarios, seconds, pressure, synthetic, output, display)
                 log('end', generated=len(generated), received=len(received), applied=len(applied),
                     replies=len(replies), frames=len(frames), move_gap_ms=move_gap, frame_gap_ms=frame_gap,
                     ack_gap_ms=ack_gap, ack_p95_ms=_p95(replies), passed=not issues, issues=issues)
-            service._control.send_command(ControlCommand('bench_done'))
+            # The viewer closes first. Wait for the host to acknowledge its queued send.
+            if not host:
+                service._control.send_command(ControlCommand('bench_done'))
             deadline = clock() + 5
             while not peer_done.is_set() and connection.phase == 'active' and clock() < deadline:
                 app.processEvents()
@@ -450,6 +454,8 @@ def paired(role, port, scenarios, seconds, pressure, synthetic, output, display)
                 fail('Peer did not confirm measurement completion')
             elif not errors:
                 service.expect_stop(stop_media=False)
+                if host:
+                    service._control.send_command(ControlCommand('bench_done'))
             if host:
                 deadline = clock() + 2
                 while connection.phase == 'active' and clock() < deadline:
