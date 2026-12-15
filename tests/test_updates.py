@@ -83,7 +83,8 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(release['name'], name)
         self.assertTrue(updates.select_release([entry])['name'].endswith('.zip'))
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            # Windows runners can supply TEMP with an 8.3 alias such as RUNNER~1.
+            root = Path(directory).resolve()
             (root / '_internal').mkdir()
             (root / 'Elink.exe').touch()
             (root / "unins000.exe").touch()
