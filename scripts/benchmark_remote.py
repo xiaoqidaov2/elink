@@ -1,8 +1,12 @@
 """Exercise an actual local remote session and record stage timings in out/."""
 
 import argparse
+import ctypes
 import json
+import math
+import multiprocessing as mp
 import socket
+import threading
 import time
 from contextlib import ExitStack
 from dataclasses import replace
@@ -103,6 +107,367 @@ def frame_counts(host, viewer):
         "decoded": received.frames_decoded,
         "encoded_bytes": sent.bytes_written,
     }
+
+
+def _pressure(stop, started, events):
+    """Dedicated spawn worker. Only the media process writes the JSONL file."""
+    from backend.qos.stats import _MemoryStatus
+
+    def memory():
+        m = _MemoryStatus(length=ctypes.sizeof(_MemoryStatus))
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+            return m.available >> 20, m.unused[1] >> 20
+        return None, None
+
+    def emit(kind, **values):
+        free, commit = memory()
+        events.send(dict(kind=kind, at=round(time.monotonic() - started, 3),
+                         free=free, commit=commit, **values))
+
+    parent = mp.parent_process()
+    blocks = []
+    peak = 0
+    try:
+        while not stop.wait(.15) and time.monotonic() - started < 54:
+            if not parent.is_alive():
+                return
+            free, commit = memory()
+            if free is None or free < 1230 or commit < 3072 or Path('out/stop-pressure').exists():
+                emit('guard', mb=len(blocks) * 64)
+                break
+            if time.monotonic() - started >= 14 and free > 1470 and commit > 3456 and len(blocks) < 80:
+                block = bytearray(64 << 20)
+                block[::4096] = bytes([1]) * 16384
+                blocks.append(block)
+                del block
+                if not peak:
+                    emit('loaded', mb=64)
+                peak = max(peak, len(blocks) * 64)
+            elif blocks and free < 1340:
+                blocks.pop()
+    finally:
+        size = len(blocks) * 64
+        blocks.clear()
+        if parent.is_alive():
+            emit('unloaded', mb=size, peak_mb=peak)
+        events.close()
+
+
+def _border_times(scenario, seconds):
+    # Leave a full observation window for re-entry after each artificial exit.
+    if scenario not in ('border', 'combined'):
+        return []
+    return [t for t in (7, 31, 46, 69) if t + 1 <= seconds]
+
+
+def _worst_gap(times, start, end):
+    previous, worst = start, 0
+    for stamp in times:
+        if start <= stamp <= end:
+            worst = max(worst, stamp - previous)
+            previous = stamp
+    return max(worst, end - previous) * 1000
+
+
+def _p95(values):
+    return sorted(values)[math.ceil(.95 * len(values)) - 1] if values else None
+
+
+def _pressure_events(channel):
+    # Windows 3.11 can signal a closed writer from poll() as well as recv().
+    try:
+        while channel.poll():
+            yield channel.recv()
+    except (EOFError, BrokenPipeError):
+        return
+
+
+def _pressure_ok(events, duration):
+    loaded = next((e for e in events if e['kind'] == 'loaded'), None)
+    unloaded = next((e for e in events if e['kind'] == 'unloaded'), None)
+    return bool(loaded and unloaded and not any(e['kind'] == 'guard' for e in events)
+                and unloaded['mb'] > 0 and loaded['at'] < unloaded['at'] <= duration - 35)
+
+
+def paired(role, port, scenarios, seconds, pressure, synthetic, output, display):
+    """One loopback signalling endpoint per machine, joined by local port forwarding."""
+    from types import SimpleNamespace
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtNetwork import QHostAddress
+    from backend.control_channel.protocol import ControlCommand, EventType, InputEvent
+    from backend.media.frame import Frame
+    from frontend.desktop.ui.window import MainWindow
+
+    QSurfaceFormat.setDefaultFormat(video_surface_format())
+    app = QApplication.instance() or QApplication([])
+    host = role == 'host'
+    output.parent.mkdir(parents=True, exist_ok=True)
+    clock = time.monotonic
+    start = None
+    errors, generated, received, applied, replies, frames = [], [], [], [], [], []
+    current, paused = '', False
+    ctx = mp.get_context('spawn')
+    failed_cases, ack_times = [], []
+    case_id = 0
+    peer_done = threading.Event()
+    worker = None
+
+    def finish_worker():
+        nonlocal worker
+        if worker is not None:
+            stop.set()
+            worker.join(2)
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(2)
+            for event in _pressure_events(channel):
+                events.append(event)
+                log(**event)
+            channel.close()
+            if worker.exitcode != 0:
+                events.append({'kind': 'guard'})
+                log('worker_error', code=worker.exitcode)
+            worker.close()
+            worker = None
+
+    def sample_gap(times, offset, now):
+        return _worst_gap(times[offset:], times[offset - 1] if offset else start, now)
+
+    def log(kind, **data):
+        stamp = round(clock() - start, 3) if start is not None else None
+        report.write(json.dumps(dict(t=stamp, case=current, case_id=case_id, kind=kind, **data), default=str) + '\n')
+
+    def fail(message):
+        errors.append(message)
+        log('error', message=message)
+
+    class Recorder(SessionService):
+        def _start_clipboard(self):
+            pass
+
+        def _start_gamepad_host(self):
+            pass
+
+        def _start_gamepad_viewer(self):
+            pass
+
+        def _on_remote_input(self, event, settings):
+            if isinstance(event, ControlCommand) and event.name == 'bench_done':
+                peer_done.set()
+                return
+            if isinstance(event, InputEvent) and 'probe' in (event.extra or {}):
+                if event.extra.get('case_id') != case_id:
+                    return
+                received.append(clock())
+            super()._on_remote_input(event, settings)
+
+        def _inject_remote_input(self, event):
+            if (event.event_type != EventType.MOUSE_MOVE or not event.extra
+                    or event.extra.get('case_id') != case_id or 'probe' not in event.extra):
+                return False
+            applied.append(clock())
+            index = event.extra['probe']
+            if index % 5 == 0:
+                self._control.send_command(ControlCommand('bench_ack', {'index': index, 'case_id': case_id}))
+            return True
+
+        def _on_remote_event(self, event, settings):
+            if isinstance(event, ControlCommand) and event.name == 'bench_done':
+                peer_done.set()
+                return
+            if isinstance(event, ControlCommand) and event.name == 'bench_ack':
+                index = event.args['index']
+                if event.args.get('case_id') == case_id and type(index) is int and 0 <= index < len(generated):
+                    ack_times.append(clock())
+                    replies.append((ack_times[-1] - generated[index]) * 1000)
+                return
+            super()._on_remote_event(event, settings)
+
+        def input_heartbeat(self, channel):
+            return True if paused else super().input_heartbeat(channel)
+
+    def move(event):
+        if event.event_type != EventType.MOUSE_MOVE:
+            return True
+        event.extra.update(probe=len(generated), case_id=case_id)
+        generated.append(clock())
+        return service.send_input(event)
+
+    service = Recorder()
+    connection = DesktopConnection(service, 'bench-' + role, HostSettings())
+    connection.error.connect(fail)
+    service.log.connect(lambda text, level: log('message', text=text, level=level))
+    view = None
+    with output.open('w', encoding='utf-8', buffering=1) as report, ExitStack() as stack:
+        if host:
+            if synthetic:
+                patterns = [desktop_pattern(1920, 1080, i) for i in range(12)]
+
+                class Pattern:
+                    backend = 'synthetic'
+                    cursor_mode = cursor_applied_mode = 'smart'
+                    cursor_visible = True
+                    index = 0
+
+                    def __init__(self, config):
+                        self.config = config.capture
+
+                    def open(self):
+                        pass
+
+                    def close(self):
+                        pass
+
+                    def read(self):
+                        self.index += 1
+                        return Frame(data=patterns[self.index % len(patterns)], width=1920, height=1080)
+
+                    def reconfigure(self, width, height, fps):
+                        self.config = replace(self.config, width=width, height=height, fps=fps)
+
+                stack.enter_context(patch('backend.bootstrap.build_capture', Pattern))
+            if not connection.server.listen(QHostAddress.SpecialAddress.LocalHost, port):
+                raise RuntimeError(connection.server.errorString())
+            log('listen', port=port, synthetic=synthetic)
+        else:
+            if app.platformName() == 'windows':
+                from backend.input_capture.windows.send_input_hook import SendInputHookCapture
+                stack.enter_context(patch.object(SendInputHookCapture, 'open', return_value=None))
+                stack.enter_context(patch.object(SendInputHookCapture, 'read_all', return_value=[]))
+            view = PreviewWidget()
+            view.resize(960, 600)
+            view.set_display_mode(display)
+            view.set_control_enabled(True)
+            view.bind_input(move, service.set_input_focus)
+            service.frame_ready.connect(view.set_frame)
+            view.presented.connect(service.frame_presented)
+            view.presented.connect(lambda: frames.append(clock()))
+            service.cursor_changed.connect(view.set_cursor_state)
+            window = SimpleNamespace(service=service, _stream_window=SimpleNamespace(preview=view))
+            service.input_recovery.connect(lambda c, m: MainWindow._on_input_recovery(window, c, m),
+                                           Qt.ConnectionType.QueuedConnection)
+            view.show()
+            view.activateWindow()
+            connection.connect_peer(dict(id='bench-host', ip='127.0.0.1', session_port=port),
+                                    ViewerSettings(stream_fps=120, stream_bitrate_kbps=10000, volume=0), True)
+        try:
+            deadline = clock() + 110
+            while not errors and clock() < deadline:
+                app.processEvents()
+                if connection.phase == 'active' and (host or view.capture_input()):
+                    break
+                time.sleep(.005)
+            else:
+                if not errors:
+                    fail('No active benchmark session or preview focus')
+                return False
+            connection.server.close()
+            log('active', picture=connection._picture, selection=connection._selection, sink='recorder')
+            for case_id, current in enumerate(scenarios, 1):
+                for series in (generated, received, applied, replies, ack_times, frames):
+                    series.clear()
+                paused = False
+                events = []
+                start = clock()
+                offsets = [0, 0, 0]
+                log('start', pressure=pressure, seconds=seconds)
+                if host and pressure:
+                    stop = ctx.Event()
+                    channel, writer = ctx.Pipe(duplex=False)
+                    worker = ctx.Process(target=_pressure, args=(stop, start, writer), daemon=True)
+                    worker.start()
+                    writer.close()
+                bars = _border_times(current, seconds)
+                last = tick = 0
+                while clock() - start < seconds:
+                    app.processEvents()
+                    now = clock()
+                    t = now - start
+                    if errors or connection.phase != 'active':
+                        fail('Session ended during measurement')
+                        return False
+                    if worker and not worker.is_alive():
+                        finish_worker()
+                    if t >= seconds:
+                        break
+                    if view and now >= tick:
+                        paused = current in ('pause', 'combined') and 35 <= t < 37.16
+                        pos = QPointF(480 + 300 * math.sin(4 * t), 300 + 175 * math.cos(3 * t))
+                        if bars and t >= bars[0]:
+                            pos = QPointF(480, 5)
+                            log('border', at=bars.pop(0))
+                        app.sendEvent(view, QMouseEvent(QEvent.Type.MouseMove, pos,
+                                      QPointF(view.mapToGlobal(pos.toPoint())), Qt.MouseButton.NoButton,
+                                      Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+                        tick = now + .008
+                    if now - last >= 1:
+                        last = now
+                        stats = service.stats
+                        extra = stats.extra
+                        acks = replies[offsets[2]:]
+                        log('sample', fps=stats.fps, kbps=stats.bitrate_kbps, video=extra.get('video_window'),
+                            load=extra.get('video_load'), hold=extra.get('adaptation_hold'),
+                            local=extra.get('input_local'), remote=extra.get('input_remote'),
+                            channel=extra.get('input_channel'), generated=len(generated), received=len(received),
+                            applied=len(applied), replies=len(replies), frames=len(frames),
+                            move_gap_ms=sample_gap(applied, offsets[0], now) if host else None,
+                            frame_gap_ms=sample_gap(frames, offsets[1], now) if view else None,
+                            ack_p95_ms=_p95(acks),
+                            state=service._rtc_runtime.pc.connectionState)
+                        offsets = [len(applied), len(frames), len(replies)]
+                    time.sleep(.001)
+                end = clock()
+                finish_worker()
+                issues = []
+                move_gap = _worst_gap(applied, start, end) if host else None
+                frame_gap = _worst_gap(frames, start, end) if view else None
+                ack_gap = _worst_gap(ack_times, start, end) if view else None
+                if host:
+                    if not applied or move_gap >= 1000:
+                        issues.append('input_stalled')
+                    if pressure and not _pressure_ok(events, end - start):
+                        issues.append('pressure_incomplete')
+                else:
+                    if not frames or frame_gap >= 1000:
+                        issues.append('video_frozen')
+                    if not view.captured or service._recovering or not replies or ack_gap >= 1000:
+                        issues.append('input_stalled')
+                    recovery = service._rtc_runtime._receiver_cleanup.status()
+                    if recovery['recovery_ms'] is not None:
+                        issues.append('video_not_recovered')
+                if issues:
+                    failed_cases.append(case_id)
+                log('end', generated=len(generated), received=len(received), applied=len(applied),
+                    replies=len(replies), frames=len(frames), move_gap_ms=move_gap, frame_gap_ms=frame_gap,
+                    ack_gap_ms=ack_gap, ack_p95_ms=_p95(replies), passed=not issues, issues=issues)
+            service._control.send_command(ControlCommand('bench_done'))
+            deadline = clock() + 5
+            while not peer_done.is_set() and connection.phase == 'active' and clock() < deadline:
+                app.processEvents()
+                time.sleep(.005)
+            if not peer_done.is_set():
+                fail('Peer did not confirm measurement completion')
+            elif not errors:
+                service.expect_stop(stop_media=False)
+            if host:
+                deadline = clock() + 2
+                while connection.phase == 'active' and clock() < deadline:
+                    app.processEvents()
+                    time.sleep(.005)
+        finally:
+            finish_worker()
+            if view:
+                view.release_input()
+            connection.close()
+            deadline = clock() + 7
+            while connection.busy and clock() < deadline:
+                app.processEvents()
+                time.sleep(.01)
+            if view:
+                view.close()
+            log('closed', busy=connection.busy, errors=errors, peer_done=peer_done.is_set(), failed_cases=failed_cases)
+    return not errors and not failed_cases and not connection.busy
 
 
 def run(seconds=5, width=1920, height=1080, fps=120,
@@ -388,6 +753,10 @@ def desktop_pattern(width, height, phase):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--paired', choices=('host', 'viewer'), help='Paired 1080p120, 10 Mbps via loopback signalling')
+    parser.add_argument('--port', type=int, default=24465)
+    parser.add_argument('--scenario', action='append', choices=('motion', 'border', 'pause', 'combined'))
+    parser.add_argument('--pressure', action='store_true', help='Bounded Windows host memory load')
     parser.add_argument("--seconds", type=float, default=5)
     parser.add_argument("--width", type=int, default=1920)
     parser.add_argument("--height", type=int, default=1080)
@@ -407,6 +776,17 @@ def main():
                         metavar=("WIDTH", "HEIGHT", "FPS"), default=[])
     parser.add_argument("--output", type=Path, default=Path("out/remote-benchmark.json"))
     args = vars(parser.parse_args())
+    role, port = args.pop('paired'), args.pop('port')
+    scenarios, pressure = args.pop('scenario'), args.pop('pressure')
+    if role:
+        if not 1024 <= port <= 65535 or not 0 < args['seconds'] <= 600:
+            parser.error('invalid benchmark port or duration')
+        if pressure and (role != 'host' or args['seconds'] < 90 or not hasattr(ctypes, 'windll')):
+            parser.error('pressure requires a Windows host and at least 90 seconds')
+        return int(not paired(role, port, scenarios or ['combined'], args['seconds'], pressure,
+                              args['synthetic'], args['output'], args['display']))
+    if pressure or scenarios:
+        parser.error('use --paired for pressure or input scenarios')
     output = args.pop("output")
     matrix = args.pop("matrix")
     repeat = args.pop("repeat")

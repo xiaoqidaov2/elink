@@ -103,6 +103,37 @@ class AdaptationTests(unittest.TestCase):
         self.assertIsNone(self.tick(loss_rate=.1))
         self.assertEqual(self.tick(loss_rate=.05), 'network')
 
+    def test_floor_recovers_despite_sampling_boundaries_then_backs_off(self):
+        self.fps, self.rate = 5, 300
+        for _ in range(7):
+            self.assertIsNone(self.tick(available_mb=1400, jitter_ms=180))
+        self.assertEqual(self.control.hold_reason, 'busy')
+        for actual in (5, 4, 5, 4, 5, 4):
+            result = self.tick(actual_fps=actual, available_mb=5800, jitter_ms=170)
+        self.assertEqual((result, self.fps, self.rate), ('recover', 7, 300))
+        for _ in range(3):
+            result = self.tick(send_wait_ms=650)
+        self.assertEqual((result, self.fps, self.rate), ('network', 5, 300))
+        for _ in range(12):
+            self.assertIsNone(self.tick(feedback_age=5))
+        self.assertEqual(self.control.hold_reason, 'feedback')
+
+    def test_failed_fps_probe_does_not_erode_bitrate(self):
+        self.control = VideoAdaptation(120, 10000)
+        self.fps, self.rate = 68, 6400
+        for _ in range(6):
+            reason = self.tick()
+        self.assertEqual((reason, self.fps, self.rate), ('recover', 91, 6400))
+        for _ in range(3):
+            reason = self.tick(actual_fps=58, encode_ms=13)
+        self.assertEqual((reason, self.fps, self.rate), ('rollback', 68, 6400))
+        for _ in range(6):
+            reason = self.tick()
+        self.assertEqual((reason, self.fps, self.rate), ('recover', 68, 8000))
+        for _ in range(3):
+            reason = self.tick(available_mb=1000, actual_fps=40)
+        self.assertEqual((reason, self.fps, self.rate), ('resource', 51, 6400))
+
 
 if __name__ == '__main__':
     unittest.main()

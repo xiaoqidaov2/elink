@@ -26,6 +26,9 @@ from backend.control_channel.protocol import EventType, InputEvent
 from backend.input_capture.windows.raw_mouse import CursorConfinement, RawMouseInput
 from backend.input_capture.mouse import MouseSensitivity, mouse_mode, relative_mouse
 from backend.media.frame import Frame
+from backend.logging.logger import get_logger
+
+logger = get_logger(__name__)
 
 PLACEHOLDER_TITLE = "等待画面"
 PLACEHOLDER_HINT = "正在等待远端画面"
@@ -319,6 +322,7 @@ class PreviewWidget(QWidget):
         if not self._set_input_focus(True):
             return False
         self.captured = True
+        self._hover_resume = False
         self._absolute_last = self._absolute_position = None
         self._software_position = self.mapFromGlobal(QCursor.pos())
         self.setCursor(Qt.CursorShape.BlankCursor)
@@ -345,8 +349,9 @@ class PreviewWidget(QWidget):
         self.capture_changed.emit(True)
         return True
 
-    def release_input(self) -> None:
+    def release_input(self, *, reason='主动释放', resume=False) -> None:
         was_captured = self.captured
+        self._hover_resume = resume and (was_captured or self._hover_resume)
         self.captured = False
         self._input_timer.stop()
         hook, self._keyboard_hook = self._keyboard_hook, None
@@ -362,6 +367,7 @@ class PreviewWidget(QWidget):
         self._software_position = self._warp_position = None
         self.update()
         if was_captured:
+            logger.info('预览释放输入: %s', reason)
             if self._set_input_focus is not None:
                 self._set_input_focus(False)
             self.capture_changed.emit(False)
@@ -403,7 +409,7 @@ class PreviewWidget(QWidget):
         if self.captured and not self._relative:
             self._absolute_motion(event.position())
             if not self.video_contains(event.position()):
-                self.release_input()
+                self.release_input(reason='进入黑边', resume=True)
         event.accept()
 
     def mousePressEvent(self, event) -> None:
@@ -455,8 +461,7 @@ class PreviewWidget(QWidget):
     def event(self, event) -> bool:
         if getattr(self, "captured", False):
             if event.type() in (QEvent.Type.FocusOut, QEvent.Type.WindowDeactivate):
-                self._hover_resume = True
-                self.release_input()
+                self.release_input(reason='失焦', resume=True)
             elif event.type() in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) and event.key() == Qt.Key.Key_Tab:
                 self._key(event, event.type() == QEvent.Type.KeyPress)
                 return True
@@ -464,12 +469,12 @@ class PreviewWidget(QWidget):
 
     def leaveEvent(self, event) -> None:
         if not self._relative:
-            self._hover_resume = self.captured or self._hover_resume
-            self.release_input()
+            self.release_input(reason='离开预览', resume=True)
         super().leaveEvent(event)
 
     def enterEvent(self, event):
-        self.resume_hover_input(event.position())
+        if self.resume_hover_input(event.position()) and not self._relative:
+            self._absolute_motion(event.position())
         super().enterEvent(event)
 
     def resume_hover_input(self, position):
@@ -484,8 +489,7 @@ class PreviewWidget(QWidget):
             hit = self
         if hit is not self:
             return
-        if self.capture_input():
-            self._hover_resume = False
+        return self.capture_input()
 
     def _confine_cursor(self) -> None:
         self._confinement.confine(int(self.winId()), self._target_rect().getRect(),

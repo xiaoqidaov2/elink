@@ -7,6 +7,9 @@ import time
 from dataclasses import replace
 
 from backend.control_channel.protocol import ControlCommand, EventType, InputEvent
+from backend.logging.logger import get_logger
+
+logger = get_logger(__name__)
 
 
 def _integer(value, low: int, high: int) -> bool:
@@ -14,14 +17,20 @@ def _integer(value, low: int, high: int) -> bool:
 
 
 class InputSession:
-    def __init__(self, inject, *, timeout_s: float = 2.0) -> None:
+    def __init__(self, inject, *, timeout_s: float = 2.0, notify=None) -> None:
         self._inject = inject
+        self._notify = notify
+        self._expired = False
+        self._last_notice = 0.0
+        self._received = self._applied = self._stale = self._reordered = 0
         self._lock = threading.RLock()
         self._held: dict[tuple, InputEvent] = {}
         self.timeout_s = timeout_s
         self.epoch = -1
         self.active = False
         self.heartbeat = 0.0
+        self._beats = self._applied_seq = 0
+        self._applied_at = None
         self._motion_seq = 0
         self._motion_total = [0, 0]
 
@@ -35,6 +44,8 @@ class InputSession:
                     return False
                 # A released/timed-out epoch can never be reactivated by a late heartbeat.
                 if epoch == self.epoch and active and not self.active:
+                    if self._expired:
+                        self._notify_timeout()
                     return False
                 if epoch != self.epoch or not active:
                     self.release()
@@ -42,12 +53,19 @@ class InputSession:
                     self._motion_total = [0, 0]
                 self.epoch, self.active = epoch, active
                 self.heartbeat = time.monotonic()
+                self._beats += 1
+                if active and message.args.get('recover') is True and self._notify:
+                    logger.info('输入恢复确认 epoch=%d', epoch)
+                    self._notify(ControlCommand('input_ready', {'epoch': epoch}))
                 return True
             if not isinstance(message, InputEvent) or not isinstance(message.extra, dict):
                 return False
-            if not self.active or message.extra.get("epoch") != self.epoch:
-                return False
             kind = message.event_type
+            if kind == EventType.MOUSE_MOVE:
+                self._received += 1
+            if not self.active or message.extra.get("epoch") != self.epoch:
+                self._stale += kind == EventType.MOUSE_MOVE
+                return False
             key = None
             if kind == EventType.KEY:
                 if not (_integer(message.key_code, 1, 255)
@@ -64,6 +82,7 @@ class InputSession:
                 sequence = message.extra.get("motion_seq")
                 if sequence is not None:
                     if not _integer(sequence, 1, 2**53) or sequence <= self._motion_seq:
+                        self._reordered += 1
                         return False
                     totals = message.extra.get("motion_total")
                     if message.extra.get("coordinates") == "relative":
@@ -94,12 +113,33 @@ class InputSession:
                 self._held[key] = replace(message, pressed=False,
                                           extra={**message.extra, "positioned": True})
             result = self._inject(message)
+            if kind == EventType.MOUSE_MOVE and result:
+                self._applied += 1
+                self._applied_seq = self._motion_seq
+                self._applied_at = time.monotonic()
             if key is not None and not message.pressed:
                 self._held.pop(key, None)
             return bool(result)
 
+    def progress(self):
+        with self._lock:
+            now = time.monotonic()
+            return dict(epoch=self.epoch, active=self.active, beats=self._beats,
+                        received=self._received, applied=self._applied, seq=self._applied_seq,
+                        rejected=self._received - self._applied,
+                        heartbeat_age=now - self.heartbeat if self.heartbeat else None,
+                        move_age=now - self._applied_at if self._applied_at is not None else None)
+
     def release(self) -> None:
         with self._lock:
+            if self.active or self._received:
+                logger.info('输入释放 epoch=%d 到达=%d 执行=%d 拒收或失败=%d 失效=%d 乱序或重复=%d',
+                            self.epoch, self._received, self._applied, self._received - self._applied,
+                            self._stale, self._reordered)
+            self._received = self._applied = self._stale = self._reordered = 0
+            self._beats = self._applied_seq = 0
+            self._applied_at = None
+            self._expired = False
             self.active = False
             first_error = None
             for key, event in list(self._held.items()):
@@ -111,7 +151,18 @@ class InputSession:
             if first_error is not None:
                 raise first_error
 
+    def _notify_timeout(self) -> None:
+        now = time.monotonic()
+        if self._notify and now - self._last_notice >= 0.5:
+            self._last_notice = now
+            self._notify(ControlCommand('input_expired', {'epoch': self.epoch}))
+
     def watchdog(self) -> None:
         with self._lock:
-            if self.active and time.monotonic() - self.heartbeat > self.timeout_s:
+            gap = time.monotonic() - self.heartbeat
+            if self.active and gap > self.timeout_s:
+                logger.warning('输入心跳超时 epoch=%d 间隔=%.3fs', self.epoch, gap)
                 self.release()
+                self._expired = True
+                self._last_notice = float('-inf')
+                self._notify_timeout()

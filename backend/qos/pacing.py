@@ -76,7 +76,9 @@ class RtpPacer:
                 self._packets += 1
                 self._bytes += len(data)
                 self._frame_wait += time.perf_counter() - now
-                self._peak_wait = max(self._peak_wait, self._frame_wait)
+                # Budgeted pacing isn't transport congestion. Keep scheduler delay separate.
+                blocked = max(0.0, self._frame_wait - self._budget - self._late)
+                self._peak_wait = max(self._peak_wait, blocked)
                 if marker:
                     if self.metrics:
                         stamp = struct.unpack_from('!I', data, 4)[0]
@@ -86,7 +88,8 @@ class RtpPacer:
                                             counts={'rtp_packets': self._packets, 'rtp_bytes': self._bytes,
                                                     'pacer_sleeps': self._sleeps},
                                             packets_per_frame=self._packets, pace_budget_ms=self._budget * 1000,
-                                            pace_late_ms=self._late * 1000, send_ms=self._frame_wait * 1000)
+                                            pace_late_ms=self._late * 1000, send_blocked_ms=blocked * 1000,
+                                            send_ms=self._frame_wait * 1000)
                     self._packets = self._bytes = self._sleeps = 0
                     self._budget = self._late = 0.0
                     self._frame_wait = 0.0

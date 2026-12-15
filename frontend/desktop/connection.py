@@ -863,6 +863,9 @@ class DesktopConnection(QObject):
         if self.phase in {"stopping", "idle"}:
             return
         detail = getattr(self.service, "failure_message", "") or detail
+        if self.role == 'host' and getattr(self.service, 'failure_details', {}).get('type') == 'CaptureError':
+            self._fail(detail)
+            return
         self._report(detail)
         if self._codec_enabled and not self._rollback:
             if self.role == "host" and self.phase == "preparing":

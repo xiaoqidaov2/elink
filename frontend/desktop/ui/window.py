@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 import threading
@@ -145,6 +146,9 @@ class MainWindow(QMainWindow):
         self._show_page("devices")
 
         self.log("界面已就绪", "info")
+        failure_log = os.environ.pop('ELINK_UPDATE_FAILURE', '')
+        if failure_log:
+            self.notice_bar.show_message(f'更新未完成，请重试。日志：{failure_log}', 'error')
         if auto_refresh:
             self._refresh_devices()
 
@@ -320,7 +324,7 @@ class MainWindow(QMainWindow):
         settings.gamepad_changed.connect(self._change_gamepad_backend)
         settings.capture_backend_changed.connect(self._change_capture_backend)
         settings.check_update_requested.connect(self._check_updates)
-        settings.cancel_update_requested.connect(self._update_cancel.set)
+        settings.cancel_update_requested.connect(lambda: self._update_cancel.set())
         settings.previews_changed.connect(self._change_previews)
         settings.gamepad_backend.blockSignals(True)
         settings.gamepad_backend.setCurrentIndex(
@@ -339,6 +343,7 @@ class MainWindow(QMainWindow):
         )
         self.service.frame_ready.connect(self._on_frame)
         self.service.cursor_changed.connect(self._on_cursor)
+        self.service.input_recovery.connect(self._on_input_recovery)
         self.service.state_changed.connect(self._on_state)
         self.service.log.connect(lambda message, level: self.log(
             message, level, fault_id=self.service.failure_id))
@@ -479,6 +484,16 @@ class MainWindow(QMainWindow):
                 if fresh and extra.get("packet_loss_percent") is not None else [])
         return [f"{fps} FPS", f"{bitrate} Mbps", f"RTT {rtt} ms", f"{decode_label} {decode} ms",
                 *loss, codec, f"编码 {encoder}", f"解码 {decoder}"]
+
+    def _on_input_recovery(self, channel, message):
+        preview = self._stream_window.preview if self._stream_window else None
+        allowed = (preview is not None and preview.captured and preview.control_enabled
+                   and preview.isVisible() and preview.window().isActiveWindow()
+                   and not QApplication.activeModalWidget() and not QApplication.activePopupWidget())
+        self.service.recover_input(channel, message, allowed)
+        if (channel is self.service._control and preview and preview.captured
+                and not self.service._input_captured):
+            preview.release_input(reason='接管条件已失效')
 
     def _on_cursor(self, state) -> None:
         if self._stream_window is not None:
@@ -836,11 +851,19 @@ class MainWindow(QMainWindow):
 
     def _check_updates(self):
         from .. import updates
-        self.settings_page.set_update_busy("正在检测更新…")
-        self._run_update_task("check", lambda: updates.check_release(self.ui_settings.update_previews))
+        if self._update_worker is not None or self._exit_requested:
+            return
+        self.settings_page.set_update_busy("正在检测更新…", busy=True)
+        previews = self.ui_settings.update_previews
+        self._run_update_task("check", lambda: updates.check_release(previews))
 
     def _download_progress(self, received, total):
-        self.settings_page.update_progress.setValue(round(received / max(total, 1) * 100))
+        if self._update_stage != 'download' or self._exit_requested:
+            return
+        if not total:
+            self.settings_page.set_update_busy('正在校验更新…', busy=True)
+        else:
+            self.settings_page.update_progress.setValue(round(received / total * 100))
 
     def _update_finished(self, result, error):
         from .. import updates
@@ -854,27 +877,38 @@ class MainWindow(QMainWindow):
             if result is None:
                 self.settings_page.set_update_busy("当前已是最新版本。")
                 return
-            self._update_release = result
-            self.settings_page.set_update_busy(f"发现新版本 {result['version']}")
-            if QMessageBox.question(self, "Elink 更新", f"发现 {result['version']}，是否更新？") != QMessageBox.StandardButton.Yes:
-                return
             target = updates.installation_dir()
             if target is None:
-                QDesktopServices.openUrl(QUrl(result["page"]))
+                self.settings_page.set_update_busy(f"发现 {result['version']}，源码或未识别的程序目录不支持自动更新。")
                 return
-            self._update_cancel = threading.Event()
+            self._update_release = result
+            self._update_target = target
+            self.settings_page.set_update_busy(f"发现新版本 {result['version']}", busy=True)
+            prompt = QMessageBox(QMessageBox.Icon.Question, 'Elink 更新',
+                                 f"发现 {result['version']}，更新将结束当前会话并重启 Elink。", parent=self)
+            update = prompt.addButton('更新', QMessageBox.ButtonRole.AcceptRole)
+            prompt.addButton('取消', QMessageBox.ButtonRole.RejectRole)
+            prompt.exec()
+            if prompt.clickedButton() is not update or self._exit_requested:
+                self.settings_page.set_update_busy('已取消更新。')
+                return
+            self._update_cancel.clear()
             self.settings_page.set_update_busy("正在下载更新…", downloading=True)
             self.settings_page.update_progress.setValue(0)
             self._run_update_task("download", lambda: updates.prepare_update(
                 result, target, self._update_cancel, self.update_progress.emit))
         elif self._update_stage == "download":
             self._update_workspace = result
-            target = updates.installation_dir()
-            self.settings_page.set_update_busy("正在准备更新…")
-            self._run_update_task("handoff", lambda: updates.launch_helper(result, target, self.root))
+            self.settings_page.set_update_busy('正在准备安装，完成后将自动重启…', busy=True)
+            self._run_update_task('handoff', lambda: updates.launch_helper(
+                result, self._update_target, self.root, self._update_release))
         else:
             self._update_helper = result
-            (self._update_workspace / "armed").write_text("ready", encoding="ascii")
+            try:
+                (self._update_workspace / "armed").write_text("ready", encoding="ascii")
+            except OSError as exc:
+                self.settings_page.set_update_busy(f'启动更新失败：{exc}')
+                return
             self.request_exit()
     def _apply_ui_settings(self) -> None:
         tray_available = QSystemTrayIcon.isSystemTrayAvailable()

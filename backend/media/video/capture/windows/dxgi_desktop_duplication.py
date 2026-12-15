@@ -51,8 +51,8 @@ class DesktopCapture:
         previous = self.config
         previous_start = self._start
         self.config = replace(previous, width=width, height=height, fps=fps)
-        if self.backend == 'dxgi':
-            # DXGI reads the original output region; scaling happens in the encoder.
+        if self.backend in ('dxgi', 'gdi'):
+            # Both read the original output region; scaling happens in the encoder.
             return
         try:
             self.open()
@@ -67,15 +67,23 @@ class DesktopCapture:
         self.close()
         self._start = time.perf_counter()
         self.failures.clear()
-        backends = WINDOWS_CAPTURE_BACKENDS if self.config.backend == "auto" else (self.config.backend,)
+        from .dxgi_capture import target_display
+        self._target = target_display(self.config.clamped_region())
+        if self.config.backend == 'auto' and self._target is None:
+            raise CaptureError('无法唯一确定目标显示器或采集区域越界')
+        backends = (*WINDOWS_CAPTURE_BACKENDS, 'gdi') if self.config.backend == 'auto' else (self.config.backend,)
         for backend in backends:
             try:
                 self._open_backend(backend)
-                logger.info("屏幕采集就绪: 后端=%s，先前尝试=%s", self.backend, self.failures)
+                logger.info('屏幕采集就绪: 后端=%s 输出=%s 适配器=%s LUID=%s 先前尝试=%s',
+                            self.backend, getattr(self._source, 'output_name', None),
+                            getattr(self._source, 'adapter_name', None), getattr(self._source, 'adapter_luid', None),
+                            self.failures)
                 return
             except Exception as exc:
                 self.close()
                 self.failures.append(f"{backend}: {exc}")
+        logger.warning('桌面采集初始化失败 region=%s: %s', self.config.clamped_region(), self.failures)
         raise CaptureError(
             "桌面采集初始化失败",
             detail="; ".join(self.failures),
@@ -84,7 +92,19 @@ class DesktopCapture:
     def _open_backend(self, backend):
         region = self.config.clamped_region()
         self._draw_mouse = self.cursor_mode != "local"
-        if backend == "d3d11":
+        if self._target is not None:
+            from .dxgi_capture import target_display
+            if target_display(region) != self._target:
+                raise CaptureError('目标显示器已改变')
+        if backend == 'gdi':
+            from .gdi_capture import GdiCapture
+            if self.config.backend != 'auto' or self._target is None:
+                raise CaptureError('无法唯一确定 GDI 目标显示器')
+            self._source = GdiCapture(region, self._target)
+            self._last = self._source.open()
+        elif backend == "d3d11":
+            if self.config.backend == 'auto' and not self._target.primary:
+                raise CaptureError('D3D11 默认输出不是目标显示器')
             width = self.config.width or (region[2] if region else user32.GetSystemMetrics(SM_CXSCREEN))
             height = self.config.height or (region[3] if region else user32.GetSystemMetrics(SM_CYSCREEN))
             self._gpu = _D3D11Source(width, height, self._draw_mouse, region)
@@ -98,15 +118,16 @@ class DesktopCapture:
             try:
                 import dxcam
 
-                device, output, left, top = dxcam_output(region)
+                device, output, left, top = dxcam_output(region, self._target.name if self._target else None)
                 self._source = dxcam.create(device_idx=device, output_idx=output,
                                             output_color="BGRA", max_buffer_len=2)
                 dxcam_region = None
                 if region:
                     x, y, width, height = region
                     dxcam_region = (x - left, y - top, x - left + width, y - top + height)
-                self._source.start(region=dxcam_region, target_fps=round(self.config.fps),
-                                   video_mode=True)
+                # Never accept DXCam's video_mode duplicate of an uninitialized buffer.
+                self._source.start(region=dxcam_region, target_fps=round(self.config.fps), video_mode=False)
+                self._last = self._read_dxcam(first=True)
             finally:
                 if result in (0, 1):
                     ctypes.windll.ole32.CoUninitialize()
@@ -118,9 +139,28 @@ class DesktopCapture:
             raise CaptureError(f"未知采集方式: {backend}")
         self.backend = backend
 
+    def _read_dxcam(self, first=False):
+        import numpy as np
+        available = self._source._DXCamera__frame_available
+        if not available.wait(1 if first else 1 / max(1, self.config.fps)):
+            if first or not self._source.is_capturing:
+                raise CaptureError('DXCam 未能取得画面')
+            from .dxgi_capture import target_display
+            if self._target is None or target_display(self.config.clamped_region()) != self._target:
+                raise CaptureError('DXCam 目标显示器已改变')
+            return self._dxcam_frame.with_data(self._dxcam_frame.data)
+        pixels = self._source.get_latest_frame()
+        region = self.config.clamped_region()
+        if (pixels is None or pixels.ndim != 3 or pixels.shape[2] != 4 or not pixels.size
+                or region and pixels.shape[:2] != (region[3], region[2])):
+            raise CaptureError('DXCam 没有有效画面')
+        pixels = np.ascontiguousarray(pixels)
+        self._dxcam_frame = Frame(data=memoryview(pixels).cast('B'), width=pixels.shape[1],
+                                  height=pixels.shape[0], owner=pixels)
+        return self._dxcam_frame
+
     def read(self):
         import av
-        import numpy as np
         self.dxgi_sample = None
         try:
             if self.backend == "d3d11":
@@ -133,18 +173,15 @@ class DesktopCapture:
                     return self.read()
                 frame = Frame.from_av(self._gpu.read(), native=True)
             elif self.backend == "dxcam":
-                pixels = self._source.get_latest_frame()
-                if pixels is None:
-                    raise CaptureError("DXCam 没有可用画面")
-                pixels = np.ascontiguousarray(pixels)
-                frame = Frame(data=memoryview(pixels).cast("B"), width=pixels.shape[1],
-                              height=pixels.shape[0], owner=pixels)
+                frame = self._read_dxcam()
+            elif self.backend == 'gdi':
+                frame = self._source.read()
             elif self.backend == "dxgi":
                 frame = self._source.read()
                 self.dxgi_sample = (self._source.reused, self._source.wait_ms, self._source.copy_ms)
             else:
                 raise CaptureError("采集器未打开")
-            if self.backend in {"dxcam", "dxgi"}:
+            if self.backend in {"dxcam", "dxgi", "gdi"}:
                 from backend.media.video.cursor.capture import CursorCapture
                 from backend.media.video.cursor.overlay import CursorOverlay
                 if not hasattr(self, "cursor"):
@@ -167,24 +204,25 @@ class DesktopCapture:
             self._last = frame
             return frame
         except (OSError, av.FFmpegError, CaptureError):
-            last, start = self._last, self._start
-            if time.monotonic() >= self._retry_at:
-                self._retry_at = time.monotonic() + 1
-                try:
-                    self.open()
-                except Exception:
-                    self._last = last
-                finally:
-                    self._start = start
-            if self._last is not None:
-                self.dxgi_sample = None
-                return self._last.with_data(self._last.data)
-            raise
+            if self.backend == 'gdi' or time.monotonic() < self._retry_at:
+                self.close()
+                raise
+            self._retry_at = time.monotonic() + 1
+            start, target = self._start, self._target
+            try:
+                from .dxgi_capture import target_display
+                if target and target_display(self.config.clamped_region()) != target:
+                    self.close()
+                    raise CaptureError('目标显示器已改变')
+                self.open()
+            finally:
+                self._start = start
+            return self.read()
 
     def close(self):
         source, self._source = self._source, None
         self.backend = ""
-        self._last = None
+        self._last = self._dxcam_frame = None
         self._last_cursor = None
         if self._gpu is not None:
             self._gpu.close()

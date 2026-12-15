@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 
 from backend.logging.logger import get_logger
@@ -112,6 +113,11 @@ class VideoAdaptation:
         self._network = self._resource = self._stable = 0
         self._cooldown_until = 0.0
         self._base_rtt = self._base_jitter = None
+        self._recent_fps = deque(maxlen=4)
+        self._last_rate = None
+        self._fps_probe = None
+        self._fps_retry_at = 0.0
+        self.hold_reason = None
 
     def decide(self, sample: QualitySample, fps: float, kbps: int):
         period = 1000 / fps
@@ -119,7 +125,14 @@ class VideoAdaptation:
                       or (sample.memory_load or 0) >= 92)
         busy = low_memory or (sample.cpu_busy or 0) >= 90
         slow = max(sample.capture_ms or 0, sample.encode_ms or 0) > period
-        behind = sample.actual_fps is not None and sample.actual_fps < fps * .85
+        if self._last_rate != (fps, kbps):
+            self._recent_fps.clear()
+            self._last_rate = (fps, kbps)
+        if sample.actual_fps is not None:
+            self._recent_fps.append(sample.actual_fps)
+        # One frame straddling the sampling boundary costs 20% at 5 fps.
+        behind = (sample.actual_fps is not None and
+                  (sum(self._recent_fps) / len(self._recent_fps) if fps <= 12 else sample.actual_fps) < fps * .85)
         resource = (busy and (slow or behind)) or (slow and behind)
 
         fresh = sample.feedback_age == 0
@@ -131,31 +144,46 @@ class VideoAdaptation:
                 congested |= sample.rtt_ms > max(150, self._base_rtt + 80)
             if self._base_jitter is None:
                 self._base_jitter = sample.jitter_ms
-            congested |= sample.loss_rate > .03 or sample.jitter_ms > self._base_jitter + 30
+            congested |= sample.loss_rate > .03 or sample.jitter_ms > self._base_jitter + max(30, period)
             self._base_jitter += .1 * (sample.jitter_ms - self._base_jitter)
 
         self._resource = self._resource + 1 if resource else 0
         if congested or fresh or stale:
             self._network = self._network + 1 if congested else 0
-        if busy or congested or slow or behind or sample.feedback_age is None:
+        self.hold_reason = ('feedback' if stale or sample.feedback_age is None else
+                            'network' if congested else 'busy' if busy else 'slow' if slow else
+                            'behind' if behind else 'no-fps' if sample.actual_fps is None else None)
+        if self.hold_reason:
             self._stable = 0
         elif fresh and sample.actual_fps is not None:
             self._stable += 1
 
         if sample.timestamp < self._cooldown_until:
+            self.hold_reason = self.hold_reason or 'cooldown'
             return None
         new_fps, new_kbps = fps, kbps
         if self._network >= 2 or self._resource >= 2:
-            reason = "resource" if self._resource >= 2 else "network"
-            if reason == "resource" or kbps < self.target_kbps or kbps <= 300:
-                new_fps = max(5, round(fps * .75))
-            new_kbps = max(300, round(kbps * (.65 if reason == "network" else .8)))
+            reason = "network" if self._network >= 2 else "resource"
+            # A failed FPS probe should not ratchet down bitrate on every retry.
+            if (reason == 'resource' and self._fps_probe and fps == self._fps_probe[1]
+                    and sample.timestamp <= self._fps_probe[2]):
+                new_fps = self._fps_probe[0]
+                self._fps_retry_at = sample.timestamp + 30
+                reason = 'rollback'
+            else:
+                if reason == "resource" or kbps < self.target_kbps or kbps <= 300:
+                    new_fps = max(5, round(fps * .75))
+                new_kbps = max(300, round(kbps * (.65 if reason == "network" else .8)))
+            self._fps_probe = None
         elif self._stable >= 6:
             reason = "recover"
-            if fps < self.target_fps:
+            if fps < self.target_fps and sample.timestamp >= self._fps_retry_at:
                 new_fps = min(self.target_fps, round(fps / .75))
+                self._fps_probe = (fps, new_fps, sample.timestamp + 6)
             else:
                 new_kbps = min(self.target_kbps, round(kbps * 1.25))
+                if fps < self.target_fps and new_kbps == kbps:
+                    self.hold_reason = 'fps-cooldown'
         else:
             return None
         if (new_fps, new_kbps) == (fps, kbps):

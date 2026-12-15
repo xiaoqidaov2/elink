@@ -35,10 +35,50 @@ APP = QCoreApplication.instance() or QCoreApplication([])
 
 @unittest.skipUnless(sys.platform == "win32", "Windows desktop capture")
 class WindowsCaptureFallbackTests(unittest.TestCase):
+    def test_dxgi_reenumerates_same_display_and_releases_failed_device(self):
+        from backend.media.video.capture.windows import dxgi_capture as dx
+        source = dx.DxgiCapture(None)
+        first, other = SimpleNamespace(name='screen1'), SimpleNamespace(name='screen2')
+        def enumerate_outputs(region, use, *, target):
+            if target is None:
+                self.assertFalse(use(1, 1, first, 0, 0))
+            else:
+                self.assertEqual(target, first.name)
+                self.assertFalse(use(2, 2, other, 1, 0))
+                return use(2, 3, first, 1, 0)
+            raise dx.CaptureError('no other output')
+        def describe(adapter, *args):
+            args[-1]._obj.luid_low = adapter
+            return 0
+        with patch('backend.media.device.display.list_displays', return_value=[]), patch.object(
+                dx, '_with_output', side_effect=enumerate_outputs), patch.object(dx, '_call', side_effect=describe), patch.object(
+                source, '_open_output', side_effect=[dx.CaptureError('DuplicateOutput 0x887A0004'), None]) as opened, patch.object(
+                source, '_read', return_value=b'frame'), patch.object(source, 'close') as close:
+            source.open()
+            self.assertEqual(opened.call_count, 2)
+            self.assertEqual(source.adapter_luid, (0, 2))
+            self.assertTrue(source._first_pending)
+            close.assert_called_once()
+
+    def test_dxgi_no_first_frame_releases_resources_and_reports_output(self):
+        from backend.media.video.capture.windows import dxgi_capture as dx
+        source = dx.DxgiCapture(None)
+        def only(region, use, **kwargs):
+            use(1, 1, SimpleNamespace(name='target'), 0, 0)
+            raise dx.CaptureError('no other output')
+        with patch('backend.media.device.display.list_displays', return_value=[]), patch.object(
+                dx, '_with_output', side_effect=only), patch.object(dx, '_call', return_value=0), patch.object(
+                source, '_open_output'), patch.object(source, '_read', return_value=None), patch.object(source, 'close') as close:
+            with self.assertRaisesRegex(dx.CaptureError, 'target.*首帧'):
+                source.open()
+            close.assert_called_once()
+
     def test_auto_tries_backends_in_order_until_first_success(self):
+        from backend.media.device.display import DisplayInfo
         from backend.media.video.capture.windows import dxgi_desktop_duplication as capture
 
         order = ["d3d11", "dxcam", "dxgi"]
+        display = DisplayInfo(0, r'\\.\DISPLAY1', 0, 0, 1920, 1080, True)
         for index, selected in enumerate(order):
             desktop = capture.DesktopCapture()
 
@@ -47,7 +87,8 @@ class WindowsCaptureFallbackTests(unittest.TestCase):
                     raise OSError("unsupported")
                 desktop.backend = name
 
-            with self.subTest(selected=selected), patch.object(
+            with self.subTest(selected=selected), patch(
+                    'backend.media.device.display.list_displays', return_value=[display]), patch.object(
                     desktop, "_open_backend", side_effect=open_backend) as start:
                 desktop.open()
                 self.assertEqual(desktop.backend, selected)
@@ -65,6 +106,103 @@ class WindowsCaptureFallbackTests(unittest.TestCase):
                 self.assertIn(f"{backend}: unsupported", result.exception.detail)
                 start.assert_called_once_with(backend)
                 self.assertEqual(desktop.backend, "")
+
+    def test_auto_same_output_gdi_and_all_failed_diagnostics(self):
+        from backend.media.device.display import DisplayInfo
+        from backend.media.video.capture.windows import dxgi_desktop_duplication as capture
+        from backend.media.video.capture.windows import gdi_capture as gdi
+        target = DisplayInfo(1, r'\\.\DISPLAY2', -1920, 0, 1920, 1080)
+        region = (-1500, 10, 4, 2)
+        desktop = capture.DesktopCapture(CaptureConfig(region=region))
+        original = desktop._open_backend
+
+        def attempt(name):
+            if name == 'gdi':
+                return original(name)
+            raise capture.CaptureError(name + (' DuplicateOutput 0x887A0004' if name == 'dxgi' else ' 首帧失败'))
+
+        with patch('backend.media.device.display.list_displays', return_value=[target]), patch.object(
+                desktop, '_open_backend', side_effect=attempt), patch.object(gdi, 'GdiCapture', autospec=True) as source:
+            desktop.open()
+            self.assertEqual(desktop.backend, 'gdi')
+            source.assert_called_once_with(region, target)
+            self.assertEqual(len(desktop.failures), 3)
+            desktop.close()
+            source.return_value.close.assert_called_once()
+            source.return_value.open.side_effect = capture.CaptureError('不可访问')
+            with self.assertRaises(capture.CaptureError) as error:
+                desktop.open()
+            self.assertIn('0x887A0004', error.exception.detail)
+            self.assertIn('不可访问', error.exception.detail)
+            self.assertEqual(len(desktop.failures), 4)
+
+    def test_gdi_requires_unambiguous_physical_display(self):
+        from backend.media.device.display import DisplayInfo
+        from backend.media.video.capture.windows.dxgi_capture import target_display
+        display = DisplayInfo(0, r'\\.\DISPLAY1', 0, 0, 100, 100, True)
+        with patch('backend.media.device.display.list_displays', return_value=[display]) as displays:
+            self.assertEqual(target_display(None), display)
+            self.assertIsNone(target_display((-1, 0, 100, 100)))
+            self.assertIsNone(target_display((98, 0, 4, 4)))
+            displays.return_value = [display, display]
+            self.assertIsNone(target_display(None))
+            displays.return_value = [DisplayInfo(0, 'primary', 0, 0, 100, 100, True)]
+            self.assertIsNone(target_display(None))
+
+    def test_gdi_top_down_bgra_ownership_monitor_removal_and_cleanup(self):
+        import ctypes as ct
+        from backend.media.device.display import DisplayInfo
+        from backend.media.video.capture.windows import gdi_capture as gdi
+        target = DisplayInfo(1, r'\\.\DISPLAY2', -4, 0, 4, 2)
+        source = gdi.GdiCapture(target.region, target)
+        pixels = ct.create_string_buffer(bytes(range(32)))
+
+        def create(dc, info, mode, bits, *args):
+            self.assertEqual(info._obj.bmiHeader.biHeight, -2)
+            self.assertEqual(info._obj.bmiHeader.biBitCount, 32)
+            bits._obj.value = ct.addressof(pixels)
+            return 15
+
+        def monitor(handle, info):
+            info._obj.name = target.name
+            info._obj.bounds = gdi.wt.RECT(-4, 0, 0, 2)
+            return True
+
+        with patch.object(gdi, 'target_display', return_value=target), patch.object(gdi, 'user32') as u, \
+                patch.object(gdi, 'gdi32') as g:
+            u.GetMonitorInfoW.side_effect = monitor
+            g.CreateDIBSection.side_effect = create
+            g.SelectObject.return_value = 23
+            first = source.open()
+            self.assertEqual((first.width, first.height, first.linesize), (4, 2, 16))
+            self.assertEqual(g.BitBlt.call_args.args[6:8], (-4, 0))
+            pixels[0] = 77
+            self.assertEqual(first.data, bytes(range(32)))
+            self.assertEqual(source.read().data[0], 77)
+            u.GetMonitorInfoW.side_effect = None
+            u.GetMonitorInfoW.return_value = False
+            with self.assertRaisesRegex(gdi.CaptureError, '已移除'):
+                source.read()
+            source.close()
+            source.close()
+            g.SelectObject.assert_called_with(g.CreateCompatibleDC.return_value, 23)
+            g.DeleteObject.assert_called_once_with(15)
+            g.DeleteDC.assert_called_once()
+            u.ReleaseDC.assert_called_once()
+            with self.assertRaises(gdi.CaptureError):
+                source.open()
+            self.assertEqual(u.ReleaseDC.call_count, 2)
+
+    def test_dxcam_unavailable_first_frame_does_not_block_or_publish_garbage(self):
+        from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture, CaptureError
+        desktop = DesktopCapture()
+        desktop._source = Mock()
+        ready = desktop._source._DXCamera__frame_available
+        ready.wait.return_value = False
+        with self.assertRaises(CaptureError):
+            desktop._read_dxcam(first=True)
+        ready.wait.assert_called_once_with(1)
+        desktop._source.get_latest_frame.assert_not_called()
 
     def test_native_dxgi_reuses_last_frame_on_timeout(self):
         from backend.media.video.capture.windows.dxgi_capture import DxgiCapture
@@ -114,6 +252,15 @@ class WindowsCaptureFallbackTests(unittest.TestCase):
 
 
 class VideoBudgetTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pacer_excludes_budget_and_scheduler_overshoot(self):
+        from backend.qos.pacing import RtpPacer
+        pacer = RtpPacer(300000, 5)
+        pacer.due = 10.2
+        with patch('backend.qos.pacing.time.perf_counter', side_effect=[10, 10.23, 10.234]), patch(
+                'backend.qos.pacing.asyncio.to_thread', new=AsyncMock()):
+            await pacer.send(bytes([128, 224]) + bytes(10), AsyncMock())
+        self.assertAlmostEqual(pacer.take_wait_ms(), 4)
+
     async def test_stale_frame_skipped_before_conversion_and_pts_preserved(self):
         from backend.transport.webrtc.media_track import DesktopTrack
         track = DesktopTrack.__new__(DesktopTrack)
@@ -160,6 +307,105 @@ class VideoBudgetTests(unittest.IsolatedAsyncioTestCase):
             encoder.force_keyframe = True
             encoder.encode(frame)
             self.assertEqual(context.bit_rate, 3000000)
+
+
+class VideoProgressTests(unittest.TestCase):
+    def test_cross_window_first_stopped_stage_and_recovery_paint(self):
+        from backend.qos.stats import VideoMetrics
+        stages = ['rtp', 'assembled', 'received', 'decoding', 'decoded', 'delivered', 'submitted', 'drawn']
+        for stopped in ('rtp', 'assembled', 'decoded', 'drawn'):
+            with self.subTest(stopped=stopped), patch('backend.qos.stats.time.monotonic', return_value=0) as clock:
+                metrics = VideoMetrics()
+                for name in stages:
+                    metrics.record(name, 0)
+                metrics.snapshot(1)
+                for now in (1.7, 2.7, 7.7, 8.406):
+                    clock.return_value = now
+                    for name in stages[:stages.index(stopped)]:
+                        metrics.record(name, 123)
+                    window = metrics.snapshot(1)
+                    self.assertEqual(window['stalled_stage'], stopped)
+                    self.assertEqual(window['age_ms']['drawn'], round(now * 1000, 2))
+                    self.assertNotIn('drawn', window['counts'])
+                metrics.recovered(8, 456)
+                metrics.record('drawn', 123)
+                self.assertNotIn('recovery_drawn', metrics.snapshot(1)['counts'])
+                clock.return_value = 8.5
+                metrics.record('drawn', 457)
+                self.assertEqual(metrics.snapshot(1)['timings']['recovery_draw_ms']['max'], 500)
+
+    def test_gap_requires_ongoing_packets_and_multiple_frame_timestamps(self):
+        from backend.qos.stats import VideoMetrics
+        from backend.transport.webrtc.media_track import VideoJitterBuffer
+        q, metrics = Mock(), VideoMetrics()
+        jitter = VideoJitterBuffer(q, metrics, 60)
+
+        def add(seq, pts):
+            return jitter.add(SimpleNamespace(sequence_number=seq, timestamp=pts, marker=True,
+                                              ssrc=1, _data=b'x'))[1]
+        with patch('backend.transport.webrtc.media_track.time.monotonic', return_value=0) as clock:
+            add(65534, 0)
+            self.assertEqual(add(65535, 1).timestamp, 0)
+            add(1, 3)
+            clock.return_value = .1
+            self.assertEqual(add(0, 2).timestamp, 1)
+            add(2, 4)
+            jitter.check_progress(.4)
+            q.recover.assert_not_called()
+            add(4, 6)
+            jitter.check_progress(1)
+            q.recover.assert_not_called()
+            clock.return_value = 1.01
+            add(5, 7)
+            jitter.check_progress(1.02)
+            q.recover.assert_called_once_with(stage='assembled')
+            self.assertIsNone(add(3, 5))
+            self.assertIsNone(add(6, 8))
+            self.assertEqual(add(7, 9).timestamp, 8)
+            counts = metrics.snapshot(1)['counts']
+            self.assertEqual(counts['rtp_missing'], 2)
+            self.assertEqual(counts['rtp_late'], 1)
+            self.assertEqual(counts['jitter_stalled'], 1)
+
+    def test_low_fps_static_no_false_reset(self):
+        from backend.transport.webrtc.media_track import VideoJitterBuffer
+        q = Mock()
+        jitter = VideoJitterBuffer(q, None, 1)
+        with patch('backend.transport.webrtc.media_track.time.monotonic', return_value=0) as clock:
+            for i in range(10):
+                clock.return_value = i
+                jitter.add(SimpleNamespace(sequence_number=i, timestamp=i * 90000, marker=True, ssrc=5, _data=b'x'))
+                jitter.check_progress(i + .9)
+            jitter.check_progress(200)
+        q.recover.assert_not_called()
+
+    def test_pressure_worker_windows_pipe_eof_keeps_last_events(self):
+        from scripts.benchmark_remote import _pressure_events
+        pipe = Mock()
+        messages = [{'kind': 'loaded'}, {'kind': 'unloaded'}]
+        pipe.poll.side_effect = [True, True, BrokenPipeError(109, 'closed')]
+        pipe.recv.side_effect = messages
+        self.assertEqual(list(_pressure_events(pipe)), messages)
+        pipe.poll.side_effect = [True]
+        pipe.recv.side_effect = EOFError()
+        self.assertEqual(list(_pressure_events(pipe)), [])
+
+    def test_benchmark_gaps_include_edges_and_missing_load_is_not_success(self):
+        from scripts.benchmark_remote import _border_times, _worst_gap, _p95, _pressure_ok
+        self.assertEqual(_border_times('combined', 46), [7, 31])
+        self.assertEqual(_border_times('border', 91), [7, 31, 46, 69])
+        self.assertEqual(_border_times('pause', 91), [])
+        self.assertEqual(_worst_gap([], 0, 2), 2000)
+        self.assertEqual(_worst_gap([1, 1.5], 0, 2), 1000)
+        self.assertEqual(_worst_gap([.1, .5], 0, 2), 1500)
+        self.assertEqual(_p95(range(1, 101)), 95)
+        events = [dict(kind='unloaded', at=54, mb=0)]
+        self.assertFalse(_pressure_ok(events, 91))
+        events.insert(0, dict(kind='loaded', at=14))
+        events[1]['mb'] = 256
+        self.assertTrue(_pressure_ok(events, 91))
+        self.assertFalse(_pressure_ok(events, 88))
+        self.assertFalse(_pressure_ok(events + [dict(kind='guard')], 91))
 
 
 class RtcRecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -210,6 +456,33 @@ class RtcRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.q.recover()
         self.q.put(None)
         self.assertIsNone(self.q.get_nowait())
+
+    async def test_burst_retains_latest_complete_idr_and_contiguous_suffix(self):
+        self.assertTrue(self.feed(self.packets[0]))
+        for index, kind in enumerate([1, 0, 1, 0, 1]):
+            self.q.put((None, SimpleNamespace(data=self.packets[kind].data, timestamp=index * 3000)))
+        self.assertEqual(self.q.status()['depth'], 2)
+        self.assertFalse(self.q.waiting_keyframe)
+        first = self.q.get_nowait()[1]
+        self.assertEqual(first.timestamp, 9000)
+        self.assertTrue(first._elink_reset)
+        self.assertTrue(self.q.decode(first))
+        self.assertTrue(self.q.decode(self.q.get_nowait()[1]))
+        self.assertIsNone(self.q.recovering_since)
+        self.assertFalse(self.failures)
+
+    async def test_repeated_overflow_does_not_extend_deadline_or_publish_after_close(self):
+        self.q.recover(stage='assembled')
+        since = self.q.recovering_since
+        for _ in range(3):
+            for packet in [self.packets[0]] + [self.packets[1]] * 4:
+                self.q.put((None, SimpleNamespace(data=packet.data, timestamp=packet.pts)))
+            self.assertEqual(self.q.recovering_since, since)
+            self.assertEqual(self.q.status()['stage'], 'assembled')
+        self.cleanup()
+        await asyncio.sleep(.15)
+        self.receiver._send_rtcp_pli.assert_not_awaited()
+        self.assertFalse(self.failures)
 
     async def test_old_queued_frame_is_ignored_and_cached_parameters_restore_idr(self):
         from aiortc.codecs.h264 import H264Encoder

@@ -260,6 +260,7 @@ class SessionService(QObject):
     host_prepared = Signal()
     input_available = Signal(bool)
     cursor_changed = Signal(object)
+    input_recovery = Signal(object, object)
     _frame_pending = Signal(int)
     capabilities_changed = Signal()
     codec_validated = Signal(int, str)
@@ -277,6 +278,11 @@ class SessionService(QObject):
         self._input_lock = threading.RLock()
         self._input_epoch = 0
         self._input_captured = False
+        self._recovering = False
+        self._pending_position = None
+        self._moves_sent = 0
+        self._progress_supported = False
+        self._reset_input_progress()
         self._input_error_id = ""
         self._capture_region = None
         self._viewer_live: ViewerSettings | None = None
@@ -297,6 +303,7 @@ class SessionService(QObject):
         self.error_context: dict = {}
         self._frame_lock = threading.Lock()
         self._frame_generation = 0
+        self._submitted_frame = None
         self._latest_frame = None
         self._frame_notified = False
         self._presented = 0
@@ -378,6 +385,7 @@ class SessionService(QObject):
     def _clear_frames(self) -> None:
         with self._frame_lock:
             self._frame_generation += 1
+            self._submitted_frame = None
             self._latest_frame = None
             self._frame_notified = False
 
@@ -402,17 +410,25 @@ class SessionService(QObject):
             if generation != self._frame_generation:
                 return
             latest, self._latest_frame = self._latest_frame, None
+            if latest is not None:
+                self._submitted_frame = latest[0]
+            metrics = self._video_metrics
             self._frame_notified = False
         if latest is not None:
             frame, entered = latest
             self._stats.extra["delivery_ms"] = (time.perf_counter() - entered) * 1000
-            self._video_metrics.record('submitted', frame.pts, ui_queue_ms=self._stats.extra['delivery_ms'])
+            metrics.record('submitted', frame.pts, ui_queue_ms=self._stats.extra['delivery_ms'])
             self.frame_ready.emit(frame)
 
     def frame_presented(self) -> None:
-        self._presented += 1
-        paint = getattr(self.sender(), 'last_paint', None)
-        if paint is not None:
+        preview = self.sender()
+        paint = getattr(preview, 'last_paint', None)
+        with self._frame_lock:
+            if (paint is None or self._submitted_frame is None or self._stop.is_set()
+                    or getattr(preview, '_drawn_frame', None) is not self._submitted_frame):
+                return
+            self._submitted_frame = None
+            self._presented += 1
             pts, elapsed, total = paint
             self._video_metrics.record('drawn', pts, paint_ms=elapsed, submit_to_draw_ms=total)
 
@@ -537,6 +553,7 @@ class SessionService(QObject):
         self.failure_details = {}
         self._input_error_id = ""
         self._mode = mode
+        self._progress_supported = False
         self._expected_stop.clear()
         self._stop.clear()
         self._clear_frames()
@@ -827,7 +844,7 @@ class SessionService(QObject):
                     "0.0.0.0", settings.control_port, server_side=True, timeout_s=30.0
                 )
                 self._control = channel
-                self._input_session = InputSession(self._inject_remote_input)
+                self._input_session = InputSession(self._inject_remote_input, notify=channel.send_command)
                 channel.on_message(lambda message: self._on_remote_input(message, settings)
                                    if self._control is channel and not self._stop.is_set() else None)
                 self.control_changed.emit(f"等待控制端连接 :{settings.control_port}")
@@ -895,13 +912,8 @@ class SessionService(QObject):
                 self.input_available.emit(True)
                 channel.send_command(ControlCommand("mouse_mode", {"mode": mouse_mode(settings.mouse_mode)}))
                 while not self._stop.wait(0.5) and channel.state == ChannelState.OPEN:
-                    with self._input_lock:
-                        if self._input_captured:
-                            channel.send_command(ControlCommand("input_focus", {
-                                "active": True, "epoch": self._input_epoch,
-                            }))
-                        else:
-                            channel.send_ping()
+                    if not self.input_heartbeat(channel):
+                        channel.send_ping()
             except Exception as exc:
                 if not self._stop.is_set():
                     save_error(exc, context={**self.error_context, "stage": "control",
@@ -934,6 +946,117 @@ class SessionService(QObject):
                 self._stop_clipboard()
                 self._stop_gamepad()
 
+    def _reset_input_progress(self):
+        self._last_report = self._beat_at = self._motion_at = time.monotonic()
+        self._last_seq = self._last_beat = self._moves_sent = 0
+        self._last_motion = 0.0
+        self._received_moves = self._merged_moves = 0
+        self._retry_at = self._recover_until = 0.0
+        self._stall_pending = False
+
+    def _input_progress(self, progress):
+        if not isinstance(progress, dict) or not all(type(progress.get(k)) is int
+                                                     for k in ('epoch', 'seq', 'beats')):
+            return
+        with self._input_lock:
+            self._progress_supported = True
+            self._last_report = now = time.monotonic()
+            self._stats.extra['input_remote'] = progress
+            if self._input_captured and progress['epoch'] == self._input_epoch:
+                if progress['beats'] > self._last_beat:
+                    self._last_beat, self._beat_at = progress['beats'], now
+                if self._last_seq < progress['seq'] <= self._moves_sent:
+                    self._last_seq, self._motion_at = progress['seq'], now
+
+    def _input_stall(self, now):
+        if not self._progress_supported:
+            return None
+        if now - self._last_report >= 2:
+            return '进度回传中断'
+        if now - self._beat_at >= 2:
+            return '心跳无进展'
+        if (self._moves_sent - self._last_seq >= 3 and now - self._last_motion < .5
+                and now - self._motion_at >= 1):
+            return '移动无进展'
+
+    def input_heartbeat(self, channel) -> bool:
+        with self._input_lock:
+            if not self._input_captured or channel is not self._control:
+                return False
+            now = time.monotonic()
+            if self._recovering:
+                if now >= self._recover_until:
+                    self._end_recovery(channel)
+                    return False
+                if now >= self._retry_at:
+                    self._retry_at = now + .5
+                    self.input_recovery.emit(channel, ControlCommand('input_retry', {'epoch': self._input_epoch}))
+                return True
+            reason = self._input_stall(now)
+            if reason and not self._stall_pending:
+                self._stall_pending = True
+                self.input_recovery.emit(channel, ControlCommand('input_stalled', {'epoch': self._input_epoch}))
+                return True
+            channel.send_command(ControlCommand('input_focus', {
+                'active': True, 'epoch': self._input_epoch}))
+            return True
+
+    def _end_recovery(self, channel):
+        self.set_input_focus(False)
+        self.log.emit('输入恢复超时，已释放控制。点击画面可重新接管。', 'warn')
+        self.input_recovery.emit(channel, ControlCommand('input_timeout', {'epoch': self._input_epoch}))
+
+    def recover_input(self, channel, message, allowed: bool) -> None:
+        # The UI may have released capture or switched peers since the signal was queued.
+        with self._input_lock:
+            if (channel is not self._control or not self._input_captured or self._stop.is_set()
+                    or channel.state != ChannelState.OPEN or self._mode != 'viewer'
+                    or message.args['epoch'] != self._input_epoch):
+                return
+            if not allowed or not self._viewer_live or not self._viewer_live.control_enabled:
+                self.set_input_focus(False)
+                return
+            now = time.monotonic()
+            if self._recovering and now >= self._recover_until:
+                self._end_recovery(channel)
+                return
+            if message.name == 'input_ready':
+                if self._recovering:
+                    self._recovering = False
+                    self._beat_at = self._motion_at = self._last_report = now
+                    latest, self._pending_position = self._pending_position, None
+                    logger.info('输入恢复成功 epoch=%d', self._input_epoch)
+                    if latest is not None:
+                        self.send_input(latest)
+                return
+            if message.name == 'input_retry':
+                if not self._recovering:
+                    return
+            else:
+                if self._recovering:
+                    return
+                reason = self._input_stall(now) if message.name == 'input_stalled' else '心跳超时'
+                self._stall_pending = False
+                if not reason:
+                    return
+                logger.info('重新申请接管 原因=%s 失效epoch=%d 已发移动=%d', reason, self._input_epoch, self._moves_sent)
+                latest = self._motion_sender.latest
+                if (latest and latest.extra.get('epoch') == self._input_epoch
+                        and latest.extra.get('coordinates') == 'normalized' and self._moves_sent > self._last_seq):
+                    self._pending_position = latest
+                self._input_epoch += 1
+                self._reset_input_progress()
+                self._recovering = True
+                self._recover_until = now + 2
+                self._retry_at = now + .5
+            try:
+                channel.send_command(ControlCommand('input_focus', {
+                    'active': True, 'epoch': self._input_epoch, 'recover': True}))
+            except Exception as exc:
+                self.set_input_focus(False)
+                self._input_failure(exc)
+                self.input_available.emit(False)
+
     def set_input_focus(self, active: bool) -> bool:
         with self._input_lock:
             channel = self._control
@@ -943,8 +1066,15 @@ class SessionService(QObject):
                 return False
             if active == self._input_captured:
                 return True
+            if not active:
+                logger.info('主控释放 epoch=%d 已发移动=%d', self._input_epoch, self._moves_sent)
+            self._reset_input_progress()
+            self._recovering = False
+            self._pending_position = None
             self._input_captured = active
             self._input_epoch += 1
+            if active:
+                logger.info('主控接管 epoch=%d', self._input_epoch)
             try:
                 if channel is not None and channel.state == ChannelState.OPEN and self._mode == "viewer":
                     channel.send_command(ControlCommand("input_focus", {
@@ -960,18 +1090,35 @@ class SessionService(QObject):
         with self._input_lock:
             if not self._input_captured or self._control is None:
                 return False
+            if event.event_type == EventType.MOUSE_MOVE:
+                self._received_moves += 1
+            if self._recovering:
+                if event.event_type == EventType.MOUSE_MOVE and event.extra.get('coordinates') == 'normalized':
+                    self._merged_moves += int(self._pending_position is not None)
+                    self._pending_position = event
+                return True
             try:
                 event.extra = {**event.extra, "epoch": self._input_epoch}
+                send = self._control.send_event
                 if event.event_type == EventType.MOUSE_MOVE:
+                    now = time.monotonic()
+                    if self._moves_sent == self._last_seq or now - self._last_motion >= .5:
+                        self._motion_at = now
+                    self._last_motion = now
                     event = self._motion_sender.prepare(event)
+                    # The first absolute position must not overtake input_focus.
+                    if event.extra['motion_seq'] == 1 and event.extra.get('coordinates') == 'normalized':
+                        send = getattr(self._control, 'send_reliable_event', send)
                 elif event.event_type in {EventType.MOUSE_BUTTON, EventType.MOUSE_WHEEL}:
                     latest = self._motion_sender.latest
                     if latest is not None and latest.extra.get("epoch") == self._input_epoch:
                         reliable = getattr(self._control, "send_reliable_event", self._control.send_event)
                         reliable(latest)
-                self._control.send_event(event)
+                send(event)
+                self._moves_sent += event.event_type == EventType.MOUSE_MOVE
                 return True
             except Exception as exc:
+                logger.warning('输入发送失败 epoch=%d 已发移动=%d', self._input_epoch, self._moves_sent)
                 self._input_captured = False
                 self._input_failure(exc)
                 self.input_available.emit(False)
@@ -1069,7 +1216,11 @@ class SessionService(QObject):
 
     def _on_remote_event(self, message, settings: ViewerSettings) -> None:
         if isinstance(message, ControlCommand):
-            if message.name == "cursor":
+            if message.name in {'input_expired', 'input_ready'}:
+                if isinstance(message.args, dict) and type(message.args.get('epoch')) is int:
+                    self.input_recovery.emit(self._control, message)
+            elif message.name == "cursor":
+                self._input_progress(message.args.get('input_progress'))
                 self.cursor_changed.emit(message.args)
             elif message.name == "host_stats":
                 self._stats.extra["encoder"] = str(message.args.get("encoder", "--"))

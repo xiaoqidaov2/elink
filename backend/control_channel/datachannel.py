@@ -118,6 +118,10 @@ class RtcControlChannel(ControlChannel):
         self.loop, self.failure = loop, failure
         self.channels = {}
         self._pending = 0
+        self._latest_move = None
+        self._motion_stats = {}
+        self._submitted = {'control': 0, 'motion': 0}
+        self._received = {'control': 0, 'motion': 0}
         from .udp_motion import GamepadOrder
         self.order = GamepadOrder()
 
@@ -125,7 +129,7 @@ class RtcControlChannel(ControlChannel):
         if channel.label not in {"control", "motion"} or channel.label in self.channels:
             raise TransportClosedError("无效或重复的数据通道")
         self.channels[channel.label] = channel
-        channel.on("message", self._message)
+        channel.on("message", lambda data: self._message(data, channel.label))
         channel.on("close", lambda: setattr(self, "state", ChannelState.CLOSED))
         channel.on("open", self.open)
         self.open()
@@ -135,33 +139,67 @@ class RtcControlChannel(ControlChannel):
                 and all(c.readyState == "open" for c in self.channels.values())):
             self.state = ChannelState.OPEN
 
-    def _message(self, data):
+    def _message(self, data, label):
         if not isinstance(data, bytes):
             return
+        self._received[label] += 1
         for kind, payload in protocol.FrameDecoder().push(data):
             if kind == protocol.FrameType.JSON:
                 event = protocol.decode_json(payload)
                 if self.order.accept(event):
                     self._dispatch(payload)
 
-    def _send(self, label, data):
+    def snapshot(self):
+        with self._lock:
+            return dict(self._motion_stats, pending=self._pending,
+                        tx=self._submitted.copy(), rx=self._received.copy(),
+                        buffered={k: v.bufferedAmount for k, v in self.channels.items()})
+
+    def _send(self, label, data, *, move=None):
         if self.state != ChannelState.OPEN:
             raise TransportClosedError("WebRTC 控制通道未连接")
         with self._lock:
+            stats = None
+            absolute = move is not None and label == 'motion' and move.extra.get('coordinates') == 'normalized'
+            if move is not None:
+                epoch = move.extra.get('epoch')
+                if self._motion_stats.get('epoch', -1) != epoch:
+                    self._motion_stats = dict(epoch=epoch, queued=0, merged=0, submitted=0, dropped=0)
+                stats = self._motion_stats
+                if absolute and self._latest_move is not None and self._latest_move[0] is stats:
+                    self._latest_move[1] = data
+                    stats['merged'] += 1
+                    return
             if self._pending >= 512:
                 raise TransportClosedError("可靠控制消息积压超限")
+            if stats is not None:
+                stats['queued'] += 1
+            # Do not merge movements across a reliable button/focus boundary.
+            self._latest_move = [stats, data] if absolute else None
+            slot = self._latest_move
             self._pending += 1
 
         def send():
             try:
+                payload = data
+                if absolute:
+                    with self._lock:
+                        payload = slot[1]
+                        if self._latest_move is slot:
+                            self._latest_move = None
                 channel = self.channels[label]
                 if channel.readyState != "open":
                     raise TransportClosedError("WebRTC 控制通道已关闭")
                 if channel.bufferedAmount > 256 * 1024:
                     if label == "motion":
+                        if stats is not None:
+                            stats['dropped'] += 1
                         return
                     raise TransportClosedError("可靠控制缓冲超限")
-                channel.send(data)
+                channel.send(payload)
+                self._submitted[label] += 1
+                if stats is not None:
+                    stats['submitted'] += 1
             except Exception as exc:
                 self.state = ChannelState.FAILED
                 self.failure(exc)
@@ -177,10 +215,11 @@ class RtcControlChannel(ControlChannel):
         event = self.order.prepare(event)
         label = ("motion" if event.event_type in (protocol.EventType.MOUSE_MOVE, protocol.EventType.GAMEPAD)
                  else "control")
-        self._send(label, protocol.encode_json(event))
+        self._send(label, protocol.encode_json(event),
+                   move=event if event.event_type == protocol.EventType.MOUSE_MOVE else None)
 
     def send_reliable_event(self, event):
-        self._send("control", protocol.encode_json(event))
+        self._send("control", protocol.encode_json(event), move=event)
 
     def send_ping(self):
         pass

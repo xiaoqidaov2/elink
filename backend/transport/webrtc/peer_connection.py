@@ -204,6 +204,10 @@ class RtcSession:
         except Exception:
             logger.debug("记录 WebRTC 失败状态时发生错误", exc_info=True)
         self._failure = exc
+        if type(exc).__name__ == 'CaptureError':
+            # Notify before closing the peer: track-ended can otherwise win the negotiation race.
+            self.service.record_failure(exc)
+            self.service.state_changed.emit('error', str(exc))
         self.service._stop.set()
 
     def _task(self, coroutine):
@@ -397,8 +401,10 @@ class RtcSession:
             self._resource_read = None
             self._effective_fps = self.settings.fps
             self._adaptation = VideoAdaptation(self.settings.fps, self.settings.bitrate_kbps)
-            self.service._input_session = InputSession(self.service._inject_remote_input)
-            self.control.on_message(lambda event: self.service._on_remote_input(event, self.settings))
+            self.service._input_session = InputSession(self.service._inject_remote_input,
+                                                       notify=self.control.send_command)
+            self.control.on_message(lambda event: self.service._on_remote_input(event, self.settings)
+                                    if self.service._control is self.control and not self.service._stop.is_set() else None)
             capture = build_capture(self.config)
             self.service._pipeline.capture = capture
             video = DesktopTrack(capture, self.fail, self.metrics)
@@ -413,14 +419,18 @@ class RtcSession:
                 lambda exc: self.service.log.emit(f"系统声音采集不可用：{exc}", "warn")))
             self.pc.addTrack(self.tracks[-1])
             self.control.attach(self.pc.createDataChannel("control", ordered=True))
-            self.control.attach(self.pc.createDataChannel("motion", ordered=False, maxRetransmits=0))
+            # Keep both streams reliable on the shared SCTP association. Motion
+            # stays unordered: the receiver discards late positions by sequence.
+            self.control.attach(self.pc.createDataChannel("motion", ordered=False))
         else:
-            self.control.on_message(lambda event: self.service._on_remote_event(event, self.settings))
+            self.control.on_message(lambda event: self.service._on_remote_event(event, self.settings)
+                                    if self.service._control is self.control and not self.service._stop.is_set() else None)
             transceiver = self.pc.addTransceiver("video", direction="recvonly")
             self.pc.addTransceiver("audio", direction="recvonly")
             self.adapter = registry.create_decoder(codec, self.settings.decoder, stream, self.config.encode)
             self.adapter.output_callback = None
-            self._receiver_cleanup = tune_receiver(transceiver.receiver, self.adapter, self.fail, stats, self.metrics)
+            self._receiver_cleanup = tune_receiver(transceiver.receiver, self.adapter, self.fail, stats,
+                                                   self.metrics, fps=self.config.capture.fps)
             self.adapter = self._receiver_cleanup.decoder
             self.renderer.metrics = self.metrics
             self.renderer.open()
@@ -561,6 +571,7 @@ class RtcSession:
         if self._adjusting or self._update_lock.locked() or not self._connected:
             return
         change = controller.decide(sample, self._effective_fps, self.config.encode.bitrate_kbps)
+        stats.extra['adaptation_hold'] = controller.hold_reason
         if change:
             self._adjusting = True
             self._task(self._adjust_video(controller, *change))
@@ -572,6 +583,7 @@ class RtcSession:
         await self.prepare()
         self.service._rtc_ready.set()
         available = False
+        next_progress = 0.0
         try:
             while not self.service._stop.is_set():
                 while not self.service._rtc_inbox.empty():
@@ -583,12 +595,18 @@ class RtcSession:
                         self.service.control_changed.emit("WebRTC 控制通道已连接")
                     if self.service.mode == "host":
                         capture = self.service._pipeline.capture
-                        self.control.send_command(ControlCommand("cursor", getattr(capture, "cursor_state", {})))
+                        cursor = getattr(capture, "cursor_state", {})
                         if self.service._input_session:
                             self.service._input_session.watchdog()
-                    elif self.service._input_captured:
-                        self.control.send_command(ControlCommand("input_focus", {
-                            "active": True, "epoch": self.service._input_epoch}))
+                            now = time.monotonic()
+                            if now >= next_progress:
+                                next_progress = now + .25
+                                progress = self.service._input_session.progress()
+                                self.service.stats.extra['input_local'] = progress
+                                cursor = {**cursor, 'input_progress': progress}
+                        self.control.send_command(ControlCommand("cursor", cursor))
+                    else:
+                        self.service.input_heartbeat(self.control)
                 elif available:
                     raise NetworkError("WebRTC 控制通道已断开")
                 if time.monotonic() - self._last_stats >= 1:
@@ -603,6 +621,14 @@ class RtcSession:
         from backend.control_channel.protocol import ControlCommand
         stats = self.service.stats
         extra = stats.extra
+        extra['input_channel'] = self.control.snapshot()
+        if self.service.mode == 'viewer':
+            with self.service._input_lock:
+                extra['input_local'] = dict(epoch=self.service._input_epoch,
+                                            generated=self.service._received_moves,
+                                            merged=self.service._merged_moves,
+                                            sent=self.service._moves_sent,
+                                            recovering=self.service._recovering)
         extra.pop("packet_loss_percent", None)
         report = await self.pc.getStats()
         network_bytes = 0
@@ -635,6 +661,9 @@ class RtcSession:
         if host:
             self._sample_video(now, feedback, stats, pipeline_stats)
         window = self.metrics.snapshot(interval)
+        window['session'] = id(self)
+        if not host and hasattr(self, '_receiver_cleanup'):
+            window['decode_queue'] = self._receiver_cleanup.status()
         window['transport_kbps'] = round(stats.bitrate_kbps, 2)
         window['loss_percent'] = extra.get('packet_loss_percent')
         if host:

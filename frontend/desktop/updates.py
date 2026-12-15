@@ -1,4 +1,4 @@
-"""Verified GitHub portable updates; directory replacement runs after exit."""
+"""Verified Windows updates for installed and portable builds."""
 
 import hashlib
 import json
@@ -57,7 +57,7 @@ def read_small(url, limit):
     return value
 
 
-def select_release(entries, current=__version__, include_preview=True):
+def select_release(entries, current=__version__, include_preview=True, *, scope='portable'):
     candidates = []
     for entry in entries:
         try:
@@ -67,36 +67,68 @@ def select_release(entries, current=__version__, include_preview=True):
                 continue
             if key <= version_key(current):
                 continue
-            version = tag.removeprefix("v")
-            name = f"Elink-{version}-windows-x64.zip"
-            assets = {asset["name"]: asset for asset in entry["assets"]}
-            urls = {}
-            for filename in (name, "SHA256SUMS.txt"):
-                asset = assets[filename]
-                url = f"{RELEASES_URL}/download/{tag}/{filename}"
-                if (asset["browser_download_url"] != url or type(asset["size"]) is not int
-                        or not 0 < asset["size"] <= MAX_DOWNLOAD):
-                    raise ValueError("发布资产无效")
-                urls[filename] = url
-            candidates.append((key, dict(version=version, tag=tag, name=name, urls=urls,
-                                         size=assets[name]["size"], page=f"{RELEASES_URL}/tag/{tag}")))
+            candidates.append((key, entry))
         except (KeyError, TypeError, ValueError):
             continue
-    return max(candidates, key=lambda item: item[0])[1] if candidates else None
+    if not candidates:
+        return None
+    entry = max(candidates, key=lambda item: item[0])[1]
+    tag = entry['tag_name']
+    version = tag.removeprefix('v')
+    suffix = '.zip' if scope == 'portable' else '-setup.exe'
+    name = f'Elink-{version}-windows-x64{suffix}'
+    urls = {}
+    for filename in (name, 'SHA256SUMS.txt'):
+        matches = [a for a in entry.get('assets', []) if a.get('name') == filename]
+        url = f'{RELEASES_URL}/download/{tag}/{filename}'
+        if len(matches) != 1:
+            raise ValueError(f'发现 {version}，缺少唯一的更新文件：{filename}')
+        size = matches[0].get('size')
+        if matches[0].get('browser_download_url') != url or type(size) is not int or not 0 < size <= MAX_DOWNLOAD:
+            raise ValueError(f'更新文件来源或大小无效：{filename}')
+        urls[filename] = url
+        if filename == name:
+            package_size = size
+    return dict(version=version, tag=tag, name=name, urls=urls, size=package_size, scope=scope)
 
 
 def check_release(include_preview=True):
-    return select_release(json.loads(read_small(API_URL, 4 * 1024 * 1024)), include_preview=include_preview)
+    target = installation_dir()
+    scope = installation_scope(target) if target else 'portable'
+    return select_release(json.loads(read_small(API_URL, 4 * 1024 * 1024)),
+                          include_preview=include_preview, scope=scope)
 
 
 def installation_dir():
     if sys.platform != "win32" or not getattr(sys, "frozen", False):
         return None
-    target = Path(sys.executable).resolve().parent
-    if (any(target.glob("unins*.exe")) or target.is_symlink()
-            or (data_dir().resolve() == target or target in data_dir().resolve().parents)):
+    target = Path(sys.executable).parent
+    if (target.resolve() != target or target.is_symlink() or not (target / 'Elink.exe').is_file()
+            or not (target / '_internal').is_dir() or data_dir().resolve().is_relative_to(target)):
         return None
     return target
+
+
+def installation_scope(target):
+    import winreg
+
+    key = r'Software\Microsoft\Windows\CurrentVersion\Uninstall\{A4735807-684B-4757-9EE5-88AFA2E6E791}_is1'
+    scopes = set()
+    for hive, scope in ((winreg.HKEY_CURRENT_USER, 'currentuser'), (winreg.HKEY_LOCAL_MACHINE, 'allusers')):
+        for view in (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY):
+            try:
+                with winreg.OpenKey(hive, key, 0, winreg.KEY_READ | view) as handle:
+                    location = winreg.QueryValueEx(handle, 'InstallLocation')[0]
+                    if location and Path(location).resolve() == target:
+                        scopes.add(scope)
+            except FileNotFoundError:
+                continue
+    uninstallers = list(target.glob('unins*.exe'))
+    if not scopes and not uninstallers and not any(target.glob('unins*.dat')):
+        return 'portable'
+    if len(scopes) == 1 and any(p.with_suffix('.dat').is_file() for p in uninstallers):
+        return scopes.pop()
+    raise ValueError('无法确认原安装范围，已停止自动更新。')
 
 
 def extract_verified(archive, destination, cancelled):
@@ -152,14 +184,20 @@ def prepare_update(release, target, cancelled, progress):
                 digest.update(chunk)
                 output.write(chunk)
                 progress(received, release["size"])
+        if cancelled.is_set():
+            raise InterruptedError('更新已取消')
+        progress(0, 0)
         if received != release["size"] or digest.hexdigest().lower() != matches[0][0].lower():
             raise ValueError("更新包大小或 SHA-256 校验失败")
+        if release['scope'] != 'portable':
+            staging = Path(tempfile.mkdtemp(prefix='.Elink-update-', dir=root))
+            archive.replace(staging / 'setup.exe')
+            release['sha256'] = digest.hexdigest()
+            return staging
         executable = extract_verified(archive, workspace / "payload", cancelled)
-        environment = native_environment()
-        result = subprocess.run([str(executable), "--version"], capture_output=True, text=True,
-                                timeout=30, env=environment,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        if result.returncode or result.stdout.strip() != release["version"]:
+        # The windowed PyInstaller executable has no stdout for --version.
+        info = json.loads((executable.parent / 'build-info.json').read_text(encoding='utf-8'))
+        if info.get('elink') != release['version']:
             raise ValueError("更新程序版本校验失败")
         if cancelled.is_set():
             raise InterruptedError("更新已取消")
@@ -182,11 +220,17 @@ def native_environment():
     return environment
 
 
-def launch_helper(workspace, target, root):
+def launch_helper(workspace, target, root, release=None):
+    metadata = {}
+    if release:
+        if installation_dir() != target or installation_scope(target) != release['scope']:
+            raise ValueError('更新期间安装目录或安装范围发生变化。')
+        metadata = dict(scope=release['scope'], version=release['version'],
+                        previous_version=__version__, sha256=release.get('sha256'))
     script = workspace / "apply-update.ps1"
     shutil.copy2(resource_dir() / script.name, script)
     plan = workspace / "plan.json"
-    plan.write_text(json.dumps(dict(target=str(target), workspace=str(workspace),
+    plan.write_text(json.dumps(dict(**metadata, target=str(target), workspace=str(workspace),
                                    parent_pid=os.getpid(), data_root=str(root.resolve()))), encoding="utf-8")
     executable = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     process = subprocess.Popen(
@@ -201,4 +245,6 @@ def launch_helper(workspace, target, root):
         if process.poll() is not None:
             break
         time.sleep(.05)
-    raise RuntimeError("更新助手未就绪，当前应用继续运行。")
+    log = workspace / 'update.log'
+    detail = log.read_text(encoding='utf-8-sig', errors='replace')[:400] if log.is_file() else ''
+    raise RuntimeError(f'更新助手未就绪，当前应用继续运行。{detail}')

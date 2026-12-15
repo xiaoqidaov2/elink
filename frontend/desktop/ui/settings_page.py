@@ -211,9 +211,10 @@ class SettingsPage(QWidget):
             widget.setChecked(checked)
             widget.blockSignals(False)
 
-    def set_update_busy(self, text, *, downloading=False):
+    def set_update_busy(self, text, *, downloading=False, busy=False):
         self.update_status.setText(text)
-        self.check_update.setEnabled(not text or text not in {"正在检测更新…", "正在下载更新…", "正在准备更新…"})
+        self.check_update.setEnabled(not (busy or downloading))
+        self.update_previews.setEnabled(not (busy or downloading))
         self.cancel_update.setVisible(downloading)
         self.update_progress.setVisible(downloading)
 

@@ -27,6 +27,9 @@ class VideoMetrics:
     def __init__(self):
         self._lock = threading.Lock()
         self._last = {}
+        self._progress = {}
+        self._started = time.monotonic()
+        self._await_draw = None
         self._counts = Counter()
         self._samples = defaultdict(lambda: deque(maxlen=512))
 
@@ -38,19 +41,39 @@ class VideoMetrics:
                     self._samples[stage + '_gap_ms'].append((now - self._last[stage][0]) * 1000)
                 self._last[stage] = now, pts
                 self._counts[stage] += 1
+                stamp = self._progress[stage] = time.monotonic()
+                if stage == 'drawn' and self._await_draw:
+                    since, first_pts = self._await_draw
+                    if pts is not None and pts >= first_pts:
+                        self._samples['recovery_draw_ms'].append((stamp - since) * 1000)
+                        self._counts['recovery_drawn'] += 1
+                        self._await_draw = None
             if counts:
                 self._counts.update(counts)
             for name, value in timings.items():
                 self._samples[name].append(value)
 
+    def recovered(self, since, pts):
+        with self._lock:
+            self._counts['recovery_decoded'] += 1
+            self._samples['recovery_decode_ms'].append((time.monotonic() - since) * 1000)
+            self._await_draw = since, pts
+
     def snapshot(self, seconds):
         with self._lock:
             counts, self._counts = self._counts, Counter()
             samples, self._samples = self._samples, defaultdict(lambda: deque(maxlen=512))
+            now = time.monotonic()
+            ages = {stage: round((now - stamp) * 1000, 2) for stage, stamp in self._progress.items()}
+            elapsed = (now - self._started) * 1000
             pts = {stage: stamp for stage, (_, stamp) in self._last.items() if counts[stage]}
         result = {'seconds': round(seconds, 4), 'counts': dict(counts), 'last_pts': pts,
                   'fps': {stage: round(counts[stage] / seconds, 2) for stage in pts},
-                  'timings': {}}
+                  'timings': {}, 'age_ms': ages}
+        # A silent source is distinguishable from a blocked downstream stage.
+        if 'rtp' in ages:
+            stages = ('rtp', 'assembled', 'received', 'decoding', 'decoded', 'delivered', 'submitted', 'drawn')
+            result['stalled_stage'] = next((k for k in stages if ages.get(k, elapsed) >= 1000), None)
         for name, values in samples.items():
             ordered = sorted(values)
             result['timings'][name] = {'p95': round(ordered[int(.95 * (len(ordered) - 1))], 3),

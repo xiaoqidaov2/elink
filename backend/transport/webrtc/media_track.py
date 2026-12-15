@@ -121,6 +121,7 @@ from contextlib import asynccontextmanager
 
 import av
 from aiortc import MediaStreamTrack
+from aiortc.jitterbuffer import JitterBuffer
 from aiortc.codecs.h264 import H264Encoder
 from aiortc.mediastreams import MediaStreamError
 
@@ -382,53 +383,152 @@ class LatestQueue(asyncio.Queue):
         self.put_nowait(item)
 
 
+class VideoJitterBuffer(JitterBuffer):
+    """Keep aiortc NACK/reordering; expire a proven hole, not a slow frame."""
+
+    def __init__(self, queue, metrics, fps):
+        super().__init__(capacity=2048, is_video=True)
+        self.queue, self.metrics = queue, metrics
+        self.grace = max(.25, 3 / max(1, fps))
+        self.latest = self.last_packet = self.last_frame = self.gap_since = None
+        self.ssrc = None
+        self.skip_timestamp = None
+
+    def add(self, packet):
+        seq, now = packet.sequence_number, time.monotonic()
+        self.last_packet, self.ssrc = now, packet.ssrc
+        if self.metrics:
+            self.metrics.record('rtp', seq)
+        if self._origin is not None and (seq - self._origin) % 65536 >= 32768:
+            # Late RTX must not reset aiortc back to a discarded generation.
+            if self.metrics:
+                self.metrics.record(counts={'rtp_late': 1})
+            return False, None
+        delta = (seq - self.latest) % 65536 if self.latest is not None else 1
+        if 0 < delta < 32768:
+            self.latest = seq
+            if delta > 1:
+                if self.gap_since is None:
+                    self.gap_since = now
+                if self.metrics:
+                    self.metrics.record(counts={'rtp_missing': delta - 1})
+        elif self.metrics:
+            self.metrics.record(counts={'rtp_reordered': 1})
+        if self.skip_timestamp is not None:
+            if packet.timestamp == self.skip_timestamp:
+                self._origin = (seq + 1) & 0xffff
+                if self.metrics:
+                    self.metrics.record(counts={'rtp_discarded': 1})
+                return False, None
+            self.skip_timestamp = None
+        overflow, frame = super().add(packet)
+        if overflow:
+            self._expire('jitter_overflow')
+            return False, None
+        if frame is not None:
+            self.last_frame = now
+            if self.metrics:
+                self.metrics.record('assembled', frame.timestamp)
+        # All outstanding holes have been passed, including delayed repairs.
+        if self._origin == self.latest:
+            self.gap_since = None
+        return False, frame
+
+    def _expire(self, reason):
+        tail = self._packets[self.latest % self.capacity]
+        if tail is not None and not tail.marker:
+            self.skip_timestamp = tail.timestamp
+        if self.metrics:
+            self.metrics.record(counts={'rtp_discarded': sum(p is not None for p in self._packets), reason: 1})
+        self.remove(self.capacity)
+        self._origin = (self.latest + 1) & 0xffff
+        self.gap_since = None
+        self.queue.recover(stage='assembled')
+
+    def check_progress(self, now):
+        if (self.gap_since is None or self.last_frame is None or now - self.last_packet > self.grace
+                or now - max(self.gap_since, self.last_frame) < self.grace):
+            return
+        span = (self.latest - self._origin) % 65536 + 1
+        packets = [self._packets[(self._origin + i) % self.capacity] for i in range(span)]
+        if None not in packets:
+            self.gap_since = None
+        elif len({p.timestamp for p in packets if p is not None}) >= 2:
+            self._expire('jitter_stalled')
+
+
 class DecodeQueue(queue.Queue):
-    """Recover at IDR after overflow; never drop an arbitrary reference frame."""
+    """Only restart at an independent point and keep its contiguous suffix."""
 
     def __init__(self, decode, request_keyframe, codec=CodecId.H264, metrics=None):
         super().__init__(maxsize=4)
         self.metrics = metrics
         self.decode = decode
         self.request_keyframe = request_keyframe
-        self.waiting_keyframe = False
+        self.waiting_keyframe = self.stopped = False
         self.generation = 0
-        self.recovering_since = None
-        self.last_error = None
+        self.recovering_since = self.last_error = self.stage = None
+        self.last_output = self.last_input = self.pending_since = None
         from backend.media.video.codec.probe import RecoveryPoint
         self.codec = codec
         self._recovery = RecoveryPoint()
 
-    def recover(self, error=None):
+    def recover(self, error=None, *, stage='decoded', generation=None):
         with self.mutex:
-            self._recover(error)
+            if self.stopped or (generation is not None and generation != self.generation):
+                return
+            self._recover(error, stage)
         self.request_keyframe()
 
-    def _recover(self, error=None):
+    def _recover(self, error=None, stage='decoded', keep=()):
         if self.metrics:
-            self.metrics.record(counts={'decode_discarded': len(self.queue), 'recoveries': 1})
+            self.metrics.record(counts={'decode_discarded': len(self.queue) - len(keep), 'recoveries': 1})
         self.queue.clear()
         self.generation += 1
-        self.waiting_keyframe = True
+        self.waiting_keyframe = not keep
+        for item in keep:
+            item[1]._elink_generation = self.generation
+            self.queue.append(item)
         if self.recovering_since is None:
             self.recovering_since = time.monotonic()
+            self.stage = stage
         if error is not None:
             self.last_error = error
 
-    def recovered(self, encoded):
+    def status(self):
         with self.mutex:
-            if encoded._elink_generation == self.generation and self.recovering_since is not None:
-                self.recovering_since = self.last_error = None
-                logger.info("WebRTC 视频已在关键帧后恢复解码")
+            now = time.monotonic()
+            head = self.queue[0] if self.queue else None
+            return dict(depth=len(self.queue), generation=self.generation, waiting=self.waiting_keyframe,
+                        oldest_ms=round((now - head[1]._elink_received) * 1000, 2) if head else 0,
+                        stage=self.stage, recovery_ms=round((now - self.recovering_since) * 1000, 2)
+                        if self.recovering_since is not None else None)
+
+    def _overflow(self):
+        # Each candidate carries the parameter set from its own arrival, not a
+        # later SPS/PPS. The oldest entry cannot fit with the incoming frame.
+        candidates = list(self.queue)[1:]
+        for index in range(len(candidates) - 1, -1, -1):
+            first = candidates[index][1]
+            if first._elink_key is not None:
+                first.data, first._elink_reset = first._elink_key, True
+                self._recover(keep=candidates[index:])
+                return
+        self._recover()
 
     def put(self, item, block=True, timeout=None):
-        request = False
-        stopping = item is None
         with self.mutex:
+            if self.stopped:
+                return
             if item is None:
+                self.stopped = True
+                self.generation += 1
                 self.queue.clear()
             else:
                 encoded = item[1]
-                encoded._elink_received = time.perf_counter()
+                encoded._elink_received = self.last_input = time.monotonic()
+                if self.pending_since is None:
+                    self.pending_since = self.last_input
                 if self.metrics:
                     self.metrics.record('received', encoded.timestamp, counts={'received_bytes': len(encoded.data)})
                 try:
@@ -436,39 +536,38 @@ class DecodeQueue(queue.Queue):
                         encoded.data = depacketize_video(self.codec.value, encoded.data)
                     packet = Packet(encoded.data, codec=self.codec)
                     self._recovery.observe(packet)
-                except ValueError:
-                    self._recover()
+                    key = self._recovery.recover(packet)
+                    encoded._elink_key = key.data if key else None
+                except ValueError as exc:
+                    self._recover(exc)
                     item = None
-                    request = True
                 if item is not None and self._qsize() >= self.maxsize:
-                    logger.warning("WebRTC 解码队列溢出，等待关键帧恢复")
-                    self._recover()
-                    request = True
+                    if self.metrics:
+                        self.metrics.record(counts={'decode_overflow': 1})
+                    if key:
+                        self._recover()
+                    else:
+                        self._overflow()
                 if item is not None and self.waiting_keyframe:
-                    recovered = self._recovery.recover(packet)
-                    if recovered is None:
+                    if key is None:
                         item = None
                     else:
-                        encoded.data = recovered.data
+                        encoded.data = key.data
                         self.waiting_keyframe = False
                         encoded._elink_reset = True
                 encoded._elink_generation = self.generation
-                if item is None:
-                    request = True
-                    if self.metrics:
-                        self.metrics.record(counts={'decode_discarded': 1})
-            if item is not None or stopping:
+                if item is None and self.metrics:
+                    self.metrics.record(counts={'decode_discarded': 1})
+            if item is not None or self.stopped:
                 self._put(item)
-                self.unfinished_tasks += 1
                 self.not_empty.notify()
-        if request:
-            self.request_keyframe()
+                return
+        self.request_keyframe()
 
 
-def tune_receiver(receiver, adapter, failure, stats, metrics=None):
+def tune_receiver(receiver, adapter, failure, stats, metrics=None, fps=30):
     """Pinned aiortc 1.14 decoder worker hook, with per-receiver state."""
     from aiortc import rtcrtpreceiver
-    from aiortc.jitterbuffer import JitterBuffer
     from backend.media.packet import Packet
     from backend.media.video.codec.base import SwitchableDecoder
     adapter.native_output = True
@@ -482,7 +581,11 @@ def tune_receiver(receiver, adapter, failure, stats, metrics=None):
                 return original(loop, input_q, output_q)
             def publish(frame):
                 if isinstance(output_q, LatestQueue):
-                    loop.call_soon_threadsafe(output_q.put_latest, frame)
+                    def deliver():
+                        if frame is None or (not input_q.stopped and generation == input_q.generation):
+                            output_q.put_latest(frame)
+                    generation = task[1]._elink_generation if frame is not None else None
+                    loop.call_soon_threadsafe(deliver)
                 else:
                     asyncio.run_coroutine_threadsafe(output_q.put(frame), loop)
             while True:
@@ -511,74 +614,121 @@ def tune_receiver(receiver, adapter, failure, stats, metrics=None):
             packet = Packet(data=encoded.data, pts=encoded.timestamp, codec=adapter.stream.codec)
             if getattr(encoded, "_elink_reset", False):
                 adapter.reset(packet)
-            started = time.perf_counter()
+            started = time.monotonic()
+            if metrics:
+                metrics.record('decoding', encoded.timestamp)
             frames = adapter.decode(packet)
             if metrics:
                 metrics.record(decode_queue_ms=(started - encoded._elink_received) * 1000,
-                               decode_ms=(time.perf_counter() - started) * 1000)
-                for frame in frames:
-                    metrics.record('decoded', frame.pts)
+                               decode_ms=(time.monotonic() - started) * 1000)
+            output = [f.to_av() for f in frames]
             stats.packets_read += 1
             stats.bytes_read += len(encoded.data)
-            stats.frames_decoded += len(frames)
             with input_q.mutex:
                 if closed or encoded._elink_generation != input_q.generation:
+                    if metrics:
+                        metrics.record(counts={'decoded_stale': len(frames)})
                     return []
-            if frames:
-                input_q.recovered(encoded)
-            return [f.to_av() for f in frames]
+                stats.frames_decoded += len(frames)
+                if metrics:
+                    for frame in frames:
+                        metrics.record('decoded', frame.pts)
+                if frames:
+                    input_q.last_output = time.monotonic()
+                    input_q.pending_since = None
+                    if input_q.recovering_since is not None:
+                        if metrics:
+                            metrics.recovered(input_q.recovering_since, frames[0].pts)
+                        input_q.recovering_since = input_q.last_error = input_q.stage = None
+                        logger.info('WebRTC 视频已在关键帧后恢复解码')
+            return output
         except Exception as exc:
             from backend.errors.codec import DecodeError
             if (isinstance(exc, av.error.InvalidDataError) or
                     isinstance(exc, DecodeError) and isinstance(exc.__cause__, av.error.InvalidDataError)):
                 logger.warning("WebRTC 视频码流无效，等待关键帧恢复: %s", exc)
-                input_q.recover(exc)
+                input_q.recover(exc, generation=encoded._elink_generation)
                 return []
-            failure(exc)
+            if not closed and encoded._elink_generation == input_q.generation:
+                failure(exc)
             return []
 
+    pending = None
+
     def request():
-        # Both the RTP loop and decoder thread can request recovery.
         async def pli():
             nonlocal last_request
-            if closed or time.monotonic() - last_request < .5:
+            if closed or input_q.stopped or time.monotonic() - last_request < .5:
                 return
             last_request = time.monotonic()
             try:
-                for ssrc in list(receiver._RTCRtpReceiver__active_ssrc):
+                sources = [jitter.ssrc] if jitter.ssrc is not None else list(receiver._RTCRtpReceiver__active_ssrc)
+                for ssrc in sources:
                     await receiver._send_rtcp_pli(ssrc)
+                    if metrics:
+                        metrics.record(counts={'pli': 1})
             except Exception as exc:
                 if not closed:
                     failure(exc)
-        loop.call_soon_threadsafe(lambda: asyncio.create_task(pli()))
+
+        def schedule():
+            nonlocal pending
+            if not closed and (pending is None or pending.done()) and time.monotonic() - last_request >= .5:
+                pending = loop.create_task(pli())
+        if not closed:
+            loop.call_soon_threadsafe(schedule)
 
     input_q = DecodeQueue(decode, request, adapter.stream.codec, metrics)
     receiver._RTCRtpReceiver__decoder_queue = input_q
-    receiver._RTCRtpReceiver__jitter_buffer = JitterBuffer(capacity=2048, is_video=True)
+    jitter = receiver._RTCRtpReceiver__jitter_buffer = VideoJitterBuffer(input_q, metrics, fps)
+    original_handler = getattr(receiver, '_handle_rtp_packet', None)
+    if original_handler and metrics:
+        async def handle(packet, arrival_time_ms):
+            if closed:
+                return
+            if packet.ssrc in receiver._RTCRtpReceiver__rtx_ssrc:
+                metrics.record(counts={'rtx': 1})
+            await original_handler(packet, arrival_time_ms)
+        receiver._handle_rtp_packet = handle
 
     def poll():
         nonlocal timer
-        if closed:
+        if closed or input_q.stopped:
             return
+        now = time.monotonic()
+        jitter.check_progress(now)
         with input_q.mutex:
-            since, cause = input_q.recovering_since, input_q.last_error
+            if (input_q.recovering_since is None and input_q.last_output is not None
+                    and input_q.pending_since is not None
+                    and now - input_q.pending_since >= max(.5, jitter.grace)
+                    and now - input_q.last_input < jitter.grace
+                    and input_q.last_input - input_q.pending_since >= jitter.grace):
+                input_q._recover(stage='decoded')
+            since, cause, stage = input_q.recovering_since, input_q.last_error, input_q.stage
         if since is not None:
-            if time.monotonic() - since >= 5:
+            if now - since >= 5:
                 from backend.errors.codec import DecodeError
-                error = DecodeError("WebRTC 视频关键帧恢复超时")
+                error = DecodeError(f'WebRTC 视频关键帧恢复超时 (阶段={stage})')
                 error.__cause__ = cause
+                if metrics:
+                    metrics.record(counts={'recovery_timeout': 1})
                 failure(error)
                 return
             request()
-        timer = loop.call_later(.25, poll)
+        timer = loop.call_later(.1, poll)
 
-    timer = loop.call_later(.25, poll)
+    timer = loop.call_later(.1, poll)
 
     def cleanup():
         nonlocal closed
         closed = True
         timer.cancel()
+        if pending:
+            pending.cancel()
+        if original_handler and metrics:
+            receiver._handle_rtp_packet = original_handler
 
+    cleanup.status = input_q.status
     cleanup.decoder = adapter
     cleanup.request_keyframe = request
     return cleanup

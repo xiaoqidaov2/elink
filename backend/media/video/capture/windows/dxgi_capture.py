@@ -116,7 +116,7 @@ def amd_adapters():
         _release(factory)
 
 
-def _with_output(region, use_output):
+def _with_output(region, use_output, *, target=None):
     from contextlib import closing
 
     factory = _create_factory()
@@ -133,19 +133,37 @@ def _with_output(region, use_output):
                                      ct.byref(desc)), "IDXGIOutput.GetDesc")
                         bounds = desc.bounds
                         x, y, w, h = region or (0, 0, 1, 1)
-                        if (desc.attached and bounds.left <= x and bounds.top <= y
+                        if (desc.attached and (not target or desc.name == target)
+                                and bounds.left <= x and bounds.top <= y
                                 and x + w <= bounds.right and y + h <= bounds.bottom):
-                            return use_output(adapter, output, desc, device_index, output_index)
+                            result = use_output(adapter, output, desc, device_index, output_index)
+                            if result is not False:
+                                return result
                 device_index += has_outputs
     finally:
         _release(factory)
     raise CaptureError("找不到采集区域对应的显示器")
 
 
-def dxcam_output(region):
+def target_display(region):
+    from backend.media.device.display import list_displays
+
+    matches = []
+    for display in list_displays():
+        if not display.name.startswith('\\\\.\\DISPLAY'):
+            continue
+        x, y, width, height = region or display.region
+        if ((region or display.primary) and width > 0 and height > 0
+                and display.x <= x and display.y <= y
+                and x + width <= display.x + display.width and y + height <= display.y + display.height):
+            matches.append(display)
+    return matches[0] if len(matches) == 1 else None
+
+
+def dxcam_output(region, target=None):
     return _with_output(region, lambda _adapter, _output, desc, device, index: (
         device, index, desc.bounds.left, desc.bounds.top,
-    ))
+    ), target=target)
 
 
 class DxgiCapture:
@@ -157,22 +175,61 @@ class DxgiCapture:
         self.reused = False
         self.wait_ms = self.copy_ms = 0.0
         self.adapter_name = None
+        self.adapter_luid = None
+        self.output_name = None
 
     def open(self):
-        try:
-            _with_output(self.region, self._open_output)
-            self._last = self._read(1000)
-            if self._last is None:
-                raise CaptureError("DXGI 未能取得首帧")
-            self._first_pending = True
-        except Exception:
-            self.close()
-            raise
+        display = target_display(self.region)
+        target = display.name if display else None
+        failures = []
+        attempted = set()
+
+        def try_output(adapter, output, desc, device_index, output_index):
+            nonlocal target
+            target = target or desc.name
+            if desc.name != target:
+                return False
+            if display:
+                bounds = desc.bounds
+                if (bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top) != display.region:
+                    failures.append(f'{target} 输出物理边界不匹配')
+                    return False
+            device = _AdapterDesc()
+            _check(_call(adapter, 10, _HR, (ct.POINTER(_AdapterDesc),), ct.byref(device)),
+                   'IDXGIAdapter1.GetDesc1')
+            luid = (device.luid_high, device.luid_low)
+            key = (luid, output_index)
+            if key in attempted:
+                return False
+            attempted.add(key)
+            self.adapter_name, self.adapter_luid, self.output_name = device.name, luid, desc.name
+            try:
+                self._open_output(adapter, output, desc, device_index, output_index)
+                self._last = self._read(1000)
+                if self._last is None:
+                    raise CaptureError('DXGI 未能取得首帧')
+                self._first_pending = True
+                return True
+            except (CaptureError, OSError) as exc:
+                failures.append(f'{target} {device.name} LUID={luid}: {exc}')
+                self.close()
+                return False
+            except Exception:
+                self.close()
+                raise
+
+        for _ in range(2):
+            try:
+                if _with_output(self.region, try_output, target=target):
+                    return
+            except CaptureError as exc:
+                if not failures:
+                    raise
+                if not any('0x887A0004' in item for item in failures):
+                    break
+        raise CaptureError('目标显示器无法复制', detail='; '.join(failures))
 
     def _open_output(self, adapter, output, desc, _device_index, _output_index):
-        device = _AdapterDesc()
-        if _call(adapter, 10, _HR, (ct.POINTER(_AdapterDesc),), ct.byref(device)) >= 0:
-            self.adapter_name = device.name
         create = ct.WinDLL("d3d11").D3D11CreateDevice
         create.restype = _HR
         create.argtypes = (_PTR, wt.UINT, wt.HMODULE, wt.UINT, _PTR, wt.UINT,

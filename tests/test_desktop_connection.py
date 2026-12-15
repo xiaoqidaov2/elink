@@ -117,6 +117,21 @@ class ConnectionTests(unittest.TestCase):
         self.viewer.connect_peer(self.peer, ViewerSettings(), control)
         wait_until(lambda: self.viewer.phase == self.host.phase == "active")
 
+    def test_capture_failure_is_terminal_and_preserves_original_detail(self):
+        detail = 'DXGI DuplicateOutput 0x887A0004'
+        def fail_capture(settings):
+            self.host_media.running = True
+            self.host_media.failure_message = detail
+            self.host_media.failure_details = {'type': 'CaptureError', 'detail': detail}
+            self.host._codec_enabled = True
+            self.host_media.state_changed.emit('error', 'track ended')
+        with patch.object(self.host_media, 'start_host', side_effect=fail_capture) as start:
+            self.viewer.connect_peer(self.peer, ViewerSettings(), True)
+            wait_until(lambda: self.errors and self.host.phase == self.viewer.phase == 'idle')
+            start.assert_called_once()
+            self.assertEqual(self.errors, [detail])
+            self.assertFalse(self.host_media.running)
+
     def test_session_bypasses_application_proxy_before_listen_and_connect(self):
         if QNetworkProxyFactory.usesSystemConfiguration():
             self.addCleanup(QNetworkProxyFactory.setUseSystemConfiguration, True)
@@ -893,11 +908,23 @@ class MediaIntegrationTests(unittest.TestCase):
         self.assertTrue(result['closed_cleanly'] and result['workers_stopped'])
 
     def test_webrtc_handshake_reports_transport_state(self):
+        from aiortc import RTCPeerConnection
         from scripts.benchmark_remote import run
 
-        result = run(seconds=.1, width=320, height=240, fps=30, synthetic=True,
-                     warmup=0, display="cpu", decoder="h264")
+        channels = {}
+        create = RTCPeerConnection.createDataChannel
+
+        def record(pc, label, **options):
+            channel = create(pc, label, **options)
+            channels[label] = (channel.ordered, channel.maxRetransmits, channel.maxPacketLifeTime)
+            return channel
+
+        with patch.object(RTCPeerConnection, 'createDataChannel', record):
+            result = run(seconds=.1, width=320, height=240, fps=30, synthetic=True,
+                         warmup=0, display="cpu", decoder="h264")
         self.assertFalse(result["errors"], result)
+        self.assertEqual(channels['control'], (True, None, None))
+        self.assertEqual(channels['motion'], (False, None, None))
         reports = {side: result[side]["session"]["extra"].get("rtc_transport")
                    for side in ("host", "viewer")}
         for side, transport in reports.items():
@@ -980,6 +1007,38 @@ class MediaIntegrationTests(unittest.TestCase):
         self.assertTrue(result["workers_stopped"])
         self.assertTrue(any("injected encoder failure" in error for error in result["errors"]),
                         result["errors"])
+
+    def test_webrtc_missing_packet_recovers_on_same_session_and_paints(self):
+        from backend.transport.webrtc.media_track import VideoJitterBuffer
+        from backend.qos.stats import VideoMetrics
+        from scripts.benchmark_remote import run
+        original_add = VideoJitterBuffer.add
+        original_record = VideoMetrics.record
+        dropped, recovered, painted = [], [], []
+
+        def drop_once(buffer, packet):
+            if not dropped and buffer.queue.last_output is not None:
+                dropped.append((buffer, time.monotonic()))
+                return False, None  # Permanent hole after aiortc NACK processing.
+            return original_add(buffer, packet)
+
+        def record(metrics, stage=None, pts=None, **options):
+            original_record(metrics, stage, pts, **options)
+            if dropped and dropped[0][0].metrics is metrics and dropped[0][0].queue.generation:
+                if stage == 'decoded':
+                    recovered.append(pts)
+                if stage == 'drawn' and pts in recovered:
+                    painted.append(time.monotonic())
+
+        with patch.object(VideoJitterBuffer, 'add', drop_once), patch.object(VideoMetrics, 'record', record):
+            result = run(seconds=1.5, width=320, height=240, fps=30, synthetic=True, warmup=0,
+                         display='cpu', decoder='h264', updates=[(320, 240, 60)])
+        self.assertFalse(result['errors'], result['errors'])
+        self.assertTrue(painted, 'recovery must reach the preview, not just the decoder')
+        self.assertLess(painted[0] - dropped[0][1], 5)
+        self.assertTrue(result['closed_cleanly'] and result['workers_stopped'])
+        change = result['updates'][0]
+        self.assertTrue(change['control_preserved'] and change['audio_preserved'] and change['transport_preserved'])
 
     def test_webrtc_uses_real_media_and_stops_workers(self):
         from scripts.benchmark_remote import run

@@ -1,3 +1,6 @@
+import hashlib
+import io
+import json
 import os
 import shutil
 import subprocess
@@ -7,7 +10,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -26,7 +29,9 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(updates.select_release(releases)["version"], "10.0.0-beta.1")
         self.assertEqual(updates.select_release(releases, include_preview=False)["version"], "9.0.0")
         releases[0]["assets"][0]["browser_download_url"] = "https://example.com/payload"
-        self.assertIsNone(updates.select_release(releases, include_preview=False))
+        with self.assertRaisesRegex(ValueError, '来源'):
+            updates.select_release(releases, include_preview=False)
+        self.assertIsNone(updates.select_release([self.release('0.0.1')]))
 
     def test_extract_rejects_escape_and_accepts_complete_payload(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -44,7 +49,6 @@ class UpdateTests(unittest.TestCase):
             self.assertTrue(result.is_file())
 
     def test_checksum_failure_and_cancel_leave_no_staging(self):
-        import io
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             target = root / "Elink"
@@ -67,14 +71,112 @@ class UpdateTests(unittest.TestCase):
         for text in ("helper-ready", "armed", "app-ready", "Previous application restored", "-LiteralPath"):
             self.assertIn(text, script)
 
-    def test_installed_application_uses_release_page(self):
+    def test_installed_application_selects_verified_installer(self):
+        entry = self.release()
+        with self.assertRaisesRegex(ValueError, 'setup.exe'):
+            updates.select_release([entry], scope='currentuser')
+        content = b'installer'
+        name = 'Elink-9.0.0-windows-x64-setup.exe'
+        entry['assets'].append(dict(name=name, size=len(content),
+                                    browser_download_url=f'{updates.RELEASES_URL}/download/v9.0.0/{name}'))
+        release = updates.select_release([entry], scope='currentuser')
+        self.assertEqual(release['name'], name)
+        self.assertTrue(updates.select_release([entry])['name'].endswith('.zip'))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root / '_internal').mkdir()
+            (root / 'Elink.exe').touch()
             (root / "unins000.exe").touch()
+            (root / 'unins000.dat').touch()
             with patch.object(updates.sys, "platform", "win32"), patch.object(
                 updates.sys, "frozen", True, create=True), patch.object(
                     updates.sys, "executable", str(root / "Elink.exe")):
-                self.assertIsNone(updates.installation_dir())
+                self.assertEqual(updates.installation_dir(), root)
+            checksum = hashlib.sha256(content).hexdigest() + '  ' + name
+            with patch.object(updates, 'data_dir', return_value=root / 'data'), patch.object(
+                updates, 'read_small', return_value=checksum.encode()), patch.object(
+                    updates, 'response_for', return_value=io.BytesIO(content)):
+                stage = updates.prepare_update(release, root, threading.Event(), Mock())
+            self.assertEqual((stage / 'setup.exe').read_bytes(), content)
+            self.assertTrue((root / 'unins000.exe').exists())
+
+    def test_confirm_starts_download_without_browser_or_duplicate_tasks(self):
+        from frontend.desktop.ui import window
+        ui = Mock(_exit_requested=False, _update_stage='check', _update_cancel=threading.Event())
+        result = dict(version='9.0.0', scope='currentuser')
+        with patch.object(window, 'QMessageBox') as box, patch.object(window, 'QDesktopServices') as desktop, \
+                patch.object(updates, 'installation_dir', return_value=Path('Elink')):
+            prompt = box.return_value
+            prompt.clickedButton.return_value = None
+            window.MainWindow._update_finished(ui, result, '')
+            ui._run_update_task.assert_not_called()
+            prompt.clickedButton.return_value = prompt.addButton.return_value
+            window.MainWindow._update_finished(ui, result, '')
+            ui._update_worker = Mock()
+            window.MainWindow._check_updates(ui)
+            ui._run_update_task.assert_called_once()
+            stage, action = ui._run_update_task.call_args.args
+            self.assertEqual(stage, 'download')
+            with patch.object(updates, 'prepare_update') as prepare:
+                action()
+                self.assertIs(prepare.call_args.args[0], result)
+            desktop.openUrl.assert_not_called()
+            ui.request_exit.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows update helper')
+    def test_installer_handoff_in_isolated_directory(self):
+        compiler = Path(os.environ['WINDIR']) / 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+        if not compiler.is_file():
+            self.skipTest('Windows C# compiler unavailable')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'installer.cs'
+            source.write_text(r'''
+using System; using System.IO; using System.Linq; using System.Threading;
+class Stub {
+    static int Main(string[] args) {
+        string dir = AppDomain.CurrentDomain.BaseDirectory;
+        if (args.Length > 0) {
+            string dest = args.Single(x => x.StartsWith("/DIR=")).Substring(5);
+            if (!args.Contains("/currentuser") || !args.Contains("/SILENT")) return 7;
+            if (File.Exists(Path.Combine(dir, "fail"))) return 8;
+            File.WriteAllText(Path.Combine(dest, "build-info.json"), "{\"elink\":\"9.0.0\"}");
+            return 0;
+        }
+        string ready = Environment.GetEnvironmentVariable("ELINK_UPDATE_READY");
+        File.AppendAllText(Path.Combine(dir, "starts"), ready == null ? "old" : "new");
+        if (ready != null) File.WriteAllText(ready, "9.0.0");
+        Thread.Sleep(800); return 0;
+    }
+}''', encoding='ascii')
+            exe = root / 'stub.exe'
+            subprocess.run([str(compiler), '/nologo', '/target:winexe', f'/out:{exe}', str(source)],
+                           check=True, capture_output=True)
+            for fail in (False, True):
+                with self.subTest(fail=fail):
+                    data = root / str(fail) / 'data'
+                    target = data.parent / 'Elink Test'
+                    (target / '_internal').mkdir(parents=True)
+                    (target / 'build-info.json').write_text(json.dumps({'elink': updates.__version__}))
+                    shutil.copy2(exe, target / 'Elink.exe')
+                    workspace = data / 'updates/.Elink-update-test'
+                    workspace.mkdir(parents=True)
+                    (data / 'config').write_text('preserved')
+                    shutil.copy2(exe, workspace / 'setup.exe')
+                    if fail:
+                        (workspace / 'fail').touch()
+                    release = dict(scope='currentuser', version='9.0.0', sha256=hashlib.sha256(exe.read_bytes()).hexdigest())
+                    with subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'], stdin=subprocess.PIPE) as parent:
+                        with patch.object(updates.os, 'getpid', return_value=parent.pid), \
+                                patch.object(updates, 'installation_dir', return_value=target), \
+                                patch.object(updates, 'installation_scope', return_value='currentuser'):
+                            helper = updates.launch_helper(workspace, target, data, release)
+                        (workspace / 'armed').touch()
+                        parent.stdin.close()
+                        self.assertEqual(helper.wait(timeout=20), int(fail), (workspace / 'update.log').read_text(encoding='utf-8-sig'))
+                    time.sleep(1.2)
+                    self.assertEqual((target / 'starts').read_text(), 'old' if fail else 'new')
+                    self.assertEqual((data / 'config').read_text(), 'preserved')
 
     @unittest.skipUnless(sys.platform == "win32", "Windows update helper")
     def test_helper_replaces_and_rolls_back_isolated_application(self):
