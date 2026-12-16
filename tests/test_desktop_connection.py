@@ -65,7 +65,7 @@ class Media(QObject):
     def expect_stop(self, *, stop_media=True):
         self.expected_stop = True
 
-    def start_host(self, settings):
+    def start_host(self, settings, *, preferred_capture=False):
         self.expected_stop = False
         self.running, self.mode = True, "host"
         self.inject = settings.allow_inject
@@ -732,13 +732,20 @@ class CodecConnectionTests(unittest.TestCase):
 
 class LiveMedia(CapableMedia):
     live_updated = Signal(int, str)
+    capture_backends = ('auto', 'dxgi', 'dxcam', 'wgc')
+    actual_capture = 'dxgi'
 
     def __init__(self):
         super().__init__()
         self.updates = []
+        self.capture_updates = []
         self.fail_update = False
 
-    def update_live(self, revision, picture, selection, viewer=None):
+    def update_live(self, revision, picture, selection, viewer=None, *, capture_backend=None):
+        if capture_backend:
+            self.capture_updates.append(capture_backend)
+            if not self.fail_update:
+                self.actual_capture = 'dxgi' if capture_backend == 'auto' else capture_backend
         self.updates.append((dict(picture), dict(selection), viewer))
         reason = "live update rejected" if self.fail_update else ""
         self.fail_update = False
@@ -746,6 +753,70 @@ class LiveMedia(CapableMedia):
 
 
 class LiveConnectionTests(unittest.TestCase):
+    def test_unavailable_saved_capture_falls_back_without_overwriting_preference(self):
+        settings = ViewerSettings(capture_preferences={'host': 'wgc'})
+        self.host_media._host_live = HostSettings(capture_backend='auto')
+        self.viewer.connect_peer(self.peer, settings, True)
+        wait_until(lambda: self.viewer.phase == self.host.phase == 'active')
+        self.assertEqual(self.host_media.starts[-1].capture_backend, 'wgc')
+        self.assertEqual(self.viewer.capture_policy, 'auto')
+        self.assertFalse(self.viewer.capture_pending)
+        self.assertEqual(self.viewer._viewer.capture_preferences, {'host': 'wgc'})
+        self.assertIn('自动', self.errors[-1])
+
+    def test_capture_queues_latest_rejects_stale_confirmation_and_reconnects(self):
+        self.host.host.capture_backend = 'dxcam'
+        self.connect()
+        self.assertEqual(self.host_media.starts[-1].capture_backend, 'auto')
+        picture = self.applied[-1]
+        self.viewer.configure({'capture_backend': 'wgc'})
+        self.viewer.configure({'capture_backend': 'dxcam'})
+        self.viewer.configure({'capture_backend': 'dxgi'})
+        self.viewer.configure(dict(picture, bitrate_kbps=9000))
+        wait_until(lambda: self.viewer.phase == 'receiving')
+        self.assertEqual(self.viewer._viewer.capture_preferences, {})
+        self.viewer_media.frame_ready.emit(object())
+        self.assertEqual(self.viewer.capture_policy, 'wgc')
+        self.viewer._message(dict(proto=PROTOCOL, kind='live_applied', session=self.viewer._session_id,
+                                  revision=self.viewer._revision - 1, capture_backend='dxcam'))
+        self.deliver_live_frame(picture['width'], picture['height'])
+        self.assertEqual(self.host_media.capture_updates, ['wgc', 'dxgi'])
+        self.assertEqual(self.host_media.updates[0][0], picture)
+        self.assertEqual(self.host_media.updates[1][0]['bitrate_kbps'], 9000)
+        self.assertEqual(self.host.host.capture_backend, 'dxcam')
+        self.assertEqual(len(self.host_media.starts), 1)
+        saved = self.viewer._viewer
+        self.assertEqual(saved.capture_preferences, {'host': 'dxgi'})
+        self.viewer.disconnect()
+        wait_until(lambda: self.viewer.phase == self.host.phase == 'idle')
+        self.viewer.connect_peer(self.peer, saved, True)
+        wait_until(lambda: self.viewer.phase == self.host.phase == 'active')
+        self.assertEqual(self.host_media.starts[-1].capture_backend, 'dxgi')
+        self.assertFalse(self.errors)
+
+    def test_capture_rejection_preserves_policy_and_auto_reports_fallback(self):
+        self.connect()
+        self.host_media.actual_capture = 'gdi'
+        self.viewer._ping_token = time.monotonic()
+        self.viewer._send('ping', token=self.viewer._ping_token)
+        wait_until(lambda: self.viewer.capture_actual == 'gdi')
+        self.host_media.fail_update = True
+        self.viewer.configure({'capture_backend': 'wgc'})
+        wait_until(lambda: self.errors and self.viewer.phase == 'active')
+        self.assertFalse(self.viewer.capture_pending)
+        self.assertEqual(self.viewer.capture_policy, 'auto')
+        self.assertFalse(self.viewer._viewer.capture_preferences)
+        self.viewer.configure({'capture_backend': 'gdi'})
+        self.assertEqual(self.host_media.capture_updates, ['wgc'])
+        self.assertTrue(self.host_media.inject and self.host_media.running)
+
+    def test_legacy_host_keeps_local_capture(self):
+        self.host_media.capture_backends = ()
+        self.host.host.capture_backend = 'dxcam'
+        self.connect()
+        self.assertFalse(self.viewer.capture_choices)
+        self.assertEqual(self.host_media.starts[-1].capture_backend, 'dxcam')
+
     connect = ConnectionTests.connect
     tearDown = ConnectionTests.tearDown
 
@@ -856,6 +927,37 @@ class AdaptiveConnectionTests(unittest.IsolatedAsyncioTestCase):
         rtc.service._stop.set()
         await rtc._adjust_video(rtc._adaptation, 20, 3000, 'network')
         self.assertEqual(rtc._apply_picture.await_count, 2)
+
+    async def test_capture_only_keeps_adaptive_limits_and_restores_backend_after_encoder_failure(self):
+        from contextlib import nullcontext
+        from concurrent.futures import Future
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from backend.config.schema import VideoEncodeConfig
+        from backend.media.stream import StreamInfo
+
+        rtc = self.rtc
+        rtc._effective_fps = 30
+        rtc.config = SimpleNamespace(encode=VideoEncodeConfig(bitrate_kbps=5000))
+        rtc._encode_ahead = SimpleNamespace(ordered_update=nullcontext)
+        success, failure = Future(), Future()
+        success.set_result(None)
+        failure.set_exception(RuntimeError('keyframe missing'))
+        rtc.encoder.stream = StreamInfo(width=1920, height=1080, framerate=30)
+        rtc.encoder.request_update = Mock(return_value=failure)
+        capture = SimpleNamespace(backend='dxgi', config=SimpleNamespace(backend='auto'), gpu_enabled=False)
+        video = SimpleNamespace(kind='video', capture=capture, request_update=Mock(return_value=success))
+        rtc.tracks = [video]
+        with self.assertRaisesRegex(RuntimeError, 'keyframe missing'):
+            await rtc.reconfigure(dict(width=1920, height=1080, fps=60, bitrate_kbps=10000,
+                                       capture_backend='wgc'), {'encoder': 'libx264'})
+        change, restore = [c.args[0] for c in video.request_update.call_args_list]
+        self.assertEqual((change['fps'], change['bitrate_kbps'], change['capture_backend']), (30, 5000, 'wgc'))
+        self.assertEqual((restore['capture_backend'], restore['restore_backend']), ('auto', 'dxgi'))
+        self.assertFalse(restore['gpu_enabled'])
+        self.assertTrue(rtc.encoder.force_keyframe)
+        self.assertEqual(rtc.settings.capture_backend, 'auto')
+        self.assertFalse(rtc.service._stop.is_set())
 
     async def test_failed_downshift_rolls_back_capture_without_stopping_control(self):
         from contextlib import nullcontext

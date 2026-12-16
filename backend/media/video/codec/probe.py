@@ -141,7 +141,6 @@ VIDEO_ENCODERS: dict[str, str] = {
 }
 
 VIDEO_DECODERS: dict[str, str] = {
-    "hevc_pyav": "hevc",
     "av1_pyav": "av1",
     "h264": "h264",
     "h264_cuvid": "h264",
@@ -298,13 +297,16 @@ def codec_label(name: str) -> str:
 CODEC_DEVICE_KEYS = ("encoder_device", "decoder_device")
 
 
+def decoder_name(name):
+    return name.removesuffix('_pyav') if name in ('h264_pyav', 'hevc_pyav') else name
+
+
 def codec_options(values: dict) -> dict:
     """Validate the public identifiers without accepting command-line fragments."""
     if not isinstance(values, dict):
         raise ValueError("编解码设置格式无效")
     result = {key: values.get(key, "auto") for key in ("codec", "encoder", "decoder")}
-    if result["decoder"] == "h264_pyav":
-        result["decoder"] = "h264"
+    result["decoder"] = decoder_name(result["decoder"])
     for key, allowed in (
         ("codec", {"auto", "h264", "hevc", "av1"}),
         ("encoder", {"auto", *VIDEO_ENCODERS}),
@@ -330,14 +332,14 @@ def checked_capabilities(value: dict) -> dict:
     result = {}
     for kind, mapping in (("encoders", VIDEO_ENCODERS), ("decoders", VIDEO_DECODERS)):
         items = value.get(kind, {})
-        if not isinstance(items, dict) or len(items) > len(mapping) + (4 if kind == "decoders" else 0):
+        if not isinstance(items, dict) or len(items) > len(mapping) + (5 if kind == "decoders" else 0):
             raise ValueError("能力信息过长")
         result[kind] = {}
         for name, item in items.items():
             if kind == "decoders" and name in {"h264_pyav_d3d11va", "hevc_pyav_d3d11va", "av1_pyav_d3d11va"}:
                 continue
-            if kind == "decoders" and name == "h264_pyav":
-                name = "h264"
+            if kind == "decoders":
+                name = decoder_name(name)
             if name not in mapping or not isinstance(item, dict) or item.get("codec") != mapping[name]:
                 raise ValueError("能力后端无效")
             if item.get("state") == "available":
@@ -367,6 +369,8 @@ def _decoder_uses_gpu(name: str) -> bool:
 def compatible_choices(remote: dict, local: dict, preference: dict) -> list[dict]:
     options = codec_options(preference)
     encoders, decoders = remote.get("encoders", {}), local.get("decoders", {})
+    if 'hevc_pyav' in decoders:
+        decoders = checked_capabilities({'decoders': decoders})['decoders']
     encoder_device, decoder_device = (options.get(key, "auto") for key in CODEC_DEVICE_KEYS)
     result = []
     for codec in ("h264", "hevc", "av1"):

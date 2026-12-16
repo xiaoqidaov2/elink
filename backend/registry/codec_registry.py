@@ -116,7 +116,8 @@ class CodecRegistry:
         stream: StreamInfo,
         config: VideoEncodeConfig,
     ) -> BaseDecoder:
-        entry = self._pick(self._decoders, codec, name, kind="解码器")
+        from backend.media.video.codec.probe import decoder_name
+        entry = self._pick(self._decoders, codec, decoder_name(name), kind="解码器")
         logger.debug("创建解码器: %s/%s", codec, entry.name)
         return entry.factory(stream, config)
 
@@ -166,8 +167,7 @@ def build_default_registry(ffmpeg_path: str = "ffmpeg") -> CodecRegistry:
     except ImportError:
         logger.debug("PyAV is unavailable", exc_info=True)
     else:
-        for codec in ("h264", "hevc", "av1"):
-            name = "h264" if codec == "h264" else f"{codec}_pyav"
+        for codec, name in (("h264", "h264"), ("av1", "av1_pyav")):
             registry.register_decoder(codec, name, InprocessDecoder, priority=20)
 
     def availability(name: str) -> Availability:
@@ -269,6 +269,15 @@ def build_default_registry(ffmpeg_path: str = "ffmpeg") -> CodecRegistry:
         )
 
     for codec, name, module_path, class_name, is_hardware in decoder_specs:
+        if name == 'hevc':
+            import av
+            try:
+                av.CodecContext.create('hevc', 'r').open()
+            except (ValueError, av.FFmpegError):
+                pass  # Fall through to the external FFmpeg decoder.
+            else:
+                registry.register_decoder(codec, name, InprocessDecoder, priority=20)
+                continue
         if name.endswith(("_cuvid", "_amf", "_qsv")):
             import av
             if name in av.codecs_available:

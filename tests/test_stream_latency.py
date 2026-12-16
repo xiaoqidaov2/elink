@@ -35,6 +35,62 @@ APP = QCoreApplication.instance() or QCoreApplication([])
 
 @unittest.skipUnless(sys.platform == "win32", "Windows desktop capture")
 class WindowsCaptureFallbackTests(unittest.TestCase):
+    def test_saved_capture_can_fall_back_only_at_start_on_same_screen(self):
+        from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
+        desktop = DesktopCapture(CaptureConfig(backend='wgc'))
+        desktop.preferred_start = True
+        def open_backend(name):
+            if name == 'wgc':
+                raise OSError('not supported')
+            desktop.backend = name
+        with patch('backend.media.video.capture.windows.dxgi_capture.target_display', return_value=Mock()), \
+                patch.object(desktop, '_open_backend', side_effect=open_backend):
+            desktop.open()
+            self.assertFalse(desktop.preferred_start)
+            self.assertEqual((desktop.config.backend, desktop.backend), ('auto', 'd3d11'))
+
+    def test_manual_first_frame_failure_restores_same_auto_source(self):
+        from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
+        desktop = DesktopCapture(CaptureConfig(fps=30, region=(0, 0, 320, 240)))
+        target = desktop._target = SimpleNamespace(name='A', primary=True)
+        desktop.backend = 'dxgi'
+        desktop._start = 123
+        old = desktop._source = Mock(spec=['close'])
+        sources = []
+
+        def open_backend(name):
+            desktop.backend = name
+            desktop._source = Mock(spec=['close'])
+            sources.append(desktop._source)
+
+        with patch('backend.media.video.capture.windows.dxgi_capture.target_display', return_value=target), \
+                patch.object(desktop, '_open_backend', side_effect=open_backend) as opened, \
+                patch.object(desktop, 'read', side_effect=TimeoutError('first frame')):
+            with self.assertRaisesRegex(TimeoutError, 'first frame'):
+                desktop.reconfigure(640, 480, 60, backend='wgc', gpu_enabled=True)
+            self.assertEqual([c.args[0] for c in opened.call_args_list], ['wgc', 'dxgi'])
+            old.close.assert_called_once()
+            sources[0].close.assert_called_once()
+            self.assertEqual((desktop.config.backend, desktop.backend, desktop.config.fps), ('auto', 'dxgi', 30))
+            self.assertEqual(desktop.config.region, (0, 0, 320, 240))
+            self.assertFalse(desktop.gpu_enabled)
+            self.assertEqual(desktop._start, 123)
+            desktop.close()
+
+    def test_capture_switch_rejects_changed_display_and_stops_old_source(self):
+        from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
+        from backend.media.video.capture.windows.wgc_capture import CaptureDenied
+        desktop = DesktopCapture()
+        desktop.backend, desktop._target = 'dxgi', SimpleNamespace(name='A')
+        old = desktop._source = Mock(spec=['close'])
+        with patch('backend.media.video.capture.windows.dxgi_capture.target_display', return_value=SimpleNamespace(name='B')), \
+                patch.object(desktop, '_open_backend') as opened:
+            with self.assertRaises(CaptureDenied):
+                desktop.reconfigure(640, 480, 60, backend='wgc')
+            old.close.assert_called_once()
+            opened.assert_not_called()
+            self.assertEqual(desktop.backend, '')
+
     def test_auto_switch_needs_three_slow_dynamic_windows_and_cools_down(self):
         from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
         desktop = DesktopCapture(CaptureConfig(fps=120))

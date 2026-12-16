@@ -16,7 +16,7 @@ from backend.config.schema import WINDOWS_CAPTURE_BACKENDS
 from .paths import data_dir, settings_file
 from .service import HostSettings, ViewerSettings
 from backend.input_capture.mouse import mouse_mode, sensitivity_value
-from backend.media.video.codec.probe import CODEC_DEVICE_KEYS, codec_options
+from backend.media.video.codec.probe import CODEC_DEVICE_KEYS, codec_options, decoder_name
 
 logger = get_logger(__name__)
 
@@ -61,7 +61,12 @@ def load() -> tuple[HostSettings, ViewerSettings]:
     if host.capture_backend not in ("auto", *WINDOWS_CAPTURE_BACKENDS):
         host.capture_backend = "auto"
     viewer.clipboard_enabled = viewer.gamepad_enabled = True
-    viewer.decoder = "h264" if viewer.decoder == "h264_pyav" else viewer.decoder
+    viewer.decoder = decoder_name(viewer.decoder)
+    captures = viewer.capture_preferences
+    viewer.capture_preferences = {
+        peer: backend for peer, backend in captures.items()
+        if isinstance(peer, str) and 0 < len(peer) <= 128 and backend in ('auto', *WINDOWS_CAPTURE_BACKENDS)
+    } if isinstance(captures, dict) else {}
     host.transport = "file"
     viewer.transport = "webrtc"
     viewer.mouse_mode = mouse_mode(viewer.mouse_mode)

@@ -20,7 +20,7 @@ class InprocessDecoder(BaseDecoder):
         super().__init__(stream)
         self.config = config or VideoEncodeConfig()
         self.codec = stream.codec.value
-        self.name = implementation or ("h264" if self.codec == "h264" else f"{self.codec}_pyav")
+        self.name = implementation or (self.codec if self.codec in ("h264", "hevc") else f"{self.codec}_pyav")
         self.hardware = implementation is not None
         self.implementation = implementation
         self._dimensions = (stream.width, stream.height)

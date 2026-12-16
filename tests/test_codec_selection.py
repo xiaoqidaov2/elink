@@ -75,6 +75,28 @@ def available(codec):
 
 
 class SelectionTests(unittest.TestCase):
+    def test_legacy_and_current_hevc_are_one_software_decoder(self):
+        for names in (['hevc_pyav'], ['hevc'], ['hevc_pyav', 'hevc']):
+            local = caps('decoders', {name: available('hevc') for name in names})
+            self.assertEqual(checked_capabilities(local)['decoders'], {'hevc': available('hevc')})
+            choices = compatible_choices(caps('encoders', {'libx265': available('hevc')}), local,
+                                         {'decoder': 'hevc_pyav'})
+            self.assertEqual([c['decoder'] for c in choices], ['hevc'])
+        registry = build_default_registry()
+        names = [e.name for codec, e in registry.candidates('decoders') if codec == 'hevc']
+        self.assertEqual(names.count('hevc'), 1)
+        self.assertNotIn('hevc_pyav', names)
+        stream = StreamInfo(codec=CodecId.H265, width=320, height=240)
+        decoder = registry.create_decoder('hevc', 'hevc_pyav', stream, VideoEncodeConfig())
+        self.assertEqual(decoder.name, 'hevc')
+        self.assertIsNone(verify_backend(decoder))
+        with patch('av.CodecContext') as context:
+            context.create.side_effect = ValueError('hevc unavailable')
+            fallback = build_default_registry()
+        entries = [e for codec, e in fallback.candidates('decoders') if e.name == 'hevc']
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(type(entries[0].factory(stream, VideoEncodeConfig())).__name__, 'HevcDecoder')
+
     def test_amf_probe_publishes_only_the_route_that_encodes(self):
         from backend.media.video.codec.probe import ProbeResult, _probe_amf
 
@@ -159,7 +181,7 @@ class SelectionTests(unittest.TestCase):
         from backend.media.video.codec.probe import codec_label
         for codec in PROBE_SAMPLES:
             name = codec + "_pyav"
-            expected = "h264" if name == "h264_pyav" else name
+            expected = codec if codec in ('h264', 'hevc') else name
             self.assertEqual(codec_options({"codec": codec, "decoder": name})["decoder"], expected)
             self.assertNotIn("NVIDIA", codec_label(name))
 

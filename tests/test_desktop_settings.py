@@ -45,6 +45,20 @@ class DevicePictureSettingsTests(unittest.TestCase):
             self.assertEqual(saved.codec_preferences, preferences)
             self.assertEqual(saved.picture_preferences["device-b"], picture)
 
+    def test_device_capture_isolation_and_legacy_hevc_preferences(self):
+        with TemporaryDirectory() as folder, patch.object(settings, 'settings_file', return_value=Path(folder) / 'desktop.json'):
+            host, viewer = settings.load()
+            host.capture_backend = 'd3d11'
+            viewer.capture_preferences = {'a': 'wgc', 'b': 'dxgi', 'c': 'gdi', '': 'auto', 'd': []}
+            viewer.decoder = 'hevc_pyav'
+            viewer.codec_preferences = {'a': {'codec': 'hevc', 'decoder': 'hevc_pyav'}}
+            self.assertTrue(settings.save(host, viewer))
+            host, viewer = settings.load()
+            self.assertEqual(host.capture_backend, 'd3d11')
+            self.assertEqual(viewer.capture_preferences, {'a': 'wgc', 'b': 'dxgi'})
+            self.assertEqual(viewer.decoder, 'hevc')
+            self.assertEqual(viewer.codec_preferences['a']['decoder'], 'hevc')
+
     def test_capture_backend_round_trips_and_reaches_host_config(self):
         with TemporaryDirectory() as folder, patch.object(
             settings, "settings_file", return_value=Path(folder) / "desktop.json"

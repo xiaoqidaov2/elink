@@ -253,10 +253,35 @@ class DevicePageTests(unittest.TestCase):
 
 
 class WindowConnectionTests(unittest.TestCase):
-    def test_wgc_choice_is_windows_only(self):
-        combo = self.window.settings_page.capture_backend
-        self.assertGreaterEqual(combo.findData('wgc'), 0)
-        self.assertEqual(combo.isEnabled(), sys.platform == 'win32')
+    def test_capture_menu_uses_host_choices_and_confirms_only_after_frame(self):
+        self.assertFalse(hasattr(self.window.settings_page, 'capture_backend'))
+        self.window._session_connected(ViewerSettings())
+        stream, connection = self.window._stream_window, self.window.connection
+        connection.role, connection.phase = 'viewer', 'active'
+        self.window._connection_changed()
+        self.window._edit_stream_picture()
+        self.assertFalse(stream.capture_menu.menuAction().isEnabled())
+        self.assertEqual([a.text() for a in stream.picture_menu.actions()][-3:],
+                         ['视频编解码', '桌面采集方式（被控端）', '显示方式'])
+        connection.capture_choices = ('auto', 'wgc', 'dxgi')
+        connection.capture_actual = 'gdi'
+        connection.capture_changed.emit()
+        actions = {a.data(): a for a in stream.capture_choices.actions()}
+        self.assertEqual(set(actions), {'auto', 'd3d11', 'dxcam', 'dxgi', 'wgc'})
+        self.assertFalse(actions['dxcam'].isEnabled())
+        self.assertEqual(stream.capture_status.text(), '当前使用：GDI')
+        with patch.object(connection, 'configure') as submit:
+            actions['auto'].trigger()
+            actions['wgc'].trigger()
+            self.assertTrue(actions['auto'].isChecked())
+            connection._desired_capture = 'wgc'
+            connection.capture_changed.emit()
+            self.assertIn('切换中', stream.capture_status.text())
+            actions['wgc'].trigger()
+            connection._desired_capture = 'auto'
+            connection.changed.emit()
+            self.assertNotIn('切换中', stream.capture_status.text())
+            submit.assert_called_once_with({'capture_backend': 'wgc'})
 
     def setUp(self):
         self.mocks = ExitStack()
@@ -622,11 +647,14 @@ class WindowConnectionTests(unittest.TestCase):
         self.window.service.codec_capabilities = {"encoders": {}, "decoders": {
             "h264": {"codec": "h264", "state": "available"},
             "hevc": {"codec": "hevc", "state": "available"},
+            "hevc_pyav": {"codec": "hevc", "state": "available"},
         }}
         dialog = PictureDialog({"width": 1920, "height": 1080, "fps": 30, "bitrate_kbps": 4000},
                                connection=connection)
         dialog.codec.setCurrentIndex(dialog.codec.findData("hevc"))
         self.assertEqual(dialog.picture()["codec"], "hevc")
+        decoder = dialog.codec_implementations['decoder']
+        self.assertEqual([decoder.itemText(i) for i in range(decoder.count())], ['自动', '软件 · hevc'])
         encoder = dialog.codec_implementations["encoder"]
         self.assertEqual([encoder.itemData(i) for i in range(encoder.count())], ["auto", "libx265"])
         self.assertEqual(dialog.picture()["encoder"], "auto")
@@ -659,6 +687,7 @@ class WindowConnectionTests(unittest.TestCase):
         picture = {"width": 1920, "height": 1080, "fps": 60, "bitrate_kbps": 4000}
         stream = self.window._stream_window
         stream.set_session_active(True)
+        self.window.service.codec_capabilities['decoders']['hevc_pyav'] = {'codec': 'hevc', 'state': 'available'}
         stream.load_picture(picture, connection)
         self.assertEqual([action.text() for action in stream.codec_impl_menu.actions()],
                          ["编码器", "解码器"])

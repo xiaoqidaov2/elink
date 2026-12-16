@@ -46,7 +46,6 @@ from ..error_report import remember, save_error
 from ..service import HostSettings, SessionService, SessionStats, ViewerSettings
 from ..theme import ACCENT, MUTED
 from .devices_page import DevicesPage
-from backend.config.schema import WINDOWS_CAPTURE_BACKENDS
 from .pages import PRESETS, RESOLUTIONS, HostPage, OverviewPage
 from .preview import PreviewFrame
 from .settings_page import SettingsPage
@@ -308,6 +307,7 @@ class MainWindow(QMainWindow):
             message, "error", fault_id=self.connection.fault_id,
             source=self.connection._fault_source))
         self.connection.changed.connect(self._connection_changed)
+        self.connection.capture_changed.connect(self._refresh_capture)
         self.connection.connected.connect(self._session_connected)
         self.connection.picture_applied.connect(self._picture_applied)
         self.connection.picture_preferred.connect(self._save_picture_preference)
@@ -322,7 +322,6 @@ class MainWindow(QMainWindow):
         settings.tray_changed.connect(self._change_tray)
         settings.admin_changed.connect(self._change_admin)
         settings.gamepad_changed.connect(self._change_gamepad_backend)
-        settings.capture_backend_changed.connect(self._change_capture_backend)
         settings.check_update_requested.connect(self._check_updates)
         settings.cancel_update_requested.connect(lambda: self._update_cancel.set())
         settings.previews_changed.connect(self._change_previews)
@@ -330,10 +329,6 @@ class MainWindow(QMainWindow):
         settings.gamepad_backend.setCurrentIndex(
             max(0, settings.gamepad_backend.findData(self._host_settings.gamepad_backend)))
         settings.gamepad_backend.blockSignals(False)
-        settings.capture_backend.blockSignals(True)
-        settings.capture_backend.setCurrentIndex(
-            max(0, settings.capture_backend.findData(self._host_settings.capture_backend)))
-        settings.capture_backend.blockSignals(False)
         settings.open_data_requested.connect(lambda: self._open_dir(self.root))
         settings.open_logs_requested.connect(lambda: self._open_dir(self.root / "logs"))
         settings.copy_diagnostics_requested.connect(self._copy_diagnostics)
@@ -640,7 +635,12 @@ class MainWindow(QMainWindow):
             self._edit_stream_picture()
             self._connection_changed()
 
+    def _refresh_capture(self):
+        if self._stream_window is not None:
+            self._stream_window.refresh_capture(self.connection)
+
     def _connection_changed(self) -> None:
+        self._refresh_capture()
         phase = self.connection.phase
         self._on_peers(self.discovery.peers())
         if self._stream_window:
@@ -730,6 +730,7 @@ class MainWindow(QMainWindow):
     def _save_picture_preference(self) -> None:
         viewer = self.connection._viewer
         self._viewer_settings = replace(self._viewer_settings,
+                                        capture_preferences=viewer.capture_preferences,
                                         codec_preferences=viewer.codec_preferences,
                                         picture_preferences=viewer.picture_preferences)
         if not user_settings.save(self._host_settings, self._viewer_settings, self.ui_settings):
@@ -828,12 +829,6 @@ class MainWindow(QMainWindow):
             self.notice_bar.show_message("请先结束当前会话再切换手柄后端。", "warn")
             return
         self._host_settings.gamepad_backend = backend
-        self._persist_ui()
-
-    def _change_capture_backend(self, backend):
-        if backend not in ("auto", *WINDOWS_CAPTURE_BACKENDS):
-            return
-        self._host_settings.capture_backend = backend
         self._persist_ui()
 
     def _run_update_task(self, stage, action):

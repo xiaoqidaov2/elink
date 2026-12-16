@@ -169,6 +169,7 @@ class DesktopTrack(MediaStreamTrack):
             started = time.perf_counter()
             last_delivery = None
             while not self._closed.is_set():
+                first = None
                 try:
                     picture, future = self._updates.get_nowait()
                 except queue.Empty:
@@ -176,23 +177,29 @@ class DesktopTrack(MediaStreamTrack):
                 else:
                     if future.set_running_or_notify_cancel():
                         try:
-                            if 'gpu_enabled' in picture:
-                                self.capture.gpu_enabled = picture['gpu_enabled']
-                            self.capture.reconfigure(picture["width"], picture["height"], picture["fps"])
+                            with self._lock:
+                                self._latest = None
+                            options = {key: picture[key] for key in ('gpu_enabled', 'restore_backend') if key in picture}
+                            if 'capture_backend' in picture:
+                                options['backend'] = picture['capture_backend']
+                            first = self.capture.reconfigure(picture["width"], picture["height"], picture["fps"],
+                                                             **options)
                             last_delivery = None
                             clock = FrameClock(picture["fps"])
                             with self._lock:
-                                self._latest = None
                                 self._max_age = 2 / picture["fps"]
                         except Exception as exc:
                             future.set_exception(exc)
+                            if getattr(self.capture, 'backend', None) == '' or 'restore_backend' in picture:
+                                raise
                         else:
                             future.set_result(None)
-                skipped, late_ms = self.activity.wait(clock, getattr(self.capture, '_source', None))
+                skipped, late_ms = ((0, 0.) if first is not None else
+                                    self.activity.wait(clock, getattr(self.capture, '_source', None)))
                 if self._closed.is_set():
                     break
                 begin = time.perf_counter()
-                frame = self.capture.read()
+                frame = first if first is not None else self.capture.read()
                 captured = time.perf_counter()
                 self.capture_ms.append((captured - begin) * 1000)
                 if (getattr(self.capture, 'wgc_sample', None) is not None and self.capture._source.reused

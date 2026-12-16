@@ -13,6 +13,7 @@ from PySide6.QtNetwork import QAbstractSocket, QHostAddress, QNetworkProxy, QTcp
 from . import settings as user_settings
 from .service import HostSettings, SessionService, ViewerSettings
 from .error_report import remote_details, save_error
+from backend.config.schema import WINDOWS_CAPTURE_BACKENDS
 from backend.media.video.codec.probe import (
     CODEC_DEVICE_KEYS, checked_capabilities, codec_options, compatible_choices,
 )
@@ -43,6 +44,7 @@ class DesktopConnection(QObject):
     mode_applied = Signal(bool)
     finished = Signal()
     capabilities_changed = Signal()
+    capture_changed = Signal()
     codec_selection_required = Signal()
 
     def __init__(self, service: SessionService, identity: str, host: HostSettings,
@@ -93,6 +95,7 @@ class DesktopConnection(QObject):
         self._live_enabled = False
         self._live = None
         self._live_committing = False
+        self._reset_capture()
         self.fault_id = ""
         self._fault_source = "local"
         self.changed.connect(self._update_error_context)
@@ -121,6 +124,34 @@ class DesktopConnection(QObject):
     def picture_preferences(self):
         return dict(self._desired_picture), dict(self._desired_options)
 
+    def _reset_capture(self):
+        self.capture_choices = ()
+        self.capture_policy = self._desired_capture = self._starting_capture = 'auto'
+        self.capture_actual = ''
+        self.capture_error = ''
+        self._legacy_hevc = False
+
+    def _capture_status(self):
+        if not self.capture_choices or self.role != 'host':
+            return {}
+        return dict(capture_backend=self._starting_capture,
+                    capture_actual=getattr(self.service, 'actual_capture', ''))
+
+    def _read_capture_status(self, message):
+        actual = message.get('capture_actual')
+        if actual in (*WINDOWS_CAPTURE_BACKENDS, 'gdi') and actual != self.capture_actual:
+            self.capture_actual = actual
+            self.capture_changed.emit()
+
+    @property
+    def requested_capture(self):
+        return self._desired_capture
+
+    @property
+    def capture_pending(self):
+        return (self._desired_capture != self.capture_policy or self._starting_capture != self.capture_policy
+                or bool(self._live and self._live.get('capture_backend') is not None))
+
     def _capabilities_ready(self):
         self.capabilities_changed.emit()
         if not self._codec_enabled:
@@ -131,6 +162,7 @@ class DesktopConnection(QObject):
         if self.role == "host" and self.phase == "negotiating" and not self._offer_sent:
             self._offer_sent = True
             self._send("capabilities", capabilities=local,
+                       **({'capture_backends': self.capture_choices} if self.capture_choices else {}),
                        live_settings=hasattr(self.service, "update_live"))
         elif self.role == "viewer" and self.phase == "negotiating" and self._peer_caps is not None:
             self._begin_choices()
@@ -246,6 +278,7 @@ class DesktopConnection(QObject):
             self.phase = "updating"
             self._host_attempted = True
             self._send("select", picture=self._picture, selection=self._selection,
+                       **({'capture_backend': self._starting_capture} if self.capture_choices else {}),
                        preference=self._preferences, capabilities=self.service.codec_capabilities,
                        revision=self._revision, transport="webrtc")
         elif self.service.running:
@@ -292,6 +325,7 @@ class DesktopConnection(QObject):
             self._timer.stop()
 
     def _attach(self, sock: QTcpSocket, role: str) -> None:
+        self._reset_capture()
         self.socket, self.role = sock, role
         self._remote_close_timer.stop()
         self._remote_close_pending = False
@@ -386,6 +420,7 @@ class DesktopConnection(QObject):
         sock.connected.connect(lambda: self._send(
             "request", target=peer["id"], control=control, picture=self._picture,
             codec_selection=hasattr(self.service, "refresh_codecs"),
+            capture_selection=hasattr(self.service, 'update_live'),
             transport="webrtc",
             live_settings=hasattr(self.service, "update_live"))
             if sock is self.socket and self.phase == "connecting" else None)
@@ -435,10 +470,14 @@ class DesktopConnection(QObject):
         if self._session_id and message.get("session", self._session_id) != self._session_id:
             return
         if kind == "live_applied" and (
-                self._live is None or message.get("revision") != self._revision):
+                self._live is None or self._live.get('stage') != 'host'
+                or type(message.get('revision')) is not int or message['revision'] != self._revision):
             return
-        if (kind == "live_configure" and type(message.get("revision")) is int
-                and message["revision"] <= self._revision):
+        if kind in ('live_applied', 'live_configure', 'select', 'ready') and self.capture_choices:
+            if message.get('session') != self._session_id:
+                return
+        if kind == 'live_configure' and (type(message.get('revision')) is not int
+                                         or message['revision'] <= self._revision or self._live is not None):
             return
         if (self._codec_enabled and kind in {"ready", "candidate_failed", "stop_media", "stopped", "active", "media_failed", "rtc"}
                 and message.get("revision", self._revision) != self._revision):
@@ -463,9 +502,12 @@ class DesktopConnection(QObject):
             self._remote_failure(message)
             self._fail(str(message.get("message", "连接失败")), notify=False)
         elif kind == "ping":
-            self._send("pong", token=message.get("token"))
+            self._send("pong", token=message.get("token"), **(self._capture_status() if self.phase == 'active' else {}))
         elif kind == "pong":
             if message.get("token") == self._ping_token and self._ping_token is not None:
+                if (self.role == 'viewer' and self.capture_choices and self.phase == 'active'
+                        and message.get('revision') == self._revision):
+                    self._read_capture_status(message)
                 stats = getattr(self.service, "stats", None)
                 if stats is not None:
                     stats.extra["rtt_ms"] = (time.monotonic() - self._ping_token) * 1000
@@ -491,6 +533,8 @@ class DesktopConnection(QObject):
             self._previous = None
             self._prior_selection = None
             self._codec_enabled = message.get("codec_selection") is True and hasattr(self.service, "refresh_codecs")
+            if self._codec_enabled and self._live_enabled and message.get('capture_selection') is True:
+                self.capture_choices = tuple(getattr(self.service, 'capture_backends', ()))
             if self._codec_enabled:
                 self.phase = "negotiating"
                 self.service.refresh_codecs(self.host.ffmpeg_path)
@@ -501,26 +545,48 @@ class DesktopConnection(QObject):
             self._codec_enabled = True
             self._live_enabled = message.get("live_settings") is True and hasattr(self.service, "update_live")
             self._peer_caps = checked_capabilities(message["capabilities"])
+            choices = message.get('capture_backends')
+            if self._live_enabled and isinstance(choices, list) and 'auto' in choices:
+                self.capture_choices = tuple(k for k in ('auto', *WINDOWS_CAPTURE_BACKENDS) if k in choices)
+                if self._revision == 0:
+                    saved = self._viewer.capture_preferences.get(str(self._peer['id']))
+                    self._starting_capture = self._desired_capture = saved if saved in self.capture_choices else 'auto'
+                self.capture_changed.emit()
             self.phase = "negotiating"
             self._capabilities_ready()
         elif kind == "live_configure" and self.role == "host" and self.phase == "active" and self._live_enabled:
             revision = message.get("revision")
-            if type(revision) is not int or revision <= self._revision:
-                return
             picture = picture_settings(message["picture"])
             selection = codec_options(message["selection"])
             choices = compatible_choices(self.service.codec_capabilities, self._peer_caps, selection)
             if selection not in choices or selection["codec"] != self._selection["codec"]:
                 raise ValueError("会话内编解码组合无效")
             self._revision = revision
-            self._live = {"picture": picture, "selection": selection}
+            capture = message.get('capture_backend')
+            if 'capture_backend' in message and capture not in self.capture_choices:
+                self._send('live_applied', message='被控端不支持此采集方式', picture=self._picture,
+                           **self._capture_status())
+                return
+            self._live = {"picture": picture, "selection": selection, 'capture_backend': capture}
             self.phase = "updating"
             self._started = time.monotonic()
-            self.service.update_live(revision, picture, selection)
+            try:
+                self.service.update_live(revision, picture, selection,
+                                         **({'capture_backend': capture} if capture else {}))
+            except (RuntimeError, ValueError) as exc:
+                self._live_updated(revision, str(exc))
             self.changed.emit()
         elif kind == "live_applied" and self.role == "viewer" and self._live is not None:
             if message.get("revision") != self._revision:
                 return
+            capture = self._live.get('capture_backend')
+            if capture and not message.get('message') and (
+                    message.get('capture_backend') != capture
+                    or message.get('capture_actual') not in (*WINDOWS_CAPTURE_BACKENDS, 'gdi')
+                    or (capture != 'auto' and message['capture_actual'] != capture)):
+                message = dict(message, message='被控端未确认采集方式')
+            if self.capture_choices:
+                self._read_capture_status(message)
             if message.get("message"):
                 self._live["stage"] = "rollback"
                 self._live["error"] = str(message["message"])
@@ -539,6 +605,13 @@ class DesktopConnection(QObject):
             selection = codec_options(message["selection"])
             preference = codec_options(message["preference"])
             peer_caps = checked_capabilities(message["capabilities"])
+            self._legacy_hevc = message['selection'].get('decoder') == 'hevc_pyav'
+            if self.capture_choices:
+                capture = message.get('capture_backend', 'auto')
+                if capture not in self.capture_choices or (self.service.running and capture != self._starting_capture):
+                    self._send('candidate_failed', message='采集方式无效', backend='pair', revision=revision)
+                    return
+                self._starting_capture = capture
             transport = message.get("transport", "webrtc")
             if transport != "webrtc":
                 raise ValueError("对端版本不兼容：仅支持 WebRTC")
@@ -596,6 +669,17 @@ class DesktopConnection(QObject):
             self._picture = picture_settings(message["picture"])
             if message.get("transport") != "webrtc":
                 raise ValueError("对端版本不兼容：仅支持 WebRTC")
+            if self.capture_choices:
+                if (message.get('capture_backend') == 'auto' and self._starting_capture != 'auto'
+                        and message.get('capture_fallback') is True):
+                    if self._desired_capture == self._starting_capture:
+                        self._desired_capture = 'auto'
+                    self._starting_capture = 'auto'
+                    self.capture_error = '上次选择的采集方式不可用，本次已改用自动'
+                    self.error.emit(self.capture_error)
+                if message.get('capture_backend') != self._starting_capture:
+                    raise ValueError('被控端未确认采集方式')
+                self._read_capture_status(message)
             if self._codec_enabled:
                 self._selection = codec_options(message["selection"])
                 if self._selection not in compatible_choices(self._peer_caps, self.service.codec_capabilities, self._selection):
@@ -675,6 +759,7 @@ class DesktopConnection(QObject):
         self._started = time.monotonic()
         settings = replace(
             self.host, **{key: self._picture[key] for key in PICTURE_KEYS}, transport="webrtc",
+            capture_backend=self._starting_capture if self.capture_choices else self.host.capture_backend,
             allow_inject=self._control, session_token=self._session_id,
             clipboard_enabled=self._control, gamepad_enabled=self._control,
             **({"codec": self._selection["codec"], "encoder": self._selection["encoder"]}
@@ -682,7 +767,10 @@ class DesktopConnection(QObject):
         )
         self._update_error_context()
         try:
-            self.service.start_host(settings)
+            if self.capture_choices and self._starting_capture != 'auto':
+                self.service.start_host(settings, preferred_capture=True)
+            else:
+                self.service.start_host(settings)
         except Exception as exc:
             self._report(exc)
             self._failed_media(str(exc))
@@ -691,12 +779,21 @@ class DesktopConnection(QObject):
     def _host_prepared(self) -> None:
         if self.role == "host" and self.phase == "preparing":
             actual = getattr(self.service, "_host_live", None)
+            fallback = (self.capture_choices and self._starting_capture != 'auto'
+                        and actual is not None and actual.capture_backend == 'auto')
+            if fallback:
+                self._starting_capture = 'auto'
             if actual is not None:
                 self._picture = {**self._picture, "width": actual.width, "height": actual.height}
             # Older WebRTC clients validate these unused port fields.
+            selection = self._selection
+            if self._legacy_hevc and selection and selection['decoder'] == 'hevc':
+                selection = dict(selection, decoder='hevc_pyav')
             self._send("ready", srt_port=9000, control_port=7000, transport="webrtc",
+                       **({'capture_fallback': True} if fallback else {}),
+                       **self._capture_status(),
                        picture=self._picture, live_settings=hasattr(self.service, "update_live"), **({
-                           "selection": self._selection, "revision": self._revision, "rollback": self._rollback
+                           "selection": selection, "revision": self._revision, "rollback": self._rollback
                        } if self._codec_enabled else {}))
 
     def _frame(self, _frame) -> None:
@@ -718,6 +815,12 @@ class DesktopConnection(QObject):
             self._viewer = replace(
                 self._viewer, **{f"stream_{key}": self._picture[key] for key in PICTURE_KEYS}
             )
+            if self.capture_choices and self.capture_policy != self._starting_capture:
+                self.capture_policy = self._starting_capture
+                self._viewer.capture_preferences = {**self._viewer.capture_preferences,
+                                                    str(self._peer['id']): self.capture_policy}
+                self.picture_preferred.emit()
+                self.capture_changed.emit()
             self.picture_applied.emit(dict(self._picture))
             self.changed.emit()
             self._apply_queued_picture()
@@ -725,6 +828,19 @@ class DesktopConnection(QObject):
     def configure(self, picture: dict) -> None:
         if self.role != "viewer" or self.phase in {"idle", "stopping"}:
             return
+        capture = self._desired_capture
+        if 'capture_backend' in picture:
+            capture = picture['capture_backend']
+            if capture not in self.capture_choices:
+                self.error.emit('被控端不支持此采集方式')
+                return
+            if len(picture) == 1:
+                if capture != self._desired_capture:
+                    self.capture_error = ''
+                    self._desired_capture = capture
+                    self.capture_changed.emit()
+                    self._apply_queued_picture()
+                return
         self._clear_failure()
         try:
             if "codec" in picture:
@@ -737,6 +853,7 @@ class DesktopConnection(QObject):
             self.error.emit(str(exc))
             self._clear_failure()
             return
+        self._desired_capture = capture
         self._desired_picture, self._desired_options = picture, options
         user_settings.remember_device_preferences(self._viewer, self._peer["id"], picture, options)
         self.picture_preferred.emit()
@@ -755,10 +872,13 @@ class DesktopConnection(QObject):
         if self.phase in {"active", "selection"} and self._queued_picture is not None:
             (picture, options), self._queued_picture = self._queued_picture, None
             self._apply_picture(picture, options)
+        if self.phase == 'active' and self._desired_capture != self.capture_policy:
+            self._apply_picture(self._picture, self._applied_options)
 
     def _apply_picture(self, picture, options):
+        capture = self._desired_capture if self._desired_capture != self.capture_policy else None
         if (self.phase == "active" and picture == self._picture
-                and options == self._applied_options):
+                and options == self._applied_options and not capture):
             return
         if self._live_enabled and self.phase == "active":
             try:
@@ -774,6 +894,7 @@ class DesktopConnection(QObject):
                          **{f"stream_{key}": picture[key] for key in PICTURE_KEYS})
                     self._revision += 1
                     self._live = {"picture": picture, "selection": selection, "options": options,
+                                  'capture_backend': capture,
                                   "viewer": viewer, "stage": "viewer"}
                     self.phase = "updating"
                     self._started = time.monotonic()
@@ -781,6 +902,10 @@ class DesktopConnection(QObject):
                     self.changed.emit()
                     return
             except (ValueError, IndexError, RuntimeError) as exc:
+                if capture:
+                    self.capture_error = str(exc)
+                    self._desired_capture = self.capture_policy
+                    self.capture_changed.emit()
                 self._live = None
                 self.phase = "active"
                 self.error.emit(str(exc))
@@ -808,12 +933,17 @@ class DesktopConnection(QObject):
         if self.role == "host":
             if not reason:
                 self._picture, self._selection = pending["picture"], pending["selection"]
+                if pending.get('capture_backend'):
+                    self._starting_capture = pending['capture_backend']
             self._live = None
             self.phase = "active"
             if reason:
                 self.picture_applied.emit(dict(self._picture))
-            self._send("live_applied", message=reason, picture=self._picture)
+            self._send("live_applied", message=reason, picture=self._picture, **self._capture_status())
         elif pending["stage"] == "rollback" or reason:
+            if pending.get('capture_backend') == self._desired_capture:
+                self._desired_capture = self.capture_policy
+                self.capture_error = reason or pending['error']
             self.error.emit(reason or pending["error"])
             self._live = None
             self.phase = "active"
@@ -821,12 +951,17 @@ class DesktopConnection(QObject):
         else:
             pending["stage"] = "host"
             self._started = time.monotonic()
-            self._send("live_configure", picture=pending["picture"], selection=pending["selection"])
+            capture = pending.get('capture_backend')
+            self._send("live_configure", picture=pending["picture"], selection=pending["selection"],
+                       **({'capture_backend': capture} if capture else {}))
         self.changed.emit()
         self._apply_queued_picture()
 
     def _commit_live(self):
         pending, self._live = self._live, None
+        if pending.get('capture_backend'):
+            self.capture_error = ''
+            self._starting_capture = pending['capture_backend']
         self._picture, self._selection = pending["picture"], pending["selection"]
         self._preferences = pending["options"]
         self._viewer = replace(pending["viewer"], codec_preferences=self._viewer.codec_preferences,

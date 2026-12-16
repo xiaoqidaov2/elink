@@ -100,6 +100,7 @@ class ViewerSettings:
     decoder: str = "auto"
     codec_preferences: dict = field(default_factory=dict)
     picture_preferences: dict = field(default_factory=dict)
+    capture_preferences: dict = field(default_factory=dict)
     clipboard_enabled: bool = True
     gamepad_enabled: bool = True
     scale_percent: int = 100
@@ -488,11 +489,12 @@ class SessionService(QObject):
         threading.Thread(target=run, name="device-enum", daemon=True).start()
 
     # ---- 启动 ----
-    def start_host(self, settings: HostSettings) -> None:
+    def start_host(self, settings: HostSettings, *, preferred_capture=False) -> None:
         if self.running:
             self.log.emit("已有会话在运行，请先停止", "warn")
             return
         self._settings_snapshot = {"mode": "host", **asdict(settings)}
+        self._preferred_capture = preferred_capture
         self._host_live = settings
         self._begin("host")
         config, filters = _host_config(settings)
@@ -758,12 +760,25 @@ class SessionService(QObject):
                 runtime.close()
             self._finish("接收已停止")
 
-    def update_live(self, revision, picture, selection, viewer=None):
+    @property
+    def capture_backends(self):
+        from backend.config.schema import WINDOWS_CAPTURE_BACKENDS
+        return ('auto', *WINDOWS_CAPTURE_BACKENDS) if sys.platform == 'win32' else ()
+
+    @property
+    def actual_capture(self):
+        return getattr(getattr(self._pipeline, 'capture', None), 'backend', '')
+
+    def update_live(self, revision, picture, selection, viewer=None, *, capture_backend=None):
         if self._live_worker is not None and self._live_worker.is_alive():
             raise RuntimeError("正在应用上一组设置")
         runtime, pipeline = self._rtc_runtime, self._pipeline
         mode = self._mode
         snapshot = {key: picture[key] for key in ("width", "height", "fps", "bitrate_kbps")}
+        if capture_backend is not None:
+            if mode != 'host' or runtime is None or capture_backend not in self.capture_backends:
+                raise ValueError('当前会话不支持此采集方式')
+            snapshot['capture_backend'] = capture_backend
 
         def wait(future):
             try:
@@ -833,7 +848,9 @@ class SessionService(QObject):
             except Exception as exc:
                 reason = str(exc)
                 self.log.emit(f"设置未应用，保留原参数：{exc}", "warn")
-            self.live_updated.emit(revision, reason)
+            if pipeline is self._pipeline and not self._stop.is_set():
+                self._live_worker = None
+                self.live_updated.emit(revision, reason)
         self._live_worker = threading.Thread(target=run, name="session-settings", daemon=True)
         self._live_worker.start()
 

@@ -408,9 +408,20 @@ class RtcSession:
             capture = build_capture(self.config)
             from backend.media.video.codec.d3d11_encoder import available
             capture.gpu_enabled = available(self.config.encode)
+            preferred = getattr(self.service, '_preferred_capture', False)
+            if preferred:
+                capture.preferred_start = True
             self.service._pipeline.capture = capture
             video = DesktopTrack(capture, self.fail, self.metrics)
             self.tracks.append(video)
+            if preferred:
+                await video.ready.wait()
+                if self._failure:
+                    raise self._failure
+                if capture.config.backend == 'auto':
+                    from dataclasses import replace
+                    self.settings = replace(self.settings, capture_backend='auto')
+                    self.service._host_live = self.settings
             self.encoder = registry.create_encoder(codec, self.settings.encoder, stream, self.config.encode)
             if not isinstance(self.encoder, InprocessEncoder):
                 raise NetworkError("WebRTC 编码器需要可用的进程内实现")
@@ -483,6 +494,14 @@ class RtcSession:
         from dataclasses import replace
         from backend.qos.congestion_control import VideoAdaptation
         async with self._update_lock:
+            if ('capture_backend' in picture and selection['encoder'] == self.settings.encoder
+                    and all(picture[k] == getattr(self.settings, k) for k in ('width', 'height', 'fps', 'bitrate_kbps'))):
+                # Keep the current adaptive limits when only the capture policy changes.
+                await self._apply_picture(dict(picture, fps=self._effective_fps,
+                                               bitrate_kbps=self.config.encode.bitrate_kbps), selection)
+                self.settings = replace(self.settings, capture_backend=picture['capture_backend'])
+                self.service._host_live = self.settings
+                return
             await self._apply_picture(picture, selection)
             self.settings = replace(self.settings, **picture, encoder=selection["encoder"])
             self.service._host_live = self.settings
@@ -497,25 +516,31 @@ class RtcSession:
                         fps=self._effective_fps, bitrate_kbps=self.config.encode.bitrate_kbps)
         track = next(t for t in self.tracks if t.kind == "video")
         capture_changed = any(picture[k] != previous[k] for k in ("width", "height", "fps"))
-        if getattr(getattr(track, 'capture', None), 'backend', None) == 'wgc':
+        capture = getattr(track, 'capture', None)
+        switching = 'capture_backend' in picture
+        if switching:
+            previous.update(capture_backend=capture.config.backend, restore_backend=capture.backend)
+            capture_changed = True
+        if switching or getattr(capture, 'backend', None) == 'wgc':
             from backend.media.video.codec.d3d11_encoder import available
             previous['gpu_enabled'] = track.capture.gpu_enabled
             gpu = available(replace(self.config.encode, encoder=selection['encoder']))
             picture = dict(picture, gpu_enabled=gpu)
             capture_changed |= gpu != previous['gpu_enabled']
         async with self._encode_ahead.ordered_update():
+            if capture_changed:
+                await asyncio.wrap_future(track.request_update(picture))
             try:
-                if capture_changed:
-                    await asyncio.wrap_future(track.request_update(picture))
                 stream = self.encoder.stream.copy_with(
                     width=picture["width"], height=picture["height"], framerate=picture["fps"])
                 config = replace(self.config.encode, width=picture["width"], height=picture["height"],
                                  framerate=picture["fps"], bitrate_kbps=picture["bitrate_kbps"],
                                  encoder=selection["encoder"])
                 await asyncio.wrap_future(self.encoder.request_update(stream, config))
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 if capture_changed:
                     await asyncio.wrap_future(track.request_update(previous))
+                    self.encoder.force_keyframe = True
                 raise
         self.config.encode = config
         self._effective_fps = picture["fps"]

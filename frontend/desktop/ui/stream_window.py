@@ -334,6 +334,16 @@ class StreamWindow(QWidget):
             self.codec_impl_menus[role] = menu
             group = self.codec_impl_groups[role] = QActionGroup(menu)
             group.triggered.connect(self._submit_picture)
+        self.capture_menu, self.capture_choices = self._picture_choices("桌面采集方式（被控端）", (
+            ("自动", "auto"), ("D3D11", "d3d11"), ("DXCam", "dxcam"), ("DXGI", "dxgi"),
+            ("Windows Graphics Capture（WGC）", "wgc")))
+        self.capture_menu.addSeparator()
+        self.capture_status = self.capture_menu.addAction("")
+        self.capture_status.setEnabled(False)
+        self.capture_failure = self.capture_menu.addAction('')
+        self.capture_failure.setEnabled(False)
+        self.capture_choices.triggered.connect(self._submit_capture)
+        self.refresh_capture(None)
         _, self.display_choices = self._picture_choices("显示方式", DISPLAY_MODES)
         self.display_choices.triggered.connect(
             lambda action: self.preview.set_display_mode(action.data()))
@@ -449,6 +459,7 @@ class StreamWindow(QWidget):
                              (self.codec_choices, codec), (self.display_choices, self.preview.display_mode)):
             next(action for action in group.actions() if action.data() == value).setChecked(True)
         self._connection = connection
+        self.refresh_capture(connection)
         preferred = {
             key: options.get(key, "auto")
             for key in ("encoder", "decoder")
@@ -457,6 +468,30 @@ class StreamWindow(QWidget):
             self.bitrate.setValue(round(picture["bitrate_kbps"] / 1000))
         self.bitrate_value.setText(str(self.bitrate.value()))
         self.refresh_picture_codecs(connection, preferred)
+
+    def refresh_capture(self, connection):
+        choices = getattr(connection, 'capture_choices', ())
+        error = getattr(connection, 'capture_error', '')
+        self.capture_failure.setVisible(bool(error))
+        if error:
+            self.capture_failure.setText('切换失败：' + ' '.join(error.split())[:44])
+        self.capture_menu.menuAction().setEnabled(bool(choices))
+        for action in self.capture_choices.actions():
+            action.setEnabled(action.data() in choices)
+            action.setChecked(bool(choices) and action.data() == connection.capture_policy)
+        if not choices:
+            self.capture_status.setText('被控端未提供采集选项')
+            return
+        actual = connection.capture_actual
+        name = 'DXCam' if actual == 'dxcam' else actual.upper()
+        self.capture_status.setText(('切换中 · ' if connection.capture_pending else '')
+                                    + '当前使用：' + (name or '等待画面'))
+
+    def _submit_capture(self, action):
+        value = action.data()
+        self.refresh_capture(self._connection)
+        if self._picture_ready and value != self._connection.requested_capture:
+            self.picture_submitted.emit({'capture_backend': value})
 
     def refresh_picture_codecs(self, connection, preferred=None):
         show_codecs = connection._codec_enabled or getattr(connection, "phase", "") == "connecting"

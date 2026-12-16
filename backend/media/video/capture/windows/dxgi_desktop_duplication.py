@@ -42,6 +42,8 @@ class DesktopCapture:
         self.backend = ""
         self.failures = []
         self._source = None
+        self._target = None
+        self.preferred_start = False
         self._last = None
         self._start = 0
         self._draw_mouse = False
@@ -137,27 +139,41 @@ class DesktopCapture:
         self.switch_reason = f'{self.backend}: capture P95={p95:.2f}ms, new={len(samples) / elapsed:.1f}fps'
         return True
 
-    def reconfigure(self, width, height, fps):
+    def reconfigure(self, width, height, fps, *, backend=None, gpu_enabled=None, restore_backend=None):
         from dataclasses import replace
-        previous = self.config
-        previous_start = self._start
-        self.config = replace(previous, width=width, height=height, fps=fps)
-        if self.backend == 'wgc':
-            self._source.set_gpu(self.gpu_enabled and (width, height) == self._target.region[2:])
-            return
-        if self.backend in ('dxgi', 'gdi'):
-            return
+        from .wgc_capture import CaptureDenied
+        previous, actual, gpu = self.config, self.backend, self.gpu_enabled
+        previous_start, target = self._start, self._target
+        if backend is not None and backend not in ('auto', *WINDOWS_CAPTURE_BACKENDS):
+            raise ValueError('不支持此采集方式')
+        if backend is not None and target is None:
+            raise CaptureError('无法确认原显示器')
+        self.config = replace(previous, width=width, height=height, fps=fps,
+                              backend=previous.backend if backend is None else backend)
+        if gpu_enabled is not None:
+            self.gpu_enabled = gpu_enabled
         try:
-            self.open()
+            if backend is None and actual == 'wgc':
+                self._source.set_gpu(self.gpu_enabled and (width, height) == target.region[2:])
+                return
+            if backend is None and actual in ('dxgi', 'gdi'):
+                return
+            self.open(target, restore_backend=restore_backend)
+            if backend is not None:
+                return self.read()
+        except CaptureDenied:
+            self.close()
+            raise
         except Exception:
-            self.config = previous
-            self.open()
+            self.config, self.gpu_enabled = previous, gpu
+            self.open(target, restore_backend=actual)
             raise
         finally:
             self._start = previous_start
 
-    def open(self, expected=None, *, last_accelerated=None):
+    def open(self, expected=None, *, last_accelerated=None, restore_backend=None):
         from .wgc_capture import CaptureDenied
+        preferred, self.preferred_start = self.preferred_start, False
         self.close()
         self._stable = 0
         self._start = time.perf_counter()
@@ -168,7 +184,7 @@ class DesktopCapture:
             raise CaptureDenied('目标显示器已改变')
         if self.config.backend in ('auto', 'wgc') and self._target is None:
             raise CaptureError('无法唯一确定目标显示器或采集区域越界')
-        backends = self._candidates()
+        backends = [restore_backend] if restore_backend else self._candidates()
         if last_accelerated:
             if last_accelerated in backends:
                 backends.remove(last_accelerated)
@@ -200,6 +216,11 @@ class DesktopCapture:
                 if self._preference and self.config.backend == 'auto' and backend != 'gdi':
                     self._cooldown[backend] = time.monotonic() + 30
         logger.warning('桌面采集初始化失败 region=%s: %s', self.config.clamped_region(), self.failures)
+        if preferred and self._target is not None and self.config.backend != 'auto':
+            from dataclasses import replace
+            self._cooldown[self.config.backend] = time.monotonic() + 30
+            self.config = replace(self.config, backend='auto')
+            return self.open(self._target)
         raise CaptureError(
             "桌面采集初始化失败",
             detail="; ".join(self.failures),
@@ -211,7 +232,8 @@ class DesktopCapture:
         if self._target is not None:
             from .dxgi_capture import target_display
             if target_display(region) != self._target:
-                raise CaptureError('目标显示器已改变')
+                from .wgc_capture import CaptureDenied
+                raise CaptureDenied('目标显示器已改变')
         if backend == 'wgc':
             from .wgc_capture import WgcCapture
             size = self.config.width, self.config.height
@@ -225,7 +247,7 @@ class DesktopCapture:
             self._source = GdiCapture(region, self._target)
             self._last = self._source.open()
         elif backend == "d3d11":
-            if self.config.backend == 'auto' and not self._target.primary:
+            if not self._target or not self._target.primary:
                 raise CaptureError('D3D11 默认输出不是目标显示器')
             width = self.config.width or (region[2] if region else user32.GetSystemMetrics(SM_CXSCREEN))
             height = self.config.height or (region[3] if region else user32.GetSystemMetrics(SM_CYSCREEN))
