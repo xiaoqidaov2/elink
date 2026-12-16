@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import platform
 import sys
+from backend.platform import detect
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
@@ -98,12 +99,12 @@ class SettingsPage(QWidget):
         general.body().addWidget(self.tray_row)
         general.add(divider())
         self.admin_row = SettingRow("shield", "以管理员身份启动", "控制被控端的高权限窗口时使用")
-        self.admin_row.toggle.setEnabled(sys.platform == "win32")
+        self.admin_row.toggle.setEnabled(detect().is_windows)
         general.body().addWidget(self.admin_row)
         self.gamepad_backend = QComboBox()
         self.gamepad_backend.addItem("ViGEm（兼容模式）", "vigem")
         self.gamepad_backend.addItem("ElinkPad（实验，单手柄）", "elinkpad")
-        self.gamepad_backend.setEnabled(sys.platform == "win32")
+        self.gamepad_backend.setEnabled(detect().is_windows)
         general.add(label("本机手柄注入后端"))
         general.add(self.gamepad_backend)
         content.addWidget(general)
@@ -174,6 +175,9 @@ class SettingsPage(QWidget):
         self.update_status = hint("")
         self.update_status.setWordWrap(True)
         about.add(self.update_status)
+        if not detect().is_windows:
+            self.startup_row.toggle.setEnabled(False)
+            self.set_update_busy('当前平台暂不支持应用内更新。')
         content.addWidget(about)
         content.addStretch(1)
 
@@ -201,8 +205,8 @@ class SettingsPage(QWidget):
 
     def set_update_busy(self, text, *, downloading=False, busy=False):
         self.update_status.setText(text)
-        self.check_update.setEnabled(not (busy or downloading))
-        self.update_previews.setEnabled(not (busy or downloading))
+        self.check_update.setEnabled(detect().is_windows and not (busy or downloading))
+        self.update_previews.setEnabled(self.check_update.isEnabled())
         self.cancel_update.setVisible(downloading)
         self.update_progress.setVisible(downloading)
 

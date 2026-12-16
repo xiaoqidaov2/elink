@@ -7,7 +7,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, mock_open, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -18,6 +18,7 @@ from PySide6.QtNetwork import QHostAddress, QNetworkInterface, QNetworkProxy, QN
 from frontend.desktop.discovery import DISCOVERY_PORTS, DiscoveryService, PEER_TTL_S, PROTOCOL
 from frontend.desktop.network_candidates import candidate_addresses, network_candidates
 from frontend.desktop.network_interfaces import network_interfaces
+from backend.platform import Platform, PlatformInfo
 
 APP = QCoreApplication.instance() or QCoreApplication([])
 PEER = {
@@ -91,16 +92,101 @@ class NetworkCandidateTests(unittest.TestCase):
         ])
 
     def test_non_windows_keeps_broadcast_discovery_available(self):
-        with patch("frontend.desktop.network_candidates.os.name", "posix"):
+        with patch("frontend.desktop.network_candidates.os.name", "posix"), patch('sys.platform', 'darwin'):
             self.assertEqual(network_candidates([interface()]), [])
+
+    def test_linux_neighbors_are_resolved_active_and_unique(self):
+        rows = ['bad row', 'bad 0x1 0x2 aa:bb:cc:dd:ee:ff * lan']
+        for ip, flags, dev in [('10', '0x2', 'lan'), ('10', '0x2', 'lan'), ('11', '0x0', 'lan'),
+                               ('12', 'invalid', 'lan'), ('2', '0x2', 'lan'), ('255', '0x2', 'lan'),
+                               ('13', '0x2', 'down'), ('14', '0x2', 'gone')]:
+            rows.append(f'192.168.1.{ip} 0x1 {flags} aa:bb:cc:dd:ee:ff * {dev}')
+        with patch('sys.platform', 'linux'), patch('builtins.open', mock_open(read_data='\n'.join(rows))), \
+                patch('socket.if_nametoindex', side_effect=[2, 3, OSError()]):
+            self.assertEqual(network_candidates([interface(), interface(index=3, up=False)]),
+                             [{'ip': '192.168.1.10', 'interface_index': 2}])
+
+    def test_linux_unavailable_neighbors_keep_broadcast(self):
+        for opener in (mock_open(read_data=''), MagicMock(side_effect=PermissionError)):
+            with patch('sys.platform', 'linux'), patch('builtins.open', opener):
+                self.assertEqual(network_candidates([interface()]), [])
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_latest_host_path_updates_port_busy_and_roles_together(self):
+        self.enterContext(patch('frontend.desktop.discovery.time.monotonic', return_value=100))
+        self.service._remember({**PEER, 'session_port': 41000}, '192.168.1.10')
+        self.service._remember({**PEER, 'session_port': 42000, 'busy': True,
+                                'roles': ['host', 'viewer']}, '192.168.2.10')
+        peer, = self.service.peers()
+        self.assertEqual((peer['ip'], peer['session_port'], peer['busy'], peer['roles']),
+                         ('192.168.2.10', 42000, True, ['host', 'viewer']))
+        self.service._remember({**PEER, 'session_port': 43000}, '192.168.1.10')
+        peer, = self.service.peers()
+        self.assertEqual((peer['ip'], peer['session_port'], peer['busy']), ('192.168.1.10', 43000, False))
+
+    def test_confirm_after_close_needs_fresh_announcement(self):
+        ds = self.service
+        ds._running = True
+        seen = []
+        ds.peers_changed.connect(lambda peers: seen.append(peers))
+        msg = {**PEER, 'session_port': 40001}
+        ip = '192.168.1.10'
+        ds._remember(msg, ip)
+        ds._publish()
+        with patch.object(ds, '_send_to_ports') as send:
+            ds.confirm_after_close(ds.peers()[0])
+            self.assertEqual(seen[-1][0]['confirmation'], 'pending')
+            self.assertEqual(send.call_args.args[2].toString(), ip)
+            ds._remember(msg, ip)
+            ds._publish()
+            self.assertNotIn('confirmation', seen[-1][0])
+            self.assertFalse(ds._retry.isActive())
+            ds.confirm_after_close(ds.peers()[0])
+            ds._remember({**msg, 'busy': True}, ip)
+            self.assertTrue(ds.peers()[0]['busy'] and ds._retry.isActive())
+            ds._remember(msg, ip)
+            self.assertFalse(ds.peers()[0]['busy'] or ds._retry.isActive())
+
+    def test_refresh_cancels_on_selection_timeout_and_shutdown(self):
+        ds = self.service
+        ds._running = True
+        ds._remember({**PEER, 'session_port': 40001}, '192.168.1.10')
+        with patch.object(ds, '_send_to_ports') as send:
+            ds.confirm_after_close(ds.peers()[0])
+            ds.cancel_other_refresh('other')
+            ds._refresh_target()
+            self.assertEqual(send.call_count, 1)
+            ds.confirm_after_close(ds.peers()[0])
+            with patch('frontend.desktop.discovery.time.monotonic', return_value=ds._target_deadline):
+                ds._refresh_target()
+            self.assertEqual(ds.peers()[0]['confirmation'], 'timeout')
+            self.assertFalse(ds._retry.isActive())
+            ds.confirm_after_close(ds.peers()[0])
+            ds.stop()
+            ds._refresh_target()
+            self.assertEqual(send.call_count, 3)
+            self.assertFalse(ds._retry.isActive())
+
+    def test_roles_and_legacy_addresses(self):
+        self.service._remember({**PEER, 'session_port': 49321}, '192.168.1.11')
+        peer, = self.service.peers()
+        self.assertEqual(peer['roles'], ['host'])
+        self.assertFalse(peer['probe_only'])
+        self.service._remember({**PEER, 'session_port': 49321, 'roles': ['host'],
+                                'probe_only': True}, '192.168.1.10')
+        peer, = self.service.peers()
+        self.assertEqual(len(peer['addresses']), 2)
+        self.assertTrue(peer['probe_only'])
+
+    @unittest.skipUnless(sys.platform == 'win32', '仅 Windows 客户端开放被控监听')
     def test_listener_readiness_and_busy_state_are_announced(self):
         service = DiscoveryService(instance_id="c" * 16)
         service.set_connection(49321, False)
         payload = service._payload("announce")
         self.assertFalse(payload["hosting"])
+        self.assertTrue(payload['probe_only'])
+        self.assertIn('host', payload['roles'])
         self.assertEqual(payload["session_port"], 49321)
         self.assertFalse(payload["busy"])
         service.set_connection(49321, True)
@@ -254,6 +340,9 @@ class DiscoveryTests(unittest.TestCase):
         self.service._bindings.clear()
 
     def test_primary_and_fallback_listeners_discover_each_other(self):
+        if sys.platform != 'win32':
+            self.enterContext(patch('frontend.desktop.discovery.detect',
+                                    return_value=PlatformInfo(Platform.WINDOWS, 'x86_64')))
         reservations = [QUdpSocket(), QUdpSocket()]
         for sock in reservations:
             self.assertTrue(sock.bind(QHostAddress("0.0.0.0"), 0))

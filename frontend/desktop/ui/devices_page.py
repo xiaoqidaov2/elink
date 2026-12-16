@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import platform
+from backend.platform import detect
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap, QTransform
@@ -49,7 +50,8 @@ def _connectable(peer: dict) -> bool:
         port = int(peer.get("session_port") or 0)
     except (ValueError, TypeError):
         return False
-    return bool(peer.get("ip") and not peer.get("busy") and 0 < port <= 65535)
+    return bool(peer.get('ip') and not peer.get('busy') and not peer.get('confirmation') and 0 < port <= 65535
+                and 'host' in peer.get('roles', ['host']))
 
 
 class ComputerName(ElidedLabel):
@@ -186,6 +188,7 @@ class ComputerRow(QFrame):
 
 
 class DevicesPage(QWidget):
+    peer_selected = Signal(str)
     connect_peer = Signal(dict, bool)
     device_name_changed = Signal(str)
 
@@ -326,11 +329,14 @@ class DevicesPage(QWidget):
             return
         self._selected_key = key
         self._selected_peer = dict(peer)
+        self.peer_selected.emit(key)
         self._update_detail()
         self.stack.setCurrentIndex(1)
         self.back_button.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _request_connection(self, control: bool) -> None:
+        if ('controller' if control else 'viewer') not in detect().desktop_roles:
+            return
         peer = next((peer for peer in self._peers if _peer_key(peer) == self._selected_key), None)
         if self._discovery_enabled and peer is not None and _connectable(peer):
             self.connect_peer.emit(dict(peer), control)
@@ -395,12 +401,21 @@ class DevicesPage(QWidget):
         self.detail_name.setToolTip(name)
         self.online_pill.set("在线" if online else "离线", "ok" if online else "idle")
         ready = online and _connectable(peer)
-        self.enter_button.setEnabled(ready)
-        self.watch_button.setEnabled(ready)
+        roles = detect().desktop_roles
+        self.enter_button.setEnabled(ready and 'controller' in roles)
+        self.watch_button.setEnabled(ready and 'viewer' in roles)
         if not online:
             message = "设备已离线，重新发现后可连接。" if self._discovery_enabled else "设备发现暂不可用。"
+        elif peer.get('confirmation') == 'pending':
+            message = '正在确认设备状态…'
+        elif peer.get('confirmation') == 'timeout':
+            message = '暂未收到设备回应，请刷新设备列表。'
+        elif 'host' not in peer.get('roles', ['host']):
+            message = '对方不支持共享桌面。'
         elif not ready:
             message = "设备正在使用中。" if peer.get("busy") else "对方连接监听尚未就绪。"
+        elif 'controller' not in roles:
+            message = '本机仅支持观看模式。'
         else:
             message = ""
         self.connection_hint.setText(message)
@@ -424,7 +439,9 @@ class DevicesPage(QWidget):
         layout.addWidget(name)
         ready = self._local_ready
         state = "等待连接" if ready else "监听未就绪"
-        if self._local_hosting:
+        if 'host' not in detect().desktop_roles:
+            state = '仅观看，不接受传入连接'
+        elif self._local_hosting:
             state = "会话运行中"
         lines = [
             f"系统：{platform.platform()}",

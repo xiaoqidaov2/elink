@@ -45,7 +45,7 @@ def list_displays() -> list[DisplayInfo]:
         displays = _list_windows_displays()
         if displays:
             return displays
-    return _primary_display()
+    return [_primary_display()]
 
 
 def primary_display() -> DisplayInfo:

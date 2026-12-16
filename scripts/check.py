@@ -13,6 +13,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITES = (
+    'tests/test_wire_contract.py',
+    'tests/test_platform_client.py',
     "tests/test_mpegts_roundtrip.py",
     "tests/test_protocols.py",
     "tests/test_audio_and_session.py",
@@ -33,9 +35,19 @@ SUITES = (
 )
 
 
+WINDOWS_ONLY = {
+    'tests/test_windows_privileges.py': 'Windows 提权与进程交接',
+    'tests/test_elinkpad.py': 'Windows 虚拟手柄驱动',
+    'tests/test_remote_input.py': 'Windows Raw Input 与键鼠接管',
+}
+
+
 def run(suites: tuple[str, ...] = SUITES) -> int:
     failures: list[str] = []
     for name in suites:
+        if sys.platform != 'win32' and name in WINDOWS_ONLY:
+            print(f'[SKIP] {name}: {WINDOWS_ONLY[name]}')
+            continue
         path = ROOT / name
         if not path.is_file():
             print(f"[SKIP] {name} 不存在")

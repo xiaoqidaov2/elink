@@ -19,6 +19,7 @@ from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLineEdit, QPushBu
 from PySide6.QtTest import QTest
 
 from frontend.desktop import icons
+from backend.platform import Platform, PlatformInfo
 from frontend.desktop.discovery import DiscoveryService
 from frontend.desktop.connection import DesktopConnection
 from frontend.desktop.service import HostSettings, SessionService, ViewerSettings
@@ -101,6 +102,9 @@ class DisplayModeTests(unittest.TestCase):
 
 class DevicePageTests(unittest.TestCase):
     def setUp(self):
+        if sys.platform != 'win32':
+            self.enterContext(patch('frontend.desktop.ui.devices_page.detect',
+                                    return_value=PlatformInfo(Platform.WINDOWS, 'x86_64')))
         self.page = DevicesPage(local_name="Local computer")
         self.page.set_peers([PEER])
         self.requests = []
@@ -123,6 +127,30 @@ class DevicePageTests(unittest.TestCase):
         self.page.enter_button.click()
         self.page.watch_button.click()
         self.assertEqual([control for _, control in self.requests], [True, False])
+
+    def test_confirming_device_cannot_be_watched_until_ready(self):
+        self.page.open_peer(PEER['id'])
+        for state, hint in (({'confirmation': 'pending'}, '确认'), ({'confirmation': 'timeout'}, '刷新'),
+                            ({'busy': True}, '使用中')):
+            self.page.set_peers([{**PEER, **state}])
+            self.assertIn(hint, self.page.connection_hint.text())
+            self.assertFalse(self.page.watch_button.isEnabled())
+            self.page.watch_button.click()
+            self.page._request_connection(False)
+        self.assertFalse(self.requests)
+        self.page.set_peers([PEER])
+        self.page.watch_button.click()
+        self.assertEqual(len(self.requests), 1)
+
+    def test_watch_only_requires_remote_host(self):
+        with patch('frontend.desktop.ui.devices_page.detect', return_value=PlatformInfo(Platform.LINUX, 'x86_64')):
+            self.page.open_peer(PEER['id'])
+            self.assertFalse(self.page.enter_button.isEnabled())
+            self.page._request_connection(True)
+            self.page.watch_button.click()
+            self.assertEqual([mode for _, mode in self.requests], [False])
+            self.page.set_peers([{**PEER, 'roles': ['viewer']}])
+            self.assertFalse(self.page.watch_button.isEnabled())
 
     def test_detail_toolbar_keeps_only_file_and_watch_actions(self):
         buttons = self.page.findChildren(QPushButton, "deviceTool")
@@ -286,6 +314,10 @@ class WindowConnectionTests(unittest.TestCase):
     def setUp(self):
         self.mocks = ExitStack()
         self.addCleanup(self.mocks.close)
+        if sys.platform != 'win32':
+            for module in ('window', 'devices_page', 'stream_window'):
+                self.enterContext(patch(f'frontend.desktop.ui.{module}.detect',
+                                        return_value=PlatformInfo(Platform.WINDOWS, 'x86_64')))
         self.mocks.enter_context(patch("frontend.desktop.ui.window.user_settings.load",
                                       return_value=(HostSettings(), ViewerSettings())))
         self.mocks.enter_context(patch("frontend.desktop.ui.window.user_settings.load_ui",

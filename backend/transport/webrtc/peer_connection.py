@@ -318,6 +318,12 @@ class RtcSession:
         from backend.media.frame import Frame
         try:
             if track.kind == "audio":
+                from backend.platform import detect
+                if not detect().is_windows:
+                    # Drain the negotiated track so decoded samples cannot accumulate.
+                    while not self.service._stop.is_set():
+                        await track.recv()
+                    return
                 from backend.media.audio.playback.windows.wasapi_playback import WasapiPlayback
                 output = WasapiPlayback()
                 self.service._audio_output = output

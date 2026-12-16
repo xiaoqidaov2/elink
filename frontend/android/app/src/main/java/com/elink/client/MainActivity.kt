@@ -1,0 +1,131 @@
+package com.elink.client
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import java.io.IOException
+import java.net.SocketTimeoutException
+import kotlinx.coroutines.*
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val prefs = getSharedPreferences("device", MODE_PRIVATE)
+        val id = prefs.getString("id", null) ?: Wire.newId().also {
+            prefs.edit().putString("id", it).apply()
+        }
+        setContent {
+            MaterialTheme(colorScheme = lightColorScheme(primary = Color(0xFF285BE5))) {
+                Devices(id)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Devices(local: String) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var refresh by remember { mutableIntStateOf(0) }
+    var peers by remember { mutableStateOf(emptyList<Peer>()) }
+    var pending by remember { mutableStateOf<Peer?>(null) }
+    var status by remember { mutableStateOf("") }
+    var discoveryError by remember { mutableStateOf("") }
+
+    LaunchedEffect(lifecycle, refresh) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            peers = emptyList()
+            discoveryError = ""
+            try {
+                DiscoveryClient(local).discover { peers = it }
+            } catch (e: SecurityException) {
+                discoveryError = "未获局域网访问权限"
+            } catch (e: IOException) {
+                discoveryError = "无法发现设备，请检查局域网连接"
+            } finally {
+                pending = null
+                peers = emptyList()
+            }
+        }
+    }
+    LaunchedEffect(lifecycle, pending) {
+        val peer = pending ?: return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            val result = try {
+                SessionClient(local).verify(peer)
+                "信令握手成功"
+            } catch (_: TimeoutCancellationException) {
+                "连接验证超时"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: SocketTimeoutException) {
+                "连接验证超时"
+            } catch (_: SecurityException) {
+                "未获局域网访问权限"
+            } catch (e: IllegalStateException) {
+                e.message ?: "对端拒绝验证"
+            } catch (_: IOException) {
+                "连接失败或对端已断开"
+            } catch (_: RuntimeException) {
+                "信令确认无效"
+            }
+            ensureActive()
+            if (pending == peer) {
+                status = "${peer.name}：$result"
+                pending = null
+            }
+        }
+    }
+
+    Surface(Modifier.fillMaxSize()) {
+        Column(Modifier.safeDrawingPadding().padding(horizontal = 20.dp)) {
+            Row(Modifier.fillMaxWidth().height(64.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Elink", style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.weight(1f))
+                IconButton(onClick = { refresh++; status = "" }, enabled = pending == null) {
+                    Icon(Icons.Default.Refresh, contentDescription = "刷新设备")
+                }
+            }
+            Text("局域网设备", style = MaterialTheme.typography.titleMedium)
+            if (discoveryError.isNotEmpty()) Text(discoveryError, color = MaterialTheme.colorScheme.error)
+            if (status.isNotEmpty()) Text(status, Modifier.padding(vertical = 12.dp))
+            pending?.let { target ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    Text("正在验证 ${target.name}", Modifier.weight(1f).padding(12.dp), maxLines = 2)
+                    TextButton(onClick = { pending = null; status = "已取消验证" }) { Text("取消") }
+                }
+            }
+            if (peers.isEmpty() && discoveryError.isEmpty()) {
+                Text("暂未发现设备", Modifier.padding(vertical = 24.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            LazyColumn {
+                items(peers, key = { it.id }) { peer ->
+                    ListItem(
+                        headlineContent = { Text(peer.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        supportingContent = { Text("${peer.address}\n${peer.unavailable ?: "在线"}") },
+                        trailingContent = {
+                            TextButton(enabled = pending == null && peer.unavailable == null,
+                                onClick = { status = ""; pending = peer }) { Text("验证连接") }
+                        }
+                    )
+                    HorizontalDivider()
+                }
+            }
+        }
+    }
+}

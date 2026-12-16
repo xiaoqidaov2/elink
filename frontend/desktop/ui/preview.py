@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import sys
 import time
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
@@ -23,7 +22,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QApplication, QFrame, QSizePolicy, QVBoxLayout, QWidget
 
 from backend.control_channel.protocol import EventType, InputEvent
-from backend.input_capture.windows.raw_mouse import CursorConfinement, RawMouseInput
+from backend.platform import detect
 from backend.input_capture.mouse import MouseSensitivity, mouse_mode, relative_mouse
 from backend.media.frame import Frame
 from backend.logging.logger import get_logger
@@ -41,6 +40,7 @@ class PreviewWidget(QWidget):
     capture_changed = Signal(bool)
     input_error = Signal(object)
     presented = Signal()
+    frame_presented = Signal(object)
 
     def __init__(self, parent: QWidget | None = None, *, show_frame_info: bool = True) -> None:
         super().__init__(parent)
@@ -66,8 +66,11 @@ class PreviewWidget(QWidget):
         self._send_input = None
         self._set_input_focus = None
         self._keyboard_hook = None
-        self._raw_mouse = RawMouseInput()
-        self._confinement = CursorConfinement()
+        self._raw_mouse = self._confinement = None
+        if detect().is_windows:
+            from backend.input_capture.windows.raw_mouse import CursorConfinement, RawMouseInput
+            self._raw_mouse = RawMouseInput()
+            self._confinement = CursorConfinement()
         self._input_timer = QTimer(self)
         self._input_timer.setInterval(8)
         self._input_timer.timeout.connect(self._poll_keyboard)
@@ -87,7 +90,7 @@ class PreviewWidget(QWidget):
         self._native_frame = None
         self._surface = self._overlay = None
         self._gpu_failed = False
-        self.display_mode = "auto"
+        self.display_mode = 'auto' if detect().is_windows else 'cpu'
         self.actual_display_mode = None
         self._drawn_frame = None
         self.last_paint = None
@@ -109,6 +112,7 @@ class PreviewWidget(QWidget):
             self.last_paint = (self._drawn_frame.pts, (now - started) * 1000,
                                (now - self._submitted_at) * 1000)
             self.presented.emit()
+            self.frame_presented.emit(self._drawn_frame)
 
     def set_frame(self, frame: Frame) -> None:
         if frame.width <= 0 or frame.height <= 0:
@@ -257,6 +261,7 @@ class PreviewWidget(QWidget):
         self._send_input, self._set_input_focus = send, focus
 
     def set_control_enabled(self, enabled: bool) -> None:
+        enabled = enabled and 'controller' in detect().desktop_roles
         self.control_enabled = enabled
         if not enabled:
             self.release_input()
@@ -337,7 +342,7 @@ class PreviewWidget(QWidget):
         self._sync_pointer()
         self._input_timer.start()
         try:
-            if sys.platform == "win32" and QApplication.platformName() == "windows":
+            if self._raw_mouse is not None and QApplication.platformName() == "windows":
                 from backend.input_capture.windows.send_input_hook import SendInputHookCapture
                 hook = SendInputHookCapture(keyboard_only=True, active=lambda: self.captured)
                 try:
@@ -366,8 +371,9 @@ class PreviewWidget(QWidget):
         hook, self._keyboard_hook = self._keyboard_hook, None
         if hook is not None:
             hook.close()
-        self._raw_mouse.stop()
-        self._confinement.release()
+        if self._raw_mouse is not None:
+            self._raw_mouse.stop()
+            self._confinement.release()
         if QWidget.mouseGrabber() is self:
             self.releaseMouse()
         self.unsetCursor()
@@ -502,6 +508,8 @@ class PreviewWidget(QWidget):
         return self.capture_input()
 
     def _confine_cursor(self) -> None:
+        if self._confinement is None:
+            return
         self._confinement.confine(int(self.winId()), self._target_rect().getRect(),
                                  (self.width(), self.height()))
 
@@ -518,7 +526,7 @@ class PreviewWidget(QWidget):
         super().resizeEvent(event)
 
     def nativeEvent(self, event_type, message):
-        if self.captured and self._relative:
+        if self._raw_mouse is not None and self.captured and self._relative:
             delta = self._raw_mouse.delta(message)
             if delta:
                 delta = self._sensitivity.relative(*delta)

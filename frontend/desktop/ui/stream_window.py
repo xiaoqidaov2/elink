@@ -1,6 +1,7 @@
 """Independent remote desktop window and local session controls."""
 
 from __future__ import annotations
+from backend.platform import detect
 
 from PySide6.QtCore import QEvent, QPoint, QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QActionGroup, QKeySequence, QShortcut
@@ -562,7 +563,7 @@ class StreamWindow(QWidget):
         widgets = [self.mouse_mode, self.sensitivity, self.volume]
         for widget in widgets:
             widget.blockSignals(True)
-        self._control_enabled = settings.control_enabled
+        self._control_enabled = settings.control_enabled and 'controller' in detect().desktop_roles
         self.mouse_mode.setCurrentIndex(max(0, self.mouse_mode.findData(settings.mouse_mode)))
         self.preview.set_mouse_mode(self.mouse_mode.currentData())
         self.sensitivity.setValue(round(settings.mouse_sensitivity * 10))
@@ -577,9 +578,10 @@ class StreamWindow(QWidget):
     def set_session_active(self, active: bool, *, settings_ready: bool | None = None) -> None:
         self._active = active
         self._picture_ready = active if settings_ready is None else settings_ready
-        for action in self._session_actions:
-            action.setEnabled(active)
-        self.mouse_mode.parentWidget().setEnabled(active)
+        mouse = active and 'controller' in detect().desktop_roles
+        self.mouse_menu.menuAction().setEnabled(mouse)
+        self.mouse_mode.parentWidget().setEnabled(mouse)
+        self.volume_menu.menuAction().setEnabled(active and detect().is_windows)
         self.picture_button.setEnabled(self._picture_ready)
         for group in (self.resolution_choices, self.fps_choices, self.codec_choices,
                       *self.codec_impl_groups.values()):

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "elink"
-version = "0.7.2"
+version = "0.7.3"
 description = "低延迟远程控制与串流：屏幕采集、WebRTC 传输、PySide6 桌面端"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
@@ -14,8 +14,8 @@ dependencies = [
     "numpy>=1.26,<2",
     "av==16.1.0",
     "aiortc==1.14.0",
-    # cryptography 51's bundled OpenSSL stalls the aiortc DTLS handshake on Windows.
-    "cryptography==50.0.2; sys_platform == 'win32'",
+    # cryptography 51's bundled OpenSSL stalls aiortc DTLS on Windows and Linux.
+    "cryptography==50.0.2; sys_platform == 'win32' or sys_platform == 'linux'",
     "dxcam==0.0.5; sys_platform == 'win32'",
     "opencv-python<4.12; sys_platform == 'win32'",
     "soundcard==0.4.5",

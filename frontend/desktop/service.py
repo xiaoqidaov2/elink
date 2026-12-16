@@ -33,6 +33,7 @@ from . import __version__
 from PySide6.QtCore import QObject, Signal, Qt
 
 from backend import clipboard as clipboard_backend
+from backend.platform import detect
 from backend.bootstrap import build_receive_resources, build_send_resources, prepare_environment
 from backend.config.schema import AppConfig
 from backend.control_channel.protocol import ControlCommand, EventType, InputEvent
@@ -490,6 +491,9 @@ class SessionService(QObject):
 
     # ---- 启动 ----
     def start_host(self, settings: HostSettings, *, preferred_capture=False) -> None:
+        if 'host' not in detect().desktop_roles:
+            self.log.emit('当前平台不支持本机推流', 'warn')
+            return
         if self.running:
             self.log.emit("已有会话在运行，请先停止", "warn")
             return
@@ -510,6 +514,11 @@ class SessionService(QObject):
         self._worker.start()
 
     def start_viewer(self, settings: ViewerSettings) -> None:
+        if 'viewer' not in detect().desktop_roles:
+            self.log.emit('当前平台不支持观看', 'warn')
+            return
+        if 'controller' not in detect().desktop_roles:
+            settings = replace(settings, control_enabled=False, clipboard_enabled=False, gamepad_enabled=False)
         if self.running:
             self.log.emit("已有会话在运行，请先停止", "warn")
             return
@@ -763,7 +772,7 @@ class SessionService(QObject):
     @property
     def capture_backends(self):
         from backend.config.schema import WINDOWS_CAPTURE_BACKENDS
-        return ('auto', *WINDOWS_CAPTURE_BACKENDS) if sys.platform == 'win32' else ()
+        return ('auto', *WINDOWS_CAPTURE_BACKENDS) if 'host' in detect().desktop_roles else ()
 
     @property
     def actual_capture(self):
@@ -945,6 +954,7 @@ class SessionService(QObject):
         self._control_worker.start()
 
     def set_control_enabled(self, enabled: bool, settings: ViewerSettings) -> None:
+        enabled = enabled and 'controller' in detect().desktop_roles
         settings.control_enabled = enabled
         self._viewer_live = settings
         if not enabled:
@@ -1162,6 +1172,8 @@ class SessionService(QObject):
         self.log.emit(f"远控输入失败：{exc}", "warn")
 
     def _inject_remote_input(self, event: InputEvent) -> bool:
+        if 'host' not in detect().desktop_roles:
+            return False
         if self._injector is None:
             from backend.input_injection.windows.send_input import SendInputInjector
             self._injector = SendInputInjector(region=self._capture_region)
@@ -1238,7 +1250,7 @@ class SessionService(QObject):
             bridge.stop()
 
     def set_clipboard_enabled(self, enabled: bool) -> None:
-        if enabled:
+        if enabled and 'controller' in detect().desktop_roles:
             self._start_clipboard()
         else:
             self._stop_clipboard()
@@ -1343,7 +1355,7 @@ class SessionService(QObject):
                 pass
 
     def set_gamepad_enabled(self, enabled: bool, settings: ViewerSettings | HostSettings) -> None:
-        if enabled:
+        if enabled and 'controller' in detect().desktop_roles:
             if self._mode == "viewer":
                 self._start_gamepad_viewer()
             elif self._mode == "host":

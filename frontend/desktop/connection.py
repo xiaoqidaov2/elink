@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import time
 import uuid
 from dataclasses import replace
@@ -11,6 +10,8 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtNetwork import QAbstractSocket, QHostAddress, QNetworkProxy, QTcpServer, QTcpSocket
 
 from . import settings as user_settings
+from .wire import SESSION_PROTOCOL as PROTOCOL, encode_session, session_messages, valid_id
+from backend.platform import detect
 from .service import HostSettings, SessionService, ViewerSettings
 from .error_report import remote_details, save_error
 from backend.config.schema import WINDOWS_CAPTURE_BACKENDS
@@ -19,9 +20,7 @@ from backend.media.video.codec.probe import (
 )
 
 SESSION_PORT = 49321
-PROTOCOL = "elink-session-v1"
 TIMEOUT_S = 30.0
-MAX_MESSAGE = 131072
 PICTURE_KEYS = ("width", "height", "fps", "bitrate_kbps")
 
 
@@ -104,7 +103,8 @@ class DesktopConnection(QObject):
         self._timer.timeout.connect(self._tick)
         self._timer.start()
         service.host_prepared.connect(self._host_prepared)
-        service.frame_ready.connect(self._frame)
+        if detect().is_windows:
+            service.frame_ready.connect(self.frame_presented)
         service.state_changed.connect(self._service_state)
         if hasattr(service, "rtc_signal"):
             service.rtc_signal.connect(lambda value: self._send("rtc", description=value)
@@ -305,6 +305,8 @@ class DesktopConnection(QObject):
         return self.phase != "idle" or self.service.running
 
     def start(self, port: int = SESSION_PORT) -> bool:
+        if 'host' not in detect().desktop_roles:
+            return False
         if self.server.isListening():
             return True
         if not self.server.listen(QHostAddress.SpecialAddress.AnyIPv4, port):
@@ -390,6 +392,10 @@ class DesktopConnection(QObject):
             self._attach(sock, "host")
 
     def connect_peer(self, peer: dict, viewer: ViewerSettings, control: bool) -> None:
+        if (('controller' if control else 'viewer') not in detect().desktop_roles
+                or 'host' not in peer.get('roles', ['host'])):
+            self.error.emit('当前设备不支持此连接模式')
+            return
         if self.busy:
             self.error.emit("已有会话正在连接或运行")
             return
@@ -409,7 +415,8 @@ class DesktopConnection(QObject):
         if hasattr(self.service, "refresh_codecs"):
             self.service.refresh_codecs(viewer.ffmpeg_path)
         try:
-            self._preferences = codec_options(viewer.codec_preferences.get(str(peer["id"]), {"codec": "h264"}))
+            default = {'codec': 'h264'} if detect().is_windows else {'codec': 'h264', 'decoder': 'h264'}
+            self._preferences = codec_options(viewer.codec_preferences.get(str(peer['id']), default))
         except (ValueError, AttributeError):
             self._preferences = codec_options({})
         self._desired_picture, self._desired_options = dict(picture), dict(self._preferences)
@@ -426,9 +433,7 @@ class DesktopConnection(QObject):
             if sock is self.socket and self.phase == "connecting" else None)
         sock.connectToHost(peer["ip"], port)
 
-    @staticmethod
-    def _encode(kind: str, **values) -> bytes:
-        return (json.dumps({"proto": PROTOCOL, "kind": kind, **values}) + "\n").encode()
+    _encode = staticmethod(encode_session)
 
     def _send(self, kind: str, **values) -> None:
         if self.socket is not None:
@@ -445,28 +450,37 @@ class DesktopConnection(QObject):
         sock = self.socket
         if sock is None:
             return
-        self._buffer.extend(bytes(sock.readAll()))
         try:
-            while b"\n" in self._buffer:
-                raw, _, tail = self._buffer.partition(b"\n")
-                self._buffer = bytearray(tail)
-                if len(raw) > MAX_MESSAGE:
-                    raise ValueError("会话消息过长")
-                message = json.loads(raw)
-                if not isinstance(message, dict) or message.get("proto") != PROTOCOL:
-                    raise ValueError("会话协议不匹配")
+            for message in session_messages(self._buffer, bytes(sock.readAll())):
                 self._last_rx = time.monotonic()
                 self._message(message)
                 if self.socket is not sock:
                     return
-            if len(self._buffer) > MAX_MESSAGE:
-                raise ValueError("会话消息过长")
         except Exception as exc:
             self._report(exc)
             self._fail(str(exc))
 
     def _message(self, message: dict) -> None:
         kind = message.get("kind")
+        if self.phase == 'probing':
+            if (kind != 'bye' or message.get('session') != self._session_id
+                    or message.get('id') != self._probe_peer or message.get('target') != self.identity):
+                raise ValueError('连接验证已失效')
+            self._send('bye_ack', target=self._probe_peer)
+            self._finish_probe()
+            return
+        if kind == 'probe':
+            if self.phase != 'connecting':
+                return
+            if (self.role != 'host' or 'host' not in detect().desktop_roles or self.service.running
+                    or message.get('target') != self.identity or not valid_id(message.get('id'))
+                    or not valid_id(message.get('session')) or message['id'] == self.identity):
+                raise ValueError('连接验证请求无效')
+            self._probe_peer = message['id']
+            self._session_id = message['session']
+            self.phase = 'probing'
+            self._send('probe_ack', target=self._probe_peer, roles=list(detect().desktop_roles))
+            return
         if self._session_id and message.get("session", self._session_id) != self._session_id:
             return
         if kind == "live_applied" and (
@@ -691,7 +705,7 @@ class DesktopConnection(QObject):
             self._viewer = replace(
                 self._viewer, transport="webrtc", control_enabled=self._control,
                 session_token=self._session_id,
-                clipboard_enabled=True, gamepad_enabled=True,
+                clipboard_enabled=detect().is_windows, gamepad_enabled=detect().is_windows,
                 **{f"stream_{key}": self._picture[key] for key in PICTURE_KEYS},
                 **({"stream_codec": self._selection["codec"], "decoder": self._selection["decoder"]}
                    if self._selection else {"decoder": "h264"}),
@@ -739,6 +753,8 @@ class DesktopConnection(QObject):
             self.service.set_host_control(self._control)
             self._send("mode", control=self._control)
         elif self.role == "viewer" and kind == "mode":
+            if 'controller' not in detect().desktop_roles:
+                return
             if not isinstance(message.get("control"), bool):
                 raise ValueError("会话模式无效")
             self._control = message["control"]
@@ -796,7 +812,7 @@ class DesktopConnection(QObject):
                            "selection": selection, "revision": self._revision, "rollback": self._rollback
                        } if self._codec_enabled else {}))
 
-    def _frame(self, _frame) -> None:
+    def frame_presented(self, _frame) -> None:
         if self.role == "viewer" and self.phase == "receiving":
             if self._live_committing:
                 expected = (self._picture["width"], self._picture["height"])
@@ -972,7 +988,7 @@ class DesktopConnection(QObject):
         self.changed.emit()
 
     def set_control(self, enabled: bool) -> None:
-        if self.role == "viewer" and self.phase == "active":
+        if self.role == "viewer" and self.phase == "active" and 'controller' in detect().desktop_roles:
             self._send("mode", control=enabled)
 
     def _stop_then(self, action) -> None:
@@ -1032,6 +1048,10 @@ class DesktopConnection(QObject):
             action, self._pending_action = self._pending_action, None
             action()
         now = time.monotonic()
+        if self.phase == 'probing':
+            if now - self._started > 5:
+                self._finish_probe()
+            return
         if self.phase == "stopping":
             if self.socket is not None and now >= self._stop_deadline:
                 self._complete_disconnect()
@@ -1058,11 +1078,20 @@ class DesktopConnection(QObject):
                     self._failed_media("桌面会话启动超时")
                 else:
                     self._fail("桌面会话启动超时")
-            elif int(now) != int(now - 0.1) and (self._ping_token is None or now - self._ping_token > 3):
+            elif self.phase != 'connecting' and int(now) != int(now - 0.1) and (self._ping_token is None or now - self._ping_token > 3):
                 self._ping_token = now
                 self._send("ping", token=now)
 
+    def _finish_probe(self) -> None:
+        self.phase, self.role, self._session_id, self._probe_peer = 'idle', '', '', ''
+        self._buffer.clear()
+        self._release_socket()
+        self.changed.emit()
+
     def disconnect(self) -> None:
+        if self.phase == 'probing':
+            self._finish_probe()
+            return
         self._live = None
         self._live_committing = False
         if self.phase == "stopping":
@@ -1080,7 +1109,9 @@ class DesktopConnection(QObject):
         self._stop_deadline = time.monotonic() + 1.0
         expect_stop = getattr(self.service, "expect_stop", None)
         if expect_stop is not None:
-            expect_stop()
+            # Let the host see bye before closing the viewer's WebRTC channel.
+            # Capture on a disconnecting host must still stop immediately.
+            expect_stop(stop_media=self.role != "viewer")
         self._send("bye")
         if self.socket is None or not self._session_id:
             self._complete_disconnect()
@@ -1090,6 +1121,13 @@ class DesktopConnection(QObject):
         expect_stop = getattr(self.service, "expect_stop", None)
         if expect_stop is not None:
             expect_stop()
+        self._release_socket()
+        if self.phase != "idle":
+            self.phase = "stopping"
+        self.service.stop()
+        self.changed.emit()
+
+    def _release_socket(self) -> None:
         sock, self.socket = self.socket, None
         if sock is not None:
             sock.disconnectFromHost()
@@ -1097,13 +1135,12 @@ class DesktopConnection(QObject):
                 sock.deleteLater()
             else:
                 sock.disconnected.connect(sock.deleteLater)
-        if self.phase != "idle":
-            self.phase = "stopping"
-        self.service.stop()
-        self.changed.emit()
 
     def _disconnected(self, sock: QTcpSocket) -> None:
         if sock is self.socket:
+            if self.phase == 'probing':
+                self._finish_probe()
+                return
             if self.phase == "stopping":
                 self._complete_disconnect()
                 return

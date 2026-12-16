@@ -17,6 +17,7 @@ import os
 import sys
 import time
 import traceback
+from backend.platform import detect
 from pathlib import Path
 
 from backend.config.schema import MuxConfig, VideoEncodeConfig
@@ -261,6 +262,8 @@ def run_self_test(output: Path) -> int:
         report["media"] = _media_roundtrip()
         report["packages"] = _package_versions()
         report["runtime_imports"] = _runtime_imports()
+        report['desktop_roles'] = list(detect().desktop_roles)
+        report['qt_platform'] = app.platformName()
         if app.platformName() not in {"offscreen", "minimal"}:
             report["native_preview"] = _native_preview_report(
                 app, output.with_name(output.stem + "-video.png"))
@@ -326,16 +329,16 @@ def _package_versions() -> dict:
 
 def _runtime_imports() -> dict:
     import importlib
-    libraries = ["av", "aiortc", "aioice", "pylibsrtp", "soundcard", "sounddevice",
+    libraries = ["av", "aiortc", "aioice", "pylibsrtp",
                  "PySide6.QtOpenGLWidgets"]
-    if os.name == "nt":
+    if detect().is_windows:
         # comtypes requires STA; soundcard can reuse an existing COM apartment.
         libraries.insert(0, "dxcam")
-        libraries.extend(('backend.media.video.capture.windows.wgc_capture',
+        libraries.extend(('soundcard', 'sounddevice', 'backend.media.video.capture.windows.wgc_capture',
                           'backend.media.video.codec.d3d11_encoder'))
     for library in libraries:
         importlib.import_module(library)
-    if os.name == 'nt' and getattr(sys, 'frozen', False):
+    if detect().is_windows and getattr(sys, 'frozen', False):
         from backend.media.video.codec.d3d11_encoder import load_bridge
         load_bridge()
         libraries.append('elink_d3d11.dll')

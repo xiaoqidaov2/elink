@@ -22,3 +22,14 @@ __pycache__/
 *.py[cod]
 .venv/
 .pytest_cache/
+
+# Android 本地工具、签名和构建产物
+/frontend/android/.gradle/
+/frontend/android/.kotlin/
+/frontend/android/.idea/
+/frontend/android/local.properties
+/frontend/android/**/keystore.properties
+/frontend/android/**/*.jks
+/frontend/android/**/*.keystore
+/frontend/android/**/*.apk
+/frontend/android/**/*.aab

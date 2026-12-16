@@ -1,4 +1,4 @@
-"""Reachable IPv4 candidates from the Windows neighbor and route tables."""
+"""Elink discovery candidates from the operating system's existing network tables."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import ctypes
 import ipaddress
 import os
 import socket
+import sys
 from ctypes import wintypes
 
 AF_INET = 2
@@ -110,7 +111,37 @@ def candidate_addresses(
     ]
 
 
+def _linux_neighbors(interfaces: list[dict]) -> list[dict]:
+    active = {iface['index'] for iface in interfaces if iface['up'] and not iface['loopback']}
+    excluded = {entry.get('broadcast') for iface in interfaces for entry in iface['addresses']}
+    indices = {}
+    neighbors = []
+    try:
+        with open('/proc/net/arp', encoding='ascii', errors='replace') as rows:
+            for row in rows:
+                fields = row.split()
+                if len(fields) != 6:
+                    continue
+                ip, _, flags, mac, _, device = fields
+                if not _valid_ipv4(ip) or ip in excluded or mac == '00:00:00:00:00:00':
+                    continue
+                try:
+                    if not int(flags, 0) & 0x02:  # ATF_COM: resolved hardware address
+                        continue
+                    if device not in indices:
+                        indices[device] = socket.if_nametoindex(device)
+                except (ValueError, OSError):
+                    continue
+                if indices[device] in active:
+                    neighbors.append({'ip': ip, 'interface_index': indices[device], 'state': 2})
+    except OSError:
+        return []
+    return neighbors
+
+
 def network_candidates(interfaces: list[dict]) -> list[dict]:
+    if sys.platform == 'linux':
+        return candidate_addresses(interfaces, _linux_neighbors(interfaces), [])
     if os.name != "nt":
         return []
     try:

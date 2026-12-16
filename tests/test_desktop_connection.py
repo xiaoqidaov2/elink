@@ -23,6 +23,7 @@ from PySide6.QtWidgets import QApplication
 from frontend.desktop.connection import DesktopConnection, PROTOCOL, picture_settings
 from frontend.desktop.service import HostSettings, SessionService, ViewerSettings
 from frontend.desktop.settings import UiSettings, _merge
+from backend.platform import Platform, PlatformInfo
 
 APP = QApplication.instance() or QApplication([])
 
@@ -93,6 +94,10 @@ class Media(QObject):
 
 class ConnectionTests(unittest.TestCase):
     def setUp(self):
+        # These two in-process doubles model a full Windows host/controller pair.
+        if sys.platform != 'win32':
+            self.enterContext(patch('frontend.desktop.connection.detect',
+                                    return_value=PlatformInfo(Platform.WINDOWS, 'x86_64')))
         self.host_media, self.viewer_media = Media(), Media()
         self.host = DesktopConnection(self.host_media, "host", HostSettings())
         self.viewer = DesktopConnection(self.viewer_media, "viewer", HostSettings())
@@ -116,6 +121,42 @@ class ConnectionTests(unittest.TestCase):
     def connect(self, control=True):
         self.viewer.connect_peer(self.peer, ViewerSettings(), control)
         wait_until(lambda: self.viewer.phase == self.host.phase == "active")
+
+    def probe_socket(self):
+        client = QTcpSocket()
+        client.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
+        client.connectToHost('127.0.0.1', self.peer['session_port'])
+        self.assertTrue(client.waitForConnected(1000))
+        self.addCleanup(client.abort)
+        client.write(self.host._encode('probe', id='bbbbbbbb', target='host', session='cccccccc'))
+        wait_until(client.canReadLine)
+        return client, json.loads(bytes(client.readLine()))
+
+    def test_probe_is_signaling_only_and_releases_immediately(self):
+        client, ack = self.probe_socket()
+        self.assertEqual(ack['kind'], 'probe_ack')
+        self.assertEqual((ack['target'], ack['session']), ('bbbbbbbb', 'cccccccc'))
+        self.assertIn('host', ack['roles'])
+        client.write(self.host._encode('bye', id='bbbbbbbb', target='host', session='cccccccc'))
+        wait_until(client.canReadLine)
+        self.assertEqual(json.loads(bytes(client.readLine()))['kind'], 'bye_ack')
+        self.assertFalse(self.host.busy)
+        self.assertFalse(self.host_media.starts or self.host_media.expected_stop)
+        self.connect(False)
+        self.assertFalse(self.host_media.inject)
+        _, rejection = self.probe_socket()
+        self.assertEqual(rejection['kind'], 'error')
+        self.assertEqual(self.host.phase, 'active')
+        self.assertEqual(len(self.host_media.starts), 1)
+
+    def test_cancel_and_timeout_never_start_media(self):
+        client, _ = self.probe_socket()
+        client.abort()
+        wait_until(lambda: not self.host.busy)
+        client, _ = self.probe_socket()
+        self.host._started -= 6
+        self.host._tick()
+        self.assertFalse(self.host.busy or self.host_media.starts)
 
     def test_capture_failure_is_terminal_and_preserves_original_detail(self):
         detail = 'DXGI DuplicateOutput 0x887A0004'
@@ -305,6 +346,20 @@ class ConnectionTests(unittest.TestCase):
         self.assertEqual(self.applied[-1], original)
         self.assertTrue(self.errors)
         self.assertEqual(self.host_media.starts[-1].width, original["width"])
+
+    def test_viewer_waits_for_bye_ack_but_host_stops_capture_immediately(self):
+        self.connect(False)
+        with patch.object(self.viewer_media, 'expect_stop', wraps=self.viewer_media.expect_stop) as stop:
+            self.viewer.disconnect()
+            stop.assert_called_once_with(stop_media=False)
+            wait_until(lambda: self.viewer.phase == self.host.phase == 'idle')
+            stop.assert_called_with()
+            self.assertFalse(self.viewer_media.running)
+        self.connect(False)
+        with patch.object(self.host_media, 'expect_stop', wraps=self.host_media.expect_stop) as stop:
+            self.host.disconnect()
+            stop.assert_called_once_with(stop_media=True)
+            wait_until(lambda: self.viewer.phase == self.host.phase == 'idle')
 
     def test_disconnect_releases_media_and_listener_accepts_next_connection(self):
         self.connect()
@@ -984,7 +1039,11 @@ class AdaptiveConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rtc.service.stats.extra['adaptation_reason'], 'resource-failed')
 
 
+requires_host = unittest.skipUnless(sys.platform == 'win32', '实媒体双端集成需要 Windows 被控服务')
+
+
 class MediaIntegrationTests(unittest.TestCase):
+    @requires_host
     def test_live_pressure_keeps_cursor_and_manual_update_on_same_connection(self):
         from dataclasses import replace
         from backend.qos.congestion_control import VideoAdaptation
@@ -1009,6 +1068,7 @@ class MediaIntegrationTests(unittest.TestCase):
         self.assertTrue(change['pts_monotonic'])
         self.assertTrue(result['closed_cleanly'] and result['workers_stopped'])
 
+    @requires_host
     def test_webrtc_handshake_reports_transport_state(self):
         from aiortc import RTCPeerConnection
         from scripts.benchmark_remote import run
@@ -1084,6 +1144,7 @@ class MediaIntegrationTests(unittest.TestCase):
             if peer_closed:
                 self.assertTrue(diagnostic["local_candidates"] == [])
 
+    @requires_host
     def test_webrtc_reconfigures_real_media_and_recovers_failed_encoder(self):
         from scripts.benchmark_remote import run
         from backend.media.video.codec.inprocess import InprocessEncoder
@@ -1110,6 +1171,7 @@ class MediaIntegrationTests(unittest.TestCase):
         self.assertTrue(any("injected encoder failure" in error for error in result["errors"]),
                         result["errors"])
 
+    @requires_host
     def test_webrtc_missing_packet_recovers_on_same_session_and_paints(self):
         from backend.transport.webrtc.media_track import VideoJitterBuffer
         from backend.qos.stats import VideoMetrics
@@ -1142,6 +1204,7 @@ class MediaIntegrationTests(unittest.TestCase):
         change = result['updates'][0]
         self.assertTrue(change['control_preserved'] and change['audio_preserved'] and change['transport_preserved'])
 
+    @requires_host
     def test_webrtc_uses_real_media_and_stops_workers(self):
         from scripts.benchmark_remote import run
         result = run(seconds=.5, width=320, height=240, fps=60, synthetic=True,

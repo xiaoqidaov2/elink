@@ -1,226 +1,104 @@
-# elink
+# Elink
 
-远程控制与低延迟串流。分层契约与验证记录在本地 `docs/`（默认不进 Git，安装包内仍会附带）。
+Elink 是一款面向 Windows 的远程桌面与低延迟串流工具。两台电脑运行同一个客户端，通过 WebRTC 传输画面和声音。你可以接管远端键鼠，也可以只观看，不向对方发送操作。
 
-Windows 免安装 Python 的版本见 [GitHub Releases](https://github.com/yuyuyu501/elink/releases)：
-`Elink-<版本>-windows-x64-setup.exe` 或解压后双击的便携 ZIP。发布流程见
-[RELEASING.md](RELEASING.md)。
+[下载 Windows x64 版](https://github.com/yuyuyu501/elink/releases/latest) · [0.7.3 更新说明](releases/v0.7.3.md) · [历史版本](https://github.com/yuyuyu501/elink/releases)
 
-## 当前进度
+0.7.3 正式安装包仅提供 Windows x64 版。Linux 桌面端可从源码运行，目前仅支持观看 Windows 桌面，不接管键鼠，也不作为被控端。[Android 原生工程](frontend/android/) 仅用于设备发现和信令握手验证，尚不支持音视频或远控。各端共用 [v1 互通约定](protocol/v1.md)。
 
-`backend/` 下 **158 个模块已全部实现，没有空文件**；`frontend/desktop/` 是
-PySide6 桌面端，`scripts/` + `packaging/` 提供可验证的打包链路。
+## 第一次连接
 
-| 阶段 | 内容 | 状态 |
+1. **两台电脑都安装或解压 Elink。** 安装版选择 `Elink-<版本>-windows-x64-setup.exe`。便携版选择 `Elink-<版本>-windows-x64.zip`，完整解压后运行 `Elink/Elink.exe`，不要单独复制 EXE。两种版本均内置 Python 运行时和 FFmpeg。
+2. **让两台电脑处于互通的可信网络中。** 在两端启动 Elink，保持被控端运行。客户端会自动发现设备，无需先在被控端手动推流。
+3. **在主控端打开「我的设备」。** 点击目标电脑进入详情，选择「进入桌面」接管键鼠，或选择「观看模式」只看画面、听声音。多台电脑名称相似时，可在每台电脑左下角点击「本机」修改名称。
+4. **连接后按 `F8` 打开控制中心。** 首次使用可以保留自动设置，按 `F10` 查看实际表现，再根据需要调整画面。
+
+> 仅在可信局域网或已限制成员访问的虚拟专网中使用。不要将发现或会话端口直接暴露到公网。VPN 地址能互通并不意味着设备发现消息一定能到达。
+
+## 画面设置
+
+在主控端的远控窗口打开 **控制中心 → 画面设置**。例如，用电脑 A 控制电脑 B 时，桌面采集和编码在 B 上执行，解码和显示在 A 上执行。无需在两台电脑上选择相同的采集方式。
+
+| 设置 | 在哪里生效 | 如何选择 |
 | --- | --- | --- |
-| A | 采集 -> `Frame` -> `libx264` -> `Packet` -> MPEG-TS 写 `.ts` | 已实测 |
-| A | 读 `.ts` -> demux -> `Packet` -> `h264` 解码 -> `Frame` -> 写 PNG | 已实测 |
-| C | 音频链路、协议层、协商、控制通道 | 已单测/自测 |
-| D | Qt 桌面端（设备列表/设备详情/远程会话/高级连接/设置）+ 托盘/自启 + 安装包 | 已实测（含冻结产物） |
+| 桌面采集方式（被控端） | B 采集桌面 | 自动、D3D11、DXCam、DXGI 或 Windows Graphics Capture（WGC）。菜单会显示实际使用的方式。 |
+| 视频格式 | 两端协商 | H.264、H.265（HEVC）或 AV1。可用选项取决于两端能力。 |
+| 视频编解码 → 编码器 | B 压缩画面 | 根据被控端的设备能力选择自动、软件或可用的硬件编码器。 |
+| 视频编解码 → 解码器 | A 解码画面 | 根据主控端的设备能力选择。H.265 的软件解码统一显示为「软件 · hevc」。 |
+| 显示方式 | A 显示画面 | 自动、GPU 纹理显示或 CPU 兼容显示。 |
+| 分辨率、帧率、码率 | 当前视频流 | 帧率可选 30、60、90、120 FPS；码率滑块范围为 1–50 Mbps，松开滑块时提交。 |
 
-## 各层实现状态
+**在线切换采集方式需要两端均为 0.7.2 或更高版本。** 选中后自动应用，无需手动断开。主控端按设备记住成功应用的偏好。切换失败时，程序会尝试在同一块屏幕上恢复原采集方式，并提示原因。连接旧版时沿用被控端原有设置。
 
-| 层 | 实现程度 | 说明 |
-| --- | --- | --- |
-| `media/{frame,packet,stream,timebase}` | 完整 | 数据契约与时间基 |
-| `media/container/mpegts` | 完整 | PAT/PMT/PES/PCR/CRC32，单路视频 |
-| `media/container/{rtp,rtcp}` | 完整 | RTP 打包（单 NAL / FU-A / STAP-A）、RR 报告 |
-| `media/video/codec/*` | 完整 | 18 个编码 / 18 个解码后端，全部基于 ffmpeg 子进程；硬件后端带运行时探测与软件回退 |
-| `media/audio/codec/*` | 完整 | AAC(ADTS) / FLAC / Opus，含按码流规则切包与 PTS 推算 |
-| `media/audio/filter/*`、`processing/*` | 完整 | 重采样、增益、音量、混音、声道布局、采样格式；NLMS 回声消除、AGC、时域噪声抑制 |
-| `media/video/filter/*` | 完整 | 缩放、裁剪、旋转、色彩空间（BT.601/709）、帧率、hwupload/hwdownload |
-| `media/sync/*` | 完整 | 系统时钟/流时钟、抖动缓冲、音视频同步 |
-| `media/device/*` | 完整 | 多显示器枚举、设备枚举、热插拔轮询、权限检查 |
-| `media/video/capture/*` | Windows、Linux X11；Android 需 pyjnius | Windows 自动依次尝试 D3D11、DXCam、DXGI |
-| `media/video/render/*` | 可用 | Windows 走 GDI 窗口上屏，Linux 走 ffmpeg SDL，Android 走 Surface+Canvas；**D3D11/D3D12 交换链未接入** |
-| `media/video/hwaccel/*` | 加速层 | D3D11VA/D3D12VA 解码可用；纹理为描述符；零拷贝通路做域/状态校验 |
-| `media/video/cursor/*` | Windows 完整 | 指针位图捕获 + alpha 合成 |
-| `pipeline/*` | 完整 | 视频（有界队列丢旧帧）、音频（背压不丢帧）、接收 |
-| `transport/webrtc/*` | 协商层完整 | ICE 适配、轨道、DataChannel、PeerConnection（SRTP 加解密依赖底层栈） |
-| `signaling/*` | 完整 | SDP 构造/解析（唯一允许拼 SDP 处）、消息编解码、TCP 客户端/服务端 |
-| `control_channel/*` | 完整 | TCP / WebSocket（RFC 6455 子集）/ DataChannel，统一协议帧 |
-| `input_capture/*`、`input_injection/*` | Windows 完整；Linux 完整；Android 需 pyjnius | 低级钩子 / SendInput；evdev / uinput / XTest；getevent / InputManager |
-| `nat/*` | 完整 | STUN（Binding + XOR-MAPPED + MESSAGE-INTEGRITY）、TURN（Allocate/Refresh/Permission）、ICE 候选与连通性检查 |
-| `qos/*` | 完整 | 码率分配、AIMD 拥塞控制、分组 XOR FEC、质量分级 |
-| `security/*` | 完整 | HMAC 令牌、TLS 上下文与指纹、DTLS-SRTP 密钥派生（RFC 5764）、E2EE（需 `cryptography`） |
-| `session/*` | 完整 | 状态机、指数退避重连、能力协商与编码器回退 |
-| `metrics/*`、`event/*`、`logging/*`、`errors/*`、`config/*`、`registry/*` | 完整 | 基础设施 |
+自动模式在必要时可以回退到同一显示器的 GDI 采集。部分 NVIDIA 设备支持把 WGC 采集的 D3D11 纹理直接交给 H.264 NVENC 编码；其他组合可能仍需将画面读回内存。
 
-## 依赖
+### 远控窗口快捷键
 
-- Python 3.11+（后端只用标准库，`main.py` 的命令行链路**不需要** `pip install`）
-- **桌面端界面**：`PySide6 >= 6.7`（`pip install -e .` 会一并装上）
-- **打包**：`pyinstaller >= 6.10`（`pip install -e ".[dev]"`），Windows 安装包另需 Inno Setup 6
-- **ffmpeg 在 PATH 中**，需要 `libx264` 编码器
-  - `ffmpeg -hide_banner -encoders | findstr libx264`
-- 可选：`cryptography`（E2EE）、`pyjnius`（Android 采集/注入/渲染）
-
-ffmpeg 用于媒体处理，本地文件的封装、解封装和时间戳处理由项目完成。
-
-## 运行
-
-桌面端（图形界面）：
-
-```powershell
-python main.py --ui
-```
-
-命令行链路见下（不需要 Qt）。
-
-本地闭环（采集 -> 编码 -> `.ts` -> 解码 -> PNG）：
-
-```powershell
-py -3.13 main.py --mode loopback --duration 3 --width 640 --height 360 `
-    --out out/demo.ts --frames-dir out/frames
-```
-
-只解本地文件：
-
-```powershell
-py -3.13 main.py --mode receive --out out/demo.ts --frames-dir out/frames
-```
-
-回归测试（不需要 pytest）：
-
-```powershell
-py -3.13 tests/test_mpegts_roundtrip.py    # 编码/封装/解封装/解码契约
-py -3.13 tests/test_protocols.py           # RTP / FEC / 抖动缓冲 / SDP / 控制帧
-py -3.13 tests/test_audio_and_session.py   # 音频链路 / 控制通道 / 会话协商
-```
-
-## 桌面端（Qt）
-
-`frontend/desktop/` 是 PySide6 界面：无边框标题栏 + 我的设备 / 高级连接 / 设置侧栏，
-启动后显示自动更新的设备列表；点设备打开详情，再选择「进入桌面」或「观看模式」。
-详情左上角返回列表，右上角显示设备身份与信息菜单。视觉参考网易 UU 远程 4.x 桌面端的
-界面语言（冷白底、白色圆角卡片、亮蓝主色、状态胶囊、预览上方操作条），默认窗口
-1120×740、字号整体 +1px；同时吸收了 `E:\elink` 的自动发现、托盘/自启动、
-错误提示条与 F8/F10 交互。完整设计说明随安装包的 `docs/` 目录提供；下面给出主要页面截图。
-
-| 全部设备（示例数据） | 设备详情（示例数据） |
+| 快捷键 | 操作 |
 | --- | --- |
-| ![全部设备](assets/screenshots/devices.png) | ![设备详情](assets/screenshots/device-detail.png) |
+| `F8` | 打开或收起控制中心 |
+| `F10` | 显示或隐藏性能叠加信息 |
+| `F11` | 切换全屏 |
+| `Ctrl+Alt+Shift+Z` | 释放键鼠输入 |
+| `Ctrl+Alt+Shift+Q` | 断开当前连接 |
 
-| 观看模式 · F10 统计（示例画面） | 设备与发现（示例数据） |
+## 更新与排查
+
+在 **设置 → 关于 → 检测更新** 中查看新版本。受支持的 Windows 打包版选择「更新」后会自动下载、校验并应用更新。更新会结束当前会话并重启 Elink，请先保存远端工作。源码运行或无法识别的程序目录不支持自动更新。
+
+| 遇到的问题 | 先检查什么 |
 | --- | --- |
-| ![观看模式](assets/screenshots/viewer-stats.png) | ![设备与发现](assets/screenshots/devices.png) |
+| 列表里没有目标电脑 | 确认两端都在运行，在「设置 → 设备发现」查看状态。检查网络隔离、VPN 路由和防火墙是否允许 Elink 在可信网络通信。默认发现端口为 UDP 49320。 |
+| 能看到设备，但无法进入桌面 | 确认对方未占用会话，检查默认会话监听端口 TCP 49321 是否可达。设备发现和会话连接按系统路由直连，不依赖系统代理。 |
+| 设置了高帧率，实际帧率偏低 | 按 `F10` 查看统计。静止画面会降低采集频率；被控端资源紧张或网络积压时，会临时降低视频负载，压力缓解后逐步恢复，不改写保存的画质偏好。 |
+| 更换采集方式后画面异常 | 查看采集菜单中的实际方式及失败原因，尝试切回「自动」。切换采集方式不会重置其他画质参数。 |
+| 需要提交故障信息 | 在「设置 → 数据与诊断」打开日志目录或复制诊断信息。记录两端版本、故障时间以及当时的采集和编解码方式。公开日志前请隐去设备名、地址和个人路径。 |
 
-| 独立全屏播放器 | 设置（示例数据） |
-| --- | --- |
-| ![全屏播放器](assets/screenshots/stream-fullscreen.png) | ![设置](assets/screenshots/settings.png) |
+Windows 数据目录默认为 `%LOCALAPPDATA%\Elink`，可通过 `ELINK_DATA_DIR` 指定其他目录。设置位于 `config/desktop.json`，桌面日志位于 `logs/desktop.log`。
 
-```powershell
-pip install -e .            # 安装 PySide6 依赖（或 pip install PySide6）
-python main.py --ui         # 启动桌面端
-```
+## 从源码运行
 
-- **远控**：连接时按需采集、编码并通过 WebRTC 传输；键鼠、文本剪贴板和手柄走 DataChannel。
-- **观看**：通过 WebRTC 接收画面和声音，不发送键鼠、剪贴板或手柄输入；
-  F8 释放输入、F10 叠加连接统计、F11 打开独立全屏播放器、Ctrl+Alt+Shift+Q 断开。
-- **全屏播放器**：独立全屏窗口，顶部悬浮控制栏（统计 / 释放输入 / 断开 / 退出），
-  鼠标静止后自动隐藏；Esc/F11 退出。
-- **性能报告**：主机/观看页可导出 JSON，含编码、解码、渲染的 P50/P95/P99 耗时。
-- **我的设备**：枚举有效网卡，通过 UDP 49320 向支持广播的接口逐一发送发现消息。
-  同一设备的多个地址合并显示，支持名称/IP 搜索、电脑分组折叠与设备信息。
-  点设备行只打开详情；「进入桌面」开启键鼠控制，「观看模式」关闭键鼠、剪贴板和手柄转发。
-  设备离线或未开放串流时禁用连接。详情封面是默认壁纸，文件传输、终端和端口映射暂未开放。
-- **设置**：开机自启、关闭到托盘、启动后自动开启主机、设备发现与同步开关、
-  数据/日志目录与诊断信息复制。
-- 界面不直接碰 ffmpeg/socket/Win32：全部经 `frontend/desktop/service.py` 在后台
-  线程执行，用 Qt 信号回传帧与统计；设备枚举也改为后台线程，不再阻塞启动。
-- 数据目录 `%LOCALAPPDATA%\Elink`（可用 `ELINK_DATA_DIR` 覆盖）；
-  与旧版合并安装时沿用同一用户目录，但设置文件名是 `config/desktop.json`，
-  不会覆盖旧版的 `desktop-v3.json`。
+项目支持 Python 3.11–3.13，Windows 构建工作流使用 Python 3.12。源码运行需要在 `PATH` 中提供带 `libx264` 的 FFmpeg。依赖版本以 [pyproject.toml](pyproject.toml) 为准。
 
-界面截图可以在不弹出窗口的情况下重新生成：
+在仓库根目录使用 PowerShell。首次运行时创建独立虚拟环境；已有环境可跳过创建步骤。
 
 ```powershell
-python -m scripts.ui_preview --platform windows --out out/ui-preview
-python -m scripts.ui_preview --platform windows --demo-peers --pages devices --out out/ui-preview
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+ffmpeg -hide_banner -encoders | findstr libx264
+.\.venv\Scripts\python.exe main.py --version
+.\.venv\Scripts\python.exe main.py --ui
 ```
 
-## 移动端（PWA）
+源码入口不带参数时运行命令行媒体链路。只有打包后的 `Elink.exe` 默认打开桌面界面。
+
+### 回归与自检
 
 ```powershell
-py -3.13 frontend/dev_server.py --port 8099     # 只预览
-py -3.13 frontend/dev_server.py --port 8099 --allow-inject
-# 手机浏览器打开 http://<本机IP>:8099/mobile/
+$day = Get-Date -Format yyyyMMdd
+.\.venv\Scripts\python.exe -m scripts.check
+.\.venv\Scripts\python.exe main.py --self-test "out/self-tests/$day/desktop.json"
 ```
 
-移动端与桌面端共用同一套设计令牌（冷白底、白色圆角卡片、亮蓝主色、深色预览、
-黑底在线胶囊），保留了原手势：单指拖动控制鼠标、双指点按右键、双指上下滚动、
-「键盘」按钮按文本注入。画面是低频快照（默认 2fps / 480 宽），不是视频流。
-
-<img src="assets/screenshots/mobile.png" width="320" alt="移动端控制台" />
-
-## 打包
+本地媒体闭环可单独验证采集、编码、MPEG-TS 封装、解码和 PNG 输出。它不经过网络，不能替代双机远控测试。
 
 ```powershell
-# 构建 + 产物自检 + 便携 ZIP（+ 若已安装 Inno Setup，则再出安装包）
-py -3.13 -m scripts.package_windows
-
-# 只构建
-py -3.13 -m scripts.build
+$demo = "out/experiments/loopback"
+New-Item -ItemType Directory -Force -Path $demo | Out-Null
+.\.venv\Scripts\python.exe main.py --mode loopback --duration 3 --width 640 --height 360 `
+    --out "$demo/demo.ts" --frames-dir "$demo/frames"
 ```
 
-产物：
+### 移动端预览
 
-- `dist/Elink/Elink.exe` —— 当前 onedir 目录版（启动快、升级只换变化文件）；
-  双击（无参数）默认打开图形界面
-- `dist/<版本>/Elink-<版本>-windows-x64.zip` —— 便携包
-- `dist/<版本>/Elink-<版本>-windows-x64-setup.exe` —— 离线安装包（Inno Setup 6；
-  安装到 `%LOCALAPPDATA%\Programs\Elink`，开始菜单/可卸载，沿用旧版 AppId）
-- `dist/<版本>/SHA256SUMS.txt`、`dist/<版本>/verification.json` —— 发布校验
-- `dist/<版本>/package-summary.json` —— 该版本构建摘要
+[移动端联调服务](frontend/dev_server.py) 用于预览浏览器界面，提供低频快照，不是桌面端的 WebRTC 视频流。默认仅监听本机，启动后访问 `http://127.0.0.1:8099/mobile/`。
 
-多个版本会并存于 `dist/<版本>/`，根目录只保留一个 `dist/`。
-
-安装包需要 Inno Setup 6 的 `ISCC.exe`：可设 `ELINK_ISCC` 指向已有工具链，
-或安装到默认 `Program Files`。完整发布流程见 [RELEASING.md](RELEASING.md)
-（`docs/` 默认不进 Git），Release 正文在 [releases/v0.6.2.md](releases/v0.6.2.md)。
-
-> **onedir 不能只拷 exe**：`Elink.exe` 依赖同目录的 `_internal/`、`docs/`、
-> `web/` 等文件。便携 ZIP 解压后请保留整个 `Elink/` 目录，或者用安装包；
-> 单独把 `Elink.exe` 拖到桌面会因为找不到依赖而无法启动。
-
-> **后端在哪里**：PyInstaller 把 Python 模块压进 `Elink.exe` 内部的 `PYZ.pyz`，
-> 所以磁盘上不会出现独立的 `backend/` 目录，但 backend 确实在 exe 里（本次包内有
-> 222 个 backend 模块）；`_internal/` 放的是 Python 运行时、Qt DLL 与图标等资源。
-> 后端和界面在同一进程中，采集、编码和 WebRTC 会话由后台线程运行。
-> Windows 发布包内置 **ffmpeg**，无需目标机器另行安装；源码运行仍需配置 ffmpeg。
-
-**打包必须验证产物本身**：`scripts/package_windows.py` 会用打好的 exe 跑
-`--self-test`，检查 Qt 平台插件、图标资源、字体、ffmpeg 通路
-（编码 → 封装 → 解封装 → 解码），任一项失败就中止，不会产出「装完打不开」的包。
-
-Linux：
-
-```bash
-python -m scripts.package_linux      # PyInstaller 目录 + tar.gz + elink.desktop
+```powershell
+.\.venv\Scripts\python.exe frontend/dev_server.py --port 8099
 ```
 
-> 打 exe 时的关键点：注册表按「模块路径字符串」动态导入后端，PyInstaller 的静态
-> 分析看不到，必须 `--collect-submodules backend`；而该选项依赖常规包，所以
-> `backend/`、`frontend/` 下每个目录都有 `__init__.py`（早期用命名空间包时打包
-> 出来的程序「注册表为空」，就是踩了这个坑）。
+## 构建与发布
 
-## 已知限制
+正式 Windows 版本由 [Windows Release 工作流](.github/workflows/windows-release.yml) 构建。推送版本标签后，工作流执行回归测试、PyInstaller 构建、打包后 EXE 自检及安装包制作。每个正式版本提供便携 ZIP、安装包、`SHA256SUMS.txt` 和 `verification.json`。
 
-- **采集**：Windows 为 GDI `BitBlt`（DXGI 桌面复制零拷贝通道未接入）；Wayland 需要
-  PipeWire portal，当前会给出明确错误而不是静默失败。
-- **渲染**：D3D11/D3D12 的交换链未接入，目前是 CPU 上屏；接口与之保持一致。
-- **时间戳**：解码器按「第 N 个输出帧对应第 N 个输入包」映射 PTS，要求码流无 B 帧
-  重排序（编码端固定 `-bf 0`）。
-  连接建立时前 1~3 帧会因探测窗口被丢弃（实测 5 秒 150 帧收到 149 帧）。
-- **SRTP/E2EE**：密钥派生已实现，实际加解密需要 `cryptography` 或底层 WebRTC 栈。
-- **MPEG-TS**：当前只封装单路视频；音频进 TS 需要扩展 muxer 的 stream_type 表。
-- **Android**：采集/注入/渲染通过 pyjnius，需要真实 Android 运行环境与系统权限。
-- **手柄**：只实现 ViGEmBus 兼容模式，需要目标机器自行安装 ViGEmBus 驱动；
-  `E:\elink` 的 ElinkPad 自研驱动没有搬入，安装包也不会替用户安装驱动。
-- **剪贴板**：只同步 Unicode 文本（最多 64000 字符），不同步图片/文件；
-  当前实现是 Windows 原生 API，非 Windows 平台不可用。
-  每帧增加一次 GPU 处理 + 回读，4K 输出下帧率可能低于 30fps。
-- **性能报告**：统计本机编码/解码/渲染阶段耗时，不包含网络 RTT 或端到端延迟。
-- **发现服务**：无鉴权 UDP 广播，仅适合个人局域网；需防火墙放行 UDP 49320。
-- **安装包签名**：当前未代码签名，SmartScreen 可能提示；GitHub Releases 工作流已准备，
-  实际替换仓库/推送 Tag 还需要仓库凭据。
+本地构建说明见 [RELEASING.md](RELEASING.md)，第三方组件说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

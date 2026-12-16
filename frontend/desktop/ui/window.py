@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__, icons, settings as user_settings, startup
+from backend.platform import detect
 from ..discovery import DiscoveryService
 from ..connection import DesktopConnection, saved_picture
 from ..error_report import remember, save_error
@@ -236,6 +237,9 @@ class MainWindow(QMainWindow):
             display_count=len(displays), control_port=self._host_settings.control_port
         )
         self.host_page = HostPage(displays)
+        if 'host' not in detect().desktop_roles:
+            self.host_page.setEnabled(False)
+            self.overview_page.start_button.setEnabled(False)
         self.devices_page = DevicesPage(local_name=self.discovery.name)
         self.settings_page = SettingsPage(self.root)
 
@@ -302,6 +306,7 @@ class MainWindow(QMainWindow):
         self.host_page.clipboard_toggled.connect(lambda enabled: self._toggle_clipboard("host", enabled))
         self.host_page.report_requested.connect(lambda: self._export_report("host"))
         self.devices_page.connect_peer.connect(self._connect_peer)
+        self.devices_page.peer_selected.connect(self.discovery.cancel_other_refresh)
         self.devices_page.device_name_changed.connect(self._rename_local_device)
         self.connection.error.connect(lambda message: self.log(
             message, "error", fault_id=self.connection.fault_id,
@@ -353,6 +358,8 @@ class MainWindow(QMainWindow):
         self._show_page("devices")
 
     def _start_host(self, settings: HostSettings, *, navigate: bool = False) -> None:
+        if 'host' not in detect().desktop_roles or self.connection.phase != 'idle':
+            return
         if self.service.running:
             self._show_page("host")
             return
@@ -396,7 +403,7 @@ class MainWindow(QMainWindow):
             self.log("剪贴板同步已" + ("开启" if enabled else "关闭"), "info")
 
     def _toggle_control(self, enabled: bool) -> None:
-        if self._loading_settings:
+        if self._loading_settings or 'controller' not in detect().desktop_roles:
             return
         if self.connection.role == "viewer" and self.connection.busy:
             if not enabled:
@@ -516,6 +523,8 @@ class MainWindow(QMainWindow):
         window.preview.bind_input(self.service.send_input, self.service.set_input_focus)
         window.preview.input_error.connect(self.service._input_failure)
         window.preview.presented.connect(self.service.frame_presented)
+        if not detect().is_windows:
+            window.preview.frame_presented.connect(self.connection.frame_presented)
         window.apply_settings(self._viewer_settings)
         window.closed.connect(self._on_stream_closed)
         self._stream_window = window
@@ -616,6 +625,8 @@ class MainWindow(QMainWindow):
         )
 
     def _connect_peer(self, peer: dict, control_enabled: bool = True) -> None:
+        if ('controller' if control_enabled else 'viewer') not in detect().desktop_roles:
+            return
         if self.connection.busy:
             self.notice_bar.show_message("已有一条会话在运行，请先停止后再连接。", "warn")
             return
@@ -623,7 +634,10 @@ class MainWindow(QMainWindow):
         if peer is None:
             self.notice_bar.show_message("设备已离线，请等待重新发现。", "warn")
             return
-        if not peer.get("session_port") or peer.get("busy"):
+        if peer.get('confirmation'):
+            self.notice_bar.show_message('尚未确认设备状态，请稍后刷新。', 'warn')
+            return
+        if not peer.get('session_port') or peer.get('busy') or 'host' not in peer.get('roles', ['host']):
             self.notice_bar.show_message("对方连接监听未就绪或正在使用中。", "warn")
             return
         self._viewer_from_devices = True
@@ -647,10 +661,10 @@ class MainWindow(QMainWindow):
             self._stream_window.set_session_active(
                 phase == "active" or self.connection._live is not None or self.connection._live_committing,
                 settings_ready=phase not in {"idle", "stopping"})
-            self._stream_window.set_status(
-                "已连接" if phase == "active" else "调整中" if phase in {"updating", "validating", "negotiating"} else "连接中",
-                "ok" if phase == "active" else "busy",
-            )
+            status = '调整中' if phase in {'updating', 'validating', 'negotiating'} else '连接中'
+            if phase == 'active':
+                status = '已连接' if detect().is_windows else '观看中'
+            self._stream_window.set_status(status, 'ok' if phase == 'active' else 'busy')
             if phase in {"stopping", "idle"}:
                 self._close_stream_window()
         if phase in {"connecting", "preparing", "receiving", "updating"}:
@@ -670,6 +684,8 @@ class MainWindow(QMainWindow):
 
     def _session_finished(self) -> None:
         self._close_stream_window()
+        if self._viewer_from_devices and not detect().is_windows and not self._exit_requested:
+            self.discovery.confirm_after_close(self.connection._peer)
         self.devices_page.set_peers(self.discovery.peers())
         if self._viewer_from_devices:
             self._show_page("devices")
@@ -803,6 +819,8 @@ class MainWindow(QMainWindow):
         self._persist_ui()
 
     def _change_admin(self, enabled):
+        if not detect().is_windows:
+            return
         from ..privileges import is_elevated, restart_elevated
         if enabled and not is_elevated():
             try:
@@ -845,6 +863,8 @@ class MainWindow(QMainWindow):
         self._update_worker.start()
 
     def _check_updates(self):
+        if not detect().is_windows:
+            return
         from .. import updates
         if self._update_worker is not None or self._exit_requested:
             return
@@ -920,7 +940,8 @@ class MainWindow(QMainWindow):
         )
         self.settings_page.set_ui(self.ui_settings)
         self._setup_tray(self.ui_settings.close_to_tray)
-        self.connection.start()
+        if 'host' in detect().desktop_roles:
+            self.connection.start()
         self.discovery.start()
         self.devices_page.set_discovery_state(self.discovery.running)
         self.settings_page.set_discovery_state(self.discovery.running)

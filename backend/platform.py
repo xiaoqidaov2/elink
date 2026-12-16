@@ -142,6 +142,13 @@ class PlatformInfo:
         return self.platform is Platform.WINDOWS
 
     @property
+    def desktop_roles(self) -> tuple[str, ...]:
+        """Only advertise roles wired into the desktop session, not theoretical OS support."""
+        if self.is_windows:
+            return ('host', 'viewer', 'controller')
+        return ('viewer',) if self.platform is Platform.LINUX else ()
+
+    @property
     def is_android(self) -> bool:
         return self.platform is Platform.ANDROID
 

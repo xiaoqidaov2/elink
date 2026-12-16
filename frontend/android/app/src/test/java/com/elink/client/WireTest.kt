@@ -1,0 +1,58 @@
+package com.elink.client
+
+import java.io.EOFException
+import kotlinx.serialization.json.*
+import org.junit.Assert.*
+import org.junit.Test
+
+class WireTest {
+    private val fixtures = Json.parseToJsonElement(
+        requireNotNull(javaClass.getResourceAsStream("/v1.json")).bufferedReader().use { it.readText() }
+    ).jsonObject
+    private val session = fixtures.getValue("session").jsonObject
+    private fun line(name: String) = (session.getValue(name).toString() + "\n").encodeToByteArray()
+
+    @Test fun discovery() {
+        for (case in fixtures.getValue("discovery").jsonArray) {
+            val data = case.jsonObject.getValue("message").toString().encodeToByteArray()
+            fun read() = Wire.announcement(data, "127.0.0.1")
+            when (case.jsonObject.getValue("result").jsonPrimitive.content) {
+                "query" -> assertNull(read())
+                "legacy" -> assertNotNull(read()!!.unavailable)
+                "probe" -> assertNull(read()!!.unavailable)
+                "invalid" -> assertThrows(RuntimeException::class.java) { read() }
+                else -> fail("Unknown fixture")
+            }
+        }
+        assertNull(Wire.announcement(Wire.query("bbbbbbbb"), "127.0.0.1"))
+    }
+
+    @Test fun framingAndIdentifiers() {
+        val stream = (line("watch") + line("ack") + line("closed")).inputStream()
+        assertEquals(session["watch"], Wire.read(stream))
+        Wire.checkAck(Wire.read(stream), "probe_ack", "aaaaaaaa", "bbbbbbbb", "cccccccc")
+        Wire.checkAck(Wire.read(stream), "bye_ack", "aaaaaaaa", "bbbbbbbb", "cccccccc")
+        for (kind in listOf("probe", "bye")) {
+            val bytes = Wire.message(kind, "bbbbbbbb", "aaaaaaaa", "cccccccc")
+            assertEquals(session[kind], Wire.read(bytes.inputStream()))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            Wire.checkAck(Wire.read(line("stale").inputStream()), "probe_ack", "aaaaaaaa", "bbbbbbbb", "cccccccc")
+        }
+        assertThrows(IllegalArgumentException::class.java) { Wire.read(line("invalid").inputStream()) }
+        val partial = line("ack").dropLast(1).toByteArray()
+        assertThrows(EOFException::class.java) { Wire.read(partial.inputStream()) }
+    }
+
+    @Test fun byteLimits() {
+        val limits = fixtures.getValue("limits").jsonObject
+        val data = fixtures.getValue("discovery").jsonArray[1].jsonObject.getValue("message").toString().encodeToByteArray()
+        val packet = data + ByteArray(limits.getValue("datagram").jsonPrimitive.int - data.size) { 32 }
+        assertNotNull(Wire.announcement(packet, "127.0.0.1"))
+        assertThrows(IllegalArgumentException::class.java) { Wire.announcement(packet + 32.toByte(), "127.0.0.1") }
+        val body = session.getValue("ack").toString().encodeToByteArray()
+        val full = body + ByteArray(limits.getValue("line").jsonPrimitive.int - body.size) { 32 }
+        assertEquals(session["ack"], Wire.read((full + 10.toByte()).inputStream()))
+        assertThrows(IllegalArgumentException::class.java) { Wire.read((full + 32.toByte()).inputStream()) }
+    }
+}

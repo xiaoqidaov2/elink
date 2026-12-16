@@ -63,9 +63,10 @@ class PackagingTests(unittest.TestCase):
         source = (Path(__file__).resolve().parents[1] / "scripts/build.py").read_text(encoding="utf-8")
         self.assertIn('f"{resources}{os.pathsep}frontend/desktop/resources"', source)
     def test_windows_runtime_imports_initialize_capture_before_audio(self):
+        from backend.platform import Platform, PlatformInfo
         from frontend.desktop.diagnostics import _runtime_imports
 
-        with patch("frontend.desktop.diagnostics.os.name", "nt"):
+        with patch('frontend.desktop.diagnostics.detect', return_value=PlatformInfo(Platform.WINDOWS, 'x86_64')):
             with patch("importlib.import_module") as load:
                 report = _runtime_imports()
         imports = [call.args[0] for call in load.call_args_list]
