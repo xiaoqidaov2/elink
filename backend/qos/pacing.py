@@ -4,6 +4,7 @@ import asyncio
 import struct
 import time
 import socket
+import threading
 
 
 def wait_until(deadline):
@@ -29,6 +30,81 @@ class FrameClock:
             self.deadline += self.period
             missed += 1
         return missed, late * 1000
+
+
+class CaptureActivity:
+    """Only slow a source which can distinguish new desktop frames from repeats."""
+
+    def __init__(self):
+        self.event = threading.Event()
+        self.last_input = self.last_change = time.perf_counter()
+        self.fps = None
+        self._readback_rate = 30
+        self._readback_start = None
+        self._readback_samples = []
+
+    def _readback_budget(self, now, source):
+        if not hasattr(source, 'arrived') or (source.gpu and not source.failed.is_set()):
+            self._readback_start = None
+            self._readback_rate = 30
+            self._readback_samples.clear()
+            return None
+        if self._readback_start is None:
+            self._readback_start = now
+        cost = source.timings.get('wgc_readback_ms')
+        if cost is not None:
+            self._readback_samples.append(cost)
+        if now - self._readback_start >= 3:
+            samples, self._readback_samples = self._readback_samples, []
+            self._readback_start = now
+            if len(samples) >= 30:
+                p95 = sorted(samples)[int(.95 * (len(samples) - 1))]
+                # Keep readback below one fifth of the period, leaving room for
+                # color conversion, encoding, and control messages on slow hosts.
+                target = max(15, int(200 / max(1, p95)))
+                self._readback_rate = min(self._readback_rate + 5, target)
+        return self._readback_rate
+
+    def wake(self):
+        self.last_input = time.perf_counter()
+        self.event.set()
+
+    def demand(self, budget, now, *, changes, notified):
+        if changes is not False:
+            self.last_change = now
+        if now - self.last_change < .35:
+            rate = budget
+        elif now - self.last_input < .5:
+            rate = 60
+        elif now - self.last_change < 2 or not notified:
+            rate = 24
+        else:
+            rate = 4
+        self.fps = min(budget, rate)
+        return self.fps
+
+    def wait(self, clock, source):
+        notify = getattr(source, 'arrived', None)
+        changes = not getattr(source, 'reused', False)
+        budget = 1 / clock.period
+        limit = self._readback_budget(time.perf_counter(), source)
+        if limit is not None:
+            budget = min(budget, limit)
+        rate = self.demand(budget, time.perf_counter(), changes=changes, notified=notify is not None)
+        if rate < budget:
+            event = notify if notify is not None else self.event
+            if not self.event.is_set():
+                event.wait(1 / rate)
+            clock.deadline = None
+        if not changes and time.perf_counter() - self.last_input > .5 and notify is not None:
+            self.fps = min(rate, 5)
+        self.event.clear()
+        period = clock.period
+        try:
+            clock.period = 1 / budget
+            return clock.wait()
+        finally:
+            clock.period = period
 
 
 class RtpPacer:

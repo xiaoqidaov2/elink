@@ -144,6 +144,8 @@ class Frame:
         import av
         import numpy as np
         from fractions import Fraction
+        if self.domain != FrameDomain.CPU:
+            raise ValueError('GPU frames require explicit readback')
         if isinstance(self.owner, av.VideoFrame):
             image = self.owner
         else:

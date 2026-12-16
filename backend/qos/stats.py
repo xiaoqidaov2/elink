@@ -106,6 +106,7 @@ class QualitySample:
     actual_fps: float | None = None
     send_wait_ms: float = 0.0
     feedback_age: float | None = None
+    activity_fps: float | None = None
 
 
 class _MemoryStatus(ctypes.Structure):

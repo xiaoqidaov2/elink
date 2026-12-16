@@ -118,6 +118,7 @@ import queue
 import threading
 from collections import deque
 from contextlib import asynccontextmanager
+from fractions import Fraction
 
 import av
 from aiortc import MediaStreamTrack
@@ -125,7 +126,7 @@ from aiortc.jitterbuffer import JitterBuffer
 from aiortc.codecs.h264 import H264Encoder
 from aiortc.mediastreams import MediaStreamError
 
-from backend.media.frame import Frame
+from backend.media.frame import Frame, FrameDomain
 
 
 class DesktopTrack(MediaStreamTrack):
@@ -148,8 +149,17 @@ class DesktopTrack(MediaStreamTrack):
         self.frames = 0
         self.origin_pts = None
         self._updates = queue.Queue(maxsize=1)
+        from backend.qos.pacing import CaptureActivity
+        self.activity = CaptureActivity()
+        self.capture.wake = self.wake
         self._worker = threading.Thread(target=self._capture, name="rtc-capture", daemon=True)
         self._worker.start()
+
+    def wake(self):
+        self.activity.wake()
+        arrived = getattr(getattr(self.capture, '_source', None), 'arrived', None)
+        if arrived is not None:
+            arrived.set()
 
     def _capture(self):
         try:
@@ -157,6 +167,7 @@ class DesktopTrack(MediaStreamTrack):
             from backend.qos.pacing import FrameClock
             clock = FrameClock(self.capture.config.fps)
             started = time.perf_counter()
+            last_delivery = None
             while not self._closed.is_set():
                 try:
                     picture, future = self._updates.get_nowait()
@@ -165,7 +176,10 @@ class DesktopTrack(MediaStreamTrack):
                 else:
                     if future.set_running_or_notify_cancel():
                         try:
+                            if 'gpu_enabled' in picture:
+                                self.capture.gpu_enabled = picture['gpu_enabled']
                             self.capture.reconfigure(picture["width"], picture["height"], picture["fps"])
+                            last_delivery = None
                             clock = FrameClock(picture["fps"])
                             with self._lock:
                                 self._latest = None
@@ -174,11 +188,20 @@ class DesktopTrack(MediaStreamTrack):
                             future.set_exception(exc)
                         else:
                             future.set_result(None)
-                skipped, late_ms = clock.wait()
+                skipped, late_ms = self.activity.wait(clock, getattr(self.capture, '_source', None))
+                if self._closed.is_set():
+                    break
                 begin = time.perf_counter()
                 frame = self.capture.read()
                 captured = time.perf_counter()
                 self.capture_ms.append((captured - begin) * 1000)
+                if (getattr(self.capture, 'wgc_sample', None) is not None and self.capture._source.reused
+                        and last_delivery is not None and captured - last_delivery < .2
+                        and captured - self.activity.last_input > .5):
+                    if self.metrics:
+                        self.metrics.record(counts={'wgc_idle_skipped': 1})
+                    continue
+                last_delivery = captured
                 frame.pts = round((captured - started) * 90000)
                 self.capture.cursor_state = {"mode": self.capture.cursor_applied_mode,
                                             "visible": self.capture.cursor_visible,
@@ -190,6 +213,12 @@ class DesktopTrack(MediaStreamTrack):
                 if self.metrics:
                     counts = {'clock_skips': skipped, 'capture_replaced': int(replaced)}
                     timings = getattr(self.capture, 'gdi_sample', None) or {}
+                    wgc = getattr(self.capture, 'wgc_sample', None)
+                    if wgc is not None:
+                        timings = wgc
+                        counts['wgc_reused' if self.capture._source.reused else 'wgc_new'] = 1
+                        if 'wgc_readback_ms' in timings:
+                            counts.update(raw_readbacks=1, readback_bytes=frame.size)
                     dxgi = getattr(self.capture, 'dxgi_sample', None)
                     if dxgi:
                         reused, wait, copy = dxgi
@@ -207,6 +236,9 @@ class DesktopTrack(MediaStreamTrack):
             if not self._closed.is_set():
                 self.failure(exc)
         finally:
+            with self._lock:
+                self._latest = None
+            self.capture.wake = None
             self.capture.close()
             self.loop.call_soon_threadsafe(self.ready.set)
 
@@ -226,7 +258,13 @@ class DesktopTrack(MediaStreamTrack):
                 if self.origin_pts is None:
                     self.origin_pts = frame.pts
                 frame = frame.with_data(frame.data, pts=frame.pts - self.origin_pts)
-                image = frame.to_av()
+                if frame.domain == FrameDomain.D3D11:
+                    # aiortc dispatches av.Frame to encode(), all other objects to pack().
+                    image = av.VideoFrame()
+                    image.pts, image.time_base = frame.pts, Fraction(1, 90000)
+                    image.opaque = frame
+                else:
+                    image = frame.to_av()
                 if self.metrics:
                     self.metrics.record('dequeued', frame.pts, capture_queue_ms=age * 1000)
                     self.dispatched_at = time.perf_counter()
@@ -237,12 +275,14 @@ class DesktopTrack(MediaStreamTrack):
         from concurrent.futures import Future
         future = Future()
         self._updates.put_nowait((picture, future))
+        self.wake()
         return future
 
     def stop(self):
         if not self._closed.is_set():
             self.failure(RuntimeError("WebRTC 视频发送已停止"))
         self._closed.set()
+        self.wake()
         self.ready.set()
         super().stop()
 
@@ -335,9 +375,14 @@ class SelectedEncoder(H264Encoder):
         if not self._opened:
             self.adapter.open()
             self._opened = True
-        self.adapter.force_keyframe = force_keyframe
+        self.adapter.force_keyframe = force_keyframe or getattr(self.adapter, 'force_keyframe', False)
+        if force_keyframe and self.track:
+            self.track.wake()
         begin = time.perf_counter()
-        frame = Frame.from_av(image, native=True)
+        if isinstance(image.opaque, Frame):
+            frame, image.opaque = image.opaque, None
+        else:
+            frame = Frame.from_av(image, native=True)
         packets = self.adapter.encode(frame)
         self.stats.extra.setdefault("encode_ms", deque(maxlen=4096)).append(
             (time.perf_counter() - begin) * 1000)
@@ -365,9 +410,13 @@ class SelectedEncoder(H264Encoder):
                        'encode_ms': self.stats.extra['encode_ms'][-1]}
             if self.adapter.convert_ms is not None:
                 timings.update(convert_ms=self.adapter.convert_ms, codec_ms=self.adapter.codec_ms)
-            self.track.metrics.record('encoded', frame.pts, counts={
-                'encoded_bytes': encoded_bytes, 'keyframes': keyframes,
-                'keyframe_bytes': sum(p.size for p in packets if p.keyframe)}, **timings)
+            counts = {'encoded_bytes': encoded_bytes, 'keyframes': keyframes,
+                      'keyframe_bytes': sum(p.size for p in packets if p.keyframe)}
+            if frame.domain == FrameDomain.D3D11:
+                counts['bitstream_copy_bytes'] = encoded_bytes
+                if self.adapter.frame_route == 'd3d11-nv12-nvenc':
+                    counts.update(gpu_copies=1, gpu_copy_bytes=frame.width * frame.height * 4, gpu_conversions=1)
+            self.track.metrics.record('encoded', frame.pts, counts=counts, **timings)
         return payloads, frame.pts
 
 
@@ -460,8 +509,9 @@ class VideoJitterBuffer(JitterBuffer):
 class DecodeQueue(queue.Queue):
     """Only restart at an independent point and keep its contiguous suffix."""
 
-    def __init__(self, decode, request_keyframe, codec=CodecId.H264, metrics=None):
-        super().__init__(maxsize=4)
+    def __init__(self, decode, request_keyframe, codec=CodecId.H264, metrics=None, fps=30):
+        # At 120 fps, a 50 ms receive burst already spans six dependent frames.
+        super().__init__(maxsize=max(4, min(8, round(fps / 15))))
         self.metrics = metrics
         self.decode = decode
         self.request_keyframe = request_keyframe
@@ -655,10 +705,14 @@ def tune_receiver(receiver, adapter, failure, stats, metrics=None, fps=30):
 
     pending = None
 
+    def pli_interval():
+        since = input_q.recovering_since
+        return .125 if fps >= 60 and since is not None and time.monotonic() - since < 1 else .5
+
     def request():
         async def pli():
             nonlocal last_request
-            if closed or input_q.stopped or time.monotonic() - last_request < .5:
+            if closed or input_q.stopped or time.monotonic() - last_request < pli_interval():
                 return
             last_request = time.monotonic()
             try:
@@ -673,12 +727,12 @@ def tune_receiver(receiver, adapter, failure, stats, metrics=None, fps=30):
 
         def schedule():
             nonlocal pending
-            if not closed and (pending is None or pending.done()) and time.monotonic() - last_request >= .5:
+            if not closed and (pending is None or pending.done()) and time.monotonic() - last_request >= pli_interval():
                 pending = loop.create_task(pli())
         if not closed:
             loop.call_soon_threadsafe(schedule)
 
-    input_q = DecodeQueue(decode, request, adapter.stream.codec, metrics)
+    input_q = DecodeQueue(decode, request, adapter.stream.codec, metrics, fps)
     receiver._RTCRtpReceiver__decoder_queue = input_q
     jitter = receiver._RTCRtpReceiver__jitter_buffer = VideoJitterBuffer(input_q, metrics, fps)
     original_handler = getattr(receiver, '_handle_rtp_packet', None)

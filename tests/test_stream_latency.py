@@ -35,6 +35,90 @@ APP = QCoreApplication.instance() or QCoreApplication([])
 
 @unittest.skipUnless(sys.platform == "win32", "Windows desktop capture")
 class WindowsCaptureFallbackTests(unittest.TestCase):
+    def test_auto_switch_needs_three_slow_dynamic_windows_and_cools_down(self):
+        from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
+        desktop = DesktopCapture(CaptureConfig(fps=120))
+        desktop.backend = 'wgc'
+        desktop._source = SimpleNamespace(reused=False)
+
+        def window(second):
+            for i in range(1, 40):
+                self.assertFalse(desktop._over_budget(second - 1 + i / 40, 22))
+            return desktop._over_budget(second, 22)
+
+        self.assertFalse(window(1))
+        desktop._source.reused = True
+        self.assertFalse(window(2))
+        desktop._source.reused = False
+        self.assertEqual([window(i) for i in range(3, 9)], [False, False, True, False, False, False])
+        self.assertIn('P95', desktop.switch_reason)
+        desktop.config.backend = 'wgc'
+        self.assertFalse(any(window(i) for i in range(40, 45)))
+
+    def test_cached_failure_expires_and_is_bound_to_display(self):
+        from tempfile import TemporaryDirectory
+        from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
+        with TemporaryDirectory() as root, patch('backend.media.video.codec.probe._device_signature', return_value=()):
+            config = CaptureConfig(preference_file=str(Path(root) / 'cache.json'))
+            first, second = DesktopCapture(config), DesktopCapture(config)
+            first._target = second._target = SimpleNamespace(name='screen', region=(0, 0, 100, 100))
+            first._candidates()
+            first._cooldown['dxgi'] = time.monotonic() + 20
+            first._save_preference('wgc')
+            self.assertNotIn('dxgi', second._candidates())
+            second._target.name = 'changed'
+            self.assertIn('dxgi', second._candidates())
+            second._target.name = 'screen'
+            with patch('time.time', return_value=time.time() + 35):
+                self.assertIn('dxgi', second._candidates())
+
+    def test_wgc_denial_never_falls_through_to_gdi(self):
+        from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
+        from backend.media.video.capture.windows.wgc_capture import CaptureDenied
+        desktop = DesktopCapture()
+        with patch('backend.media.video.capture.windows.dxgi_capture.target_display', return_value=Mock()), \
+                patch.object(desktop, '_candidates', return_value=['wgc', 'gdi']), \
+                patch.object(desktop, '_open_backend', side_effect=CaptureDenied('closed')) as start:
+            with self.assertRaises(CaptureDenied):
+                desktop.open()
+            start.assert_called_once_with('wgc')
+
+    def test_wgc_texture_retired_before_close_and_not_released_twice(self):
+        import weakref
+        from backend.media.video.capture.windows import wgc_capture as wgc
+        target = SimpleNamespace(name='display', region=(-100, 0, 100, 60), x=-100, y=0)
+        source = wgc.WgcCapture(None, target, False, True)
+        source.adapter_luid = (0, 1)
+        lease = wgc.TextureLease(source, 123)
+        source._leases.append((weakref.ref(lease), 456, 123))
+        with patch.object(wgc, '_dispose') as dispose, patch.object(wgc, '_release') as release:
+            source._recycle()
+            release.assert_not_called()
+            source._recycle(closing=True)
+            source._recycle(closing=True)
+            self.assertTrue(lease.retired)
+            release.assert_called_once_with(123)
+            dispose.assert_called_once_with(456)
+
+    def test_wgc_preference_depends_on_topology_and_never_overrides_manual(self):
+        from tempfile import TemporaryDirectory
+        from backend.media.device.display import DisplayInfo
+        from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
+        with TemporaryDirectory() as root, patch('backend.media.video.codec.probe._device_signature') as signature:
+            signature.return_value = [('PCI\\VEN_1002&DEV_1', 1, '1'), ('PCI\\VEN_10DE&DEV_2', 1, '1')]
+            config = CaptureConfig(preference_file=str(Path(root) / 'preference.json'))
+            desktop = DesktopCapture(config)
+            desktop._target = DisplayInfo(0, 'screen', 0, 0, 1920, 1080, True)
+            self.assertEqual(desktop._candidates()[0], 'wgc')
+            desktop.backend = 'dxgi'
+            for _ in range(90):
+                desktop._remember()
+            self.assertEqual(desktop._candidates()[0], 'dxgi')
+            signature.return_value[0] = ('PCI\\VEN_1002&DEV_1', 1, '2')
+            self.assertEqual(desktop._candidates()[0], 'wgc')
+            config.backend = 'dxcam'
+            self.assertEqual(desktop._candidates(), ('dxcam',))
+
     def test_dxgi_reenumerates_same_display_and_releases_failed_device(self):
         from backend.media.video.capture.windows import dxgi_capture as dx
         source = dx.DxgiCapture(None)
@@ -77,7 +161,7 @@ class WindowsCaptureFallbackTests(unittest.TestCase):
         from backend.media.device.display import DisplayInfo
         from backend.media.video.capture.windows import dxgi_desktop_duplication as capture
 
-        order = ["d3d11", "dxcam", "dxgi"]
+        order = ["d3d11", "dxcam", "dxgi", "wgc"]
         display = DisplayInfo(0, r'\\.\DISPLAY1', 0, 0, 1920, 1080, True)
         for index, selected in enumerate(order):
             desktop = capture.DesktopCapture()
@@ -97,7 +181,7 @@ class WindowsCaptureFallbackTests(unittest.TestCase):
     def test_manual_selection_never_falls_back(self):
         from backend.media.video.capture.windows import dxgi_desktop_duplication as capture
 
-        for backend in ("d3d11", "dxcam", "dxgi"):
+        for backend in ("d3d11", "dxcam", "dxgi", "wgc"):
             desktop = capture.DesktopCapture(CaptureConfig(backend=backend))
             with self.subTest(backend=backend), patch.object(
                     desktop, "_open_backend", side_effect=OSError("unsupported")) as start:
@@ -126,7 +210,7 @@ class WindowsCaptureFallbackTests(unittest.TestCase):
             desktop.open()
             self.assertEqual(desktop.backend, 'gdi')
             source.assert_called_once_with(region, target)
-            self.assertEqual(len(desktop.failures), 3)
+            self.assertEqual(len(desktop.failures), 4)
             desktop.close()
             source.return_value.close.assert_called_once()
             source.return_value.open.side_effect = capture.CaptureError('不可访问')
@@ -134,7 +218,7 @@ class WindowsCaptureFallbackTests(unittest.TestCase):
                 desktop.open()
             self.assertIn('0x887A0004', error.exception.detail)
             self.assertIn('不可访问', error.exception.detail)
-            self.assertEqual(len(desktop.failures), 4)
+            self.assertEqual(len(desktop.failures), 5)
 
     def test_gdi_requires_unambiguous_physical_display(self):
         from backend.media.device.display import DisplayInfo
@@ -337,6 +421,19 @@ class VideoBudgetTests(unittest.IsolatedAsyncioTestCase):
 
 
 class VideoProgressTests(unittest.TestCase):
+    def test_frame_marker_checks_signature_and_inverse_with_row_padding(self):
+        from scripts.benchmark_remote import _frame_sequence
+        from backend.media.frame import PixelFormat
+        pixels = bytearray(2048 * 1080)
+        frame = Frame(pixels, width=1920, height=1080, linesize=2048, pixel_format=PixelFormat.NV12)
+        self.assertIsNone(_frame_sequence(frame))
+        word = 0x1234edcba5
+        for i in range(40):
+            pixels[416 * 2048 + 8 + i * 16] = 235 if word & (1 << i) else 16
+        self.assertEqual(_frame_sequence(frame), 0xedcb)
+        pixels[416 * 2048 + 8 + 8 * 16] = 16
+        self.assertIsNone(_frame_sequence(frame))
+
     def test_cross_window_first_stopped_stage_and_recovery_paint(self):
         from backend.qos.stats import VideoMetrics
         stages = ['rtp', 'assembled', 'received', 'decoding', 'decoded', 'delivered', 'submitted', 'drawn']
@@ -483,6 +580,18 @@ class RtcRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.q.recover()
         self.q.put(None)
         self.assertIsNone(self.q.get_nowait())
+
+    async def test_high_rate_burst_has_a_bounded_decode_window(self):
+        from backend.transport.webrtc.media_track import DecodeQueue
+        request = Mock()
+        burst = DecodeQueue(Mock(), request, fps=120)
+        for i in range(8):
+            burst.put((None, SimpleNamespace(data=self.packets[1].data, timestamp=i * 750)))
+        self.assertEqual(burst.qsize(), 8)
+        request.assert_not_called()
+        burst.put((None, SimpleNamespace(data=self.packets[1].data, timestamp=6000)))
+        self.assertTrue(burst.waiting_keyframe)
+        request.assert_called_once()
 
     async def test_burst_retains_latest_complete_idr_and_contiguous_suffix(self):
         self.assertTrue(self.feed(self.packets[0]))

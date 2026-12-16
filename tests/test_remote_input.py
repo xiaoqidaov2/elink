@@ -84,6 +84,29 @@ class InputSessionTests(unittest.TestCase):
             self.assertFalse(session.receive(command))
             self.assertEqual(len(notices), 2)
 
+    def test_unordered_recovery_copy_does_not_restore_released_epoch(self):
+        from backend.control_channel.protocol import decode_json, FrameDecoder
+        loop = Mock()
+        loop.call_soon_threadsafe.side_effect = lambda callback: callback()
+        channel = RtcControlChannel(loop, self.fail)
+        channel.state = ChannelState.OPEN
+        for name in ('control', 'motion'):
+            channel.channels[name] = Mock(readyState='open', bufferedAmount=0)
+        channel.send_command(focus(1))
+        channel.send_command(ControlCommand('input_focus', dict(active=True, recover=True, epoch=2)))
+        channel.send_command(ControlCommand('input_focus', dict(active=True, recover=True, retry=True, epoch=2)))
+        channel.send_command(ControlCommand('input_ready', dict(epoch=2)))
+        channel.send_command(ControlCommand('input_focus', dict(active=False, epoch=3)))
+        self.assertEqual(channel.snapshot()['tx'], {'control': 5, 'motion': 1})
+        copies = [decode_json(FrameDecoder().push(c.args[0])[0][1])
+                  for c in channel.channels['motion'].send.call_args_list]
+        self.assertEqual([c.name for c in copies], ['input_focus'])
+        session = InputSession(lambda _: True)
+        self.assertTrue(session.receive(copies[0]))
+        session.receive(ControlCommand('input_focus', dict(active=False, epoch=3)))
+        self.assertFalse(session.receive(copies[0]))
+        self.assertFalse(session.active)
+
     def test_pending_moves_keep_newest_without_crossing_control(self):
         from backend.control_channel.protocol import decode_json, FrameDecoder
         callbacks, sent = [], []
@@ -445,6 +468,9 @@ class WindowInputTests(unittest.TestCase):
         self.assertFalse(self.preview.capture_input())
         self.preview.set_frame(_synthetic_frame(0).with_data(_synthetic_frame(0).data, pts=90000))
         self.assertTrue(self.preview.capture_input())
+        self.assertTrue(self.preview._native_pointer())
+        self.preview.set_sensitivity(5)
+        self.assertFalse(self.preview._native_pointer())
 
     def test_sensitivity_slider_reset_and_absolute_delta_scaling(self):
         self.window.sensitivity.setValue(50)

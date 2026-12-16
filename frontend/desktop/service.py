@@ -994,7 +994,7 @@ class SessionService(QObject):
                     self._end_recovery(channel)
                     return False
                 if now >= self._retry_at:
-                    self._retry_at = now + .5
+                    self._retry_at = now + (.1 if now - self._recovery_started < .2 else .5)
                     self.input_recovery.emit(channel, ControlCommand('input_retry', {'epoch': self._input_epoch}))
                 return True
             reason = self._input_stall(now)
@@ -1060,11 +1060,13 @@ class SessionService(QObject):
                 self._recovering = True
                 self._recovery_started = now
                 self._recover_until = now + 2
-                self._retry_at = now + .125
+                self._retry_at = now + (.05 if message.name == 'input_expired' else .125)
             try:
                 self._recovery_attempts += 1
-                channel.send_command(ControlCommand('input_focus', {
-                    'active': True, 'epoch': self._input_epoch, 'recover': True}))
+                args = {'active': True, 'epoch': self._input_epoch, 'recover': True}
+                if self._recovery_attempts > 1:
+                    args['retry'] = True
+                channel.send_command(ControlCommand('input_focus', args))
             except Exception as exc:
                 self.set_input_focus(False)
                 self._input_failure(exc)
@@ -1160,16 +1162,21 @@ class SessionService(QObject):
                     self._input_failure(exc)
 
     def _on_remote_input(self, message, settings: HostSettings) -> None:
+        capture = getattr(self._pipeline, 'capture', None)
+        wake = getattr(capture, 'wake', None)
         if isinstance(message, ControlCommand):
             if message.name == "mouse_mode":
                 capture = getattr(self._pipeline, "capture", None)
                 if capture is not None:
                     capture.cursor_mode = mouse_mode(message.args.get("mode"))
+                    if wake:
+                        wake()
                 return
             if (self._input_session is not None and isinstance(message.args, dict)
                     and (settings.allow_inject or not message.args.get("active"))):
                 try:
-                    self._input_session.receive(message)
+                    if self._input_session.receive(message) and message.args.get('recover') and wake:
+                        wake()
                 except Exception as exc:
                     self._input_failure(exc)
             return
@@ -1191,7 +1198,8 @@ class SessionService(QObject):
             return
         try:
             if self._input_session is not None:
-                self._input_session.receive(message)
+                if self._input_session.receive(message) and wake:
+                    wake()
         except Exception as exc:
             self._input_failure(exc)
             self._release_remote_input()
@@ -1454,6 +1462,8 @@ def _host_config(settings: HostSettings) -> tuple[AppConfig, list]:
     region = _display_region(settings.display_index)
     config = AppConfig(mode="send")
     config.capture.backend = settings.capture_backend
+    from .paths import data_dir
+    config.capture.preference_file = str(data_dir() / 'config' / 'capture-preference.json')
     config.capture.region = region
     config.capture.fps = settings.fps
     config.encode.encoder = settings.encoder

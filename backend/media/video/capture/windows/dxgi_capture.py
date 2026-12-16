@@ -166,7 +166,29 @@ def dxcam_output(region, target=None):
     ), target=target)
 
 
-class DxgiCapture:
+class TextureReadback:
+    def _read_staging(self):
+        mapped = _MappedResource()
+        _check(_call(self._context, 14, _HR, (_PTR, wt.UINT, wt.UINT, wt.UINT,
+                                             ct.POINTER(_MappedResource)),
+                     self._staging, 0, 1, 0, ct.byref(mapped)), "Map")
+        try:
+            if not self._rotation and not self.offset[0] and mapped.row_pitch == self.width * 4:
+                return ct.string_at(mapped.data + self.offset[1] * mapped.row_pitch,
+                                    self.height * mapped.row_pitch)
+            import numpy as np
+            pixels = np.ndarray(
+                (self._surface_height, self._surface_width, 4), dtype=np.uint8,
+                buffer=(ct.c_ubyte * (self._surface_height * mapped.row_pitch)).from_address(mapped.data),
+                strides=(mapped.row_pitch, 4, 1),
+            )
+            x, y = self.offset
+            return np.rot90(pixels, -self._rotation)[y:y + self.height, x:x + self.width].tobytes()
+        finally:
+            _call(self._context, 15, None, (_PTR, wt.UINT), self._staging, 0)
+
+
+class DxgiCapture(TextureReadback):
     def __init__(self, region):
         self.region = region
         self._device, self._context, self._duplication, self._staging = (_PTR() for _ in range(4))
@@ -281,28 +303,6 @@ class DxgiCapture:
         finally:
             _release(resource)
             _call(self._duplication, 14, _HR)
-
-    def _read_staging(self):
-        import numpy as np
-
-        mapped = _MappedResource()
-        _check(_call(self._context, 14, _HR, (_PTR, wt.UINT, wt.UINT, wt.UINT,
-                                             ct.POINTER(_MappedResource)),
-                     self._staging, 0, 1, 0, ct.byref(mapped)), "Map")
-        try:
-            if not self._rotation and not self.offset[0] and mapped.row_pitch == self.width * 4:
-                return ct.string_at(mapped.data + self.offset[1] * mapped.row_pitch,
-                                    self.height * mapped.row_pitch)
-            pixels = np.ndarray(
-                (self._surface_height, self._surface_width, 4), dtype=np.uint8,
-                buffer=(ct.c_ubyte * (self._surface_height * mapped.row_pitch)).from_address(mapped.data),
-                strides=(mapped.row_pitch, 4, 1),
-            )
-            x, y = self.offset
-            pixels = np.rot90(pixels, -self._rotation)[y:y + self.height, x:x + self.width]
-            return pixels.tobytes()
-        finally:
-            _call(self._context, 15, None, (_PTR, wt.UINT), self._staging, 0)
 
     def read(self):
         if self._first_pending:

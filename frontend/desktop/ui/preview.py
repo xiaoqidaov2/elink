@@ -272,6 +272,15 @@ class PreviewWidget(QWidget):
     def set_sensitivity(self, value) -> None:
         self._sensitivity = MouseSensitivity(value)
         self._absolute_last = self._absolute_position = None
+        if self.captured:
+            self._sync_pointer()
+
+    def _native_pointer(self):
+        return (self.mouse_mode == 'local' and self._mouse_confirmed and not self._relative
+                and self._cursor_boundary is None and self._sensitivity.factor == 1)
+
+    def _sync_pointer(self):
+        self.setCursor(Qt.CursorShape.ArrowCursor if self._native_pointer() else Qt.CursorShape.BlankCursor)
 
     def request_mouse_mode(self) -> None:
         self.release_input()
@@ -325,7 +334,7 @@ class PreviewWidget(QWidget):
         self._hover_resume = False
         self._absolute_last = self._absolute_position = None
         self._software_position = self.mapFromGlobal(QCursor.pos())
-        self.setCursor(Qt.CursorShape.BlankCursor)
+        self._sync_pointer()
         self._input_timer.start()
         try:
             if sys.platform == "win32" and QApplication.platformName() == "windows":
@@ -402,7 +411,8 @@ class PreviewWidget(QWidget):
         if point is not None:
             self._send(InputEvent(EventType.MOUSE_MOVE, x=point[0], y=point[1],
                                   extra={"coordinates": "normalized"}))
-        self.update()
+        if not self._native_pointer():
+            self.update()
 
     def mouseMoveEvent(self, event) -> None:
         self.resume_hover_input(event.position())
@@ -565,7 +575,8 @@ class PreviewWidget(QWidget):
         self._paint_overlays(painter, target)
 
     def _paint_overlays(self, painter, target):
-        if self.captured and self.mouse_mode == "local" and not self._relative and self._software_position is not None:
+        if (self.captured and self.mouse_mode == 'local' and not self._native_pointer()
+                and not self._relative and self._software_position is not None):
             pointer = QPainterPath()
             point = self._software_position
             pointer.moveTo(point)

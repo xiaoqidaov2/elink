@@ -70,7 +70,21 @@ class PackagingTests(unittest.TestCase):
                 report = _runtime_imports()
         imports = [call.args[0] for call in load.call_args_list]
         self.assertLess(imports.index("dxcam"), imports.index("soundcard"))
+        self.assertIn('backend.media.video.capture.windows.wgc_capture', imports)
+        self.assertIn('backend.media.video.codec.d3d11_encoder', imports)
         self.assertTrue(all(value == "ok" for value in report.values()))
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows bridge')
+    def test_frozen_self_test_checks_bridge_exports_without_opening_hardware(self):
+        from frontend.desktop.diagnostics import _runtime_imports
+        from backend.media.video.codec import d3d11_encoder as bridge
+        with patch.object(sys, 'frozen', True, create=True), patch.object(bridge, 'load_bridge') as load, \
+                patch('importlib.import_module'):
+            self.assertEqual(_runtime_imports()['elink_d3d11.dll'], 'ok')
+            load.assert_called_once_with()
+            load.side_effect = OSError('missing bridge')
+            with self.assertRaises(OSError):
+                _runtime_imports()
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -151,7 +165,8 @@ class PackagingTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "license"):
             _copy_ffmpeg(self.ffmpeg.parent, self.root / "output")
 
-    def test_build_collects_pyav_native_dependencies(self):
+    @patch('scripts.build.build_d3d11', return_value=Path('elink_d3d11.dll'))
+    def test_build_collects_pyav_native_dependencies(self, native):
         with patch("scripts.build._ffmpeg_source", return_value=self.ffmpeg.parent), patch(
             "scripts.build.subprocess.run"
         ) as run, patch("scripts.build.shutil.copy2"), patch(
@@ -159,6 +174,9 @@ class PackagingTests(unittest.TestCase):
         ), patch("scripts.build._copy_ffmpeg"), patch("scripts.build._write_build_info"):
             build(self.root / "dist")
         args = run.call_args.args[0]
+        if sys.platform == 'win32':
+            native.assert_called_once()
+            self.assertIn('--add-binary', args)
         self.assertIn("av", args)
         for index, flag in enumerate(args):
             if flag == "--hidden-import":

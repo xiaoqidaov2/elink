@@ -56,9 +56,12 @@ class DevicePictureSettingsTests(unittest.TestCase):
             saved = settings.load()[0]
             self.assertEqual(saved.capture_backend, "dxgi")
             self.assertEqual(_host_config(saved)[0].capture.backend, "dxgi")
+            host.capture_backend = 'wgc'
+            self.assertTrue(settings.save(host, viewer))
+            self.assertEqual(_host_config(settings.load()[0])[0].capture.backend, 'wgc')
 
     def test_removed_capture_backends_migrate_to_auto(self):
-        for value in ("gdi", "wgc", ["dxgi"], None):
+        for value in ("gdi", "unknown", ["dxgi"], None):
             with self.subTest(value=value), patch.object(settings, "_read", return_value={
                 "host": {"capture_backend": value},
             }):

@@ -253,6 +253,11 @@ class DevicePageTests(unittest.TestCase):
 
 
 class WindowConnectionTests(unittest.TestCase):
+    def test_wgc_choice_is_windows_only(self):
+        combo = self.window.settings_page.capture_backend
+        self.assertGreaterEqual(combo.findData('wgc'), 0)
+        self.assertEqual(combo.isEnabled(), sys.platform == 'win32')
+
     def setUp(self):
         self.mocks = ExitStack()
         self.addCleanup(self.mocks.close)

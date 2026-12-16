@@ -13,6 +13,35 @@ from backend.qos.stats import HostResources, QualitySample
 
 
 class ResourceTests(unittest.TestCase):
+    def test_readback_ramps_slowly_and_does_not_limit_texture_input(self):
+        from threading import Event
+        from backend.qos.pacing import CaptureActivity
+        activity = CaptureActivity()
+        source = SimpleNamespace(arrived=Event(), gpu=False, failed=Event(), timings={'wgc_readback_ms': 10})
+        self.assertEqual(activity._readback_budget(0, source), 30)
+        for n in range(1, 91):
+            rate = activity._readback_budget(n / 30, source)
+        self.assertEqual(rate, 20)
+        source.timings['wgc_readback_ms'] = 1
+        for n in range(1, 61):
+            rate = activity._readback_budget(3 + n / 20, source)
+        self.assertEqual(rate, 25)
+        source.gpu = True
+        self.assertIsNone(activity._readback_budget(7, source))
+        source.failed.set()
+        self.assertEqual(activity._readback_budget(8, source), 30)
+        self.assertIsNone(activity._readback_budget(9, None))
+
+    def test_static_rate_requires_notifications_and_input_wakes_capture(self):
+        from backend.qos.pacing import CaptureActivity
+        activity = CaptureActivity()
+        now = activity.last_change + 3
+        self.assertEqual(activity.demand(120, now, changes=False, notified=True), 4)
+        self.assertEqual(activity.demand(120, now, changes=False, notified=False), 24)
+        activity.wake()
+        self.assertTrue(activity.event.is_set())
+        self.assertEqual(activity.demand(30, activity.last_input, changes=True, notified=True), 30)
+
     def test_windows_cpu_delta_and_missing_memory(self):
         times = iter([(100, 200, 100), (110, 230, 120)])
 
@@ -34,6 +63,11 @@ class ResourceTests(unittest.TestCase):
 
 
 class AdaptationTests(unittest.TestCase):
+    def test_intentional_static_throttle_does_not_ratchet_down_budget(self):
+        for _ in range(10):
+            self.tick(actual_fps=4, activity_fps=4, available_mb=1400)
+        self.assertEqual((self.fps, self.rate), (60, 10000))
+
     def setUp(self):
         self.control = VideoAdaptation(60, 10000)
         self.fps, self.rate, self.now = 60, 10000, 0

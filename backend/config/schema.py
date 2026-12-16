@@ -16,7 +16,7 @@ class ConfigError(ElinkError):
     code = ErrorCode.INVALID_ARGUMENT
 
 
-WINDOWS_CAPTURE_BACKENDS = ("d3d11", "dxcam", "dxgi")
+WINDOWS_CAPTURE_BACKENDS = ("d3d11", "dxcam", "dxgi", "wgc")
 
 
 @dataclass
@@ -28,6 +28,7 @@ class CaptureConfig:
     fps: float = 30.0
     width: int = 0
     height: int = 0
+    preference_file: str = ""
 
     def validate(self) -> None:
         if self.backend not in ("auto", *WINDOWS_CAPTURE_BACKENDS):

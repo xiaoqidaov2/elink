@@ -124,15 +124,16 @@ class VideoAdaptation:
         low_memory = ((sample.available_mb is not None and sample.available_mb < 1536)
                       or (sample.memory_load or 0) >= 92)
         busy = low_memory or (sample.cpu_busy or 0) >= 90
-        slow = max(sample.capture_ms or 0, sample.encode_ms or 0) > period
-        if self._last_rate != (fps, kbps):
+        demand = min(fps, sample.activity_fps or fps)
+        slow = max(sample.capture_ms or 0, sample.encode_ms or 0) > 1000 / demand
+        if self._last_rate != (fps, kbps, demand):
             self._recent_fps.clear()
-            self._last_rate = (fps, kbps)
+            self._last_rate = (fps, kbps, demand)
         if sample.actual_fps is not None:
             self._recent_fps.append(sample.actual_fps)
         # One frame straddling the sampling boundary costs 20% at 5 fps.
         behind = (sample.actual_fps is not None and
-                  (sum(self._recent_fps) / len(self._recent_fps) if fps <= 12 else sample.actual_fps) < fps * .85)
+                  (sum(self._recent_fps) / len(self._recent_fps) if demand <= 12 else sample.actual_fps) < demand * .85)
         resource = (busy and (slow or behind)) or (slow and behind)
 
         fresh = sample.feedback_age == 0

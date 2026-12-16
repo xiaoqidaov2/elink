@@ -109,7 +109,8 @@ class SettingsPage(QWidget):
         general.add(self.gamepad_backend)
         self.capture_backend = QComboBox()
         for name, value in (
-            ("自动", "auto"), ("D3D11", "d3d11"), ("DXCam", "dxcam"), ("DXGI", "dxgi")
+            ("自动", "auto"), ("D3D11", "d3d11"), ("DXCam", "dxcam"), ("DXGI", "dxgi"),
+            ("Windows Graphics Capture", "wgc")
         ):
             self.capture_backend.addItem(name, value)
         self.capture_backend.setEnabled(sys.platform == "win32")

@@ -32,6 +32,39 @@ from backend.pipeline.receive_pipeline import ReceivePipeline
 from backend.media.video.codec.base import write_all
 
 
+class TextureEncoderTests(unittest.TestCase):
+    def test_bridge_requires_matching_codec_and_library(self):
+        from backend.media.video.codec import d3d11_encoder as bridge
+        with patch.object(bridge.sys, 'platform', 'win32'), patch.object(bridge, 'library_path') as library:
+            library.return_value.is_file.return_value = False
+            config = VideoEncodeConfig(encoder='h264_nvenc')
+            self.assertFalse(bridge.available(config))
+            library.return_value.is_file.return_value = True
+            self.assertTrue(bridge.available(config))
+            for encoder in ('h264_qsv', 'h264_amf', 'libx264'):
+                config.encoder = encoder
+                self.assertFalse(bridge.available(config))
+
+    def test_failed_import_requests_readback_once_and_forces_refresh(self):
+        from backend.media.frame import FrameDomain
+        from backend.media.video.codec.inprocess import InprocessEncoder
+        owner = SimpleNamespace(lock=threading.Lock(), failed=threading.Event(), retired=False)
+        frame = Frame(b'', width=16, height=16, domain=FrameDomain.D3D11, owner=owner)
+        with self.assertRaises(ValueError):
+            frame.to_av()
+        encoder = InprocessEncoder(StreamInfo(width=16, height=16), VideoEncodeConfig(encoder='h264_nvenc'))
+        with patch('backend.media.video.codec.d3d11_encoder.TextureEncoder', side_effect=OSError('device lost')) as create:
+            self.assertFalse(encoder.encode(frame))
+            self.assertTrue(owner.failed.is_set())
+            self.assertTrue(encoder.force_keyframe)
+            self.assertFalse(encoder.encode(frame))
+            create.assert_called_once()
+            owner.retired = True
+            owner.failed.clear()
+            self.assertFalse(encoder.encode(frame))
+            create.assert_called_once()
+
+
 def caps(kind, names):
     return {"encoders": names if kind == "encoders" else {},
             "decoders": names if kind == "decoders" else {}}

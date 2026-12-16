@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import ctypes
+import json
+import math
+from pathlib import Path
+import sys
 import time
 
 from backend.config.schema import CaptureConfig, WINDOWS_CAPTURE_BACKENDS
@@ -45,14 +49,103 @@ class DesktopCapture:
         self._gpu = None
         self._last_cursor = None
         self.dxgi_sample = None
+        self.wgc_sample = None
+        self.gpu_enabled = False
+        self._preference = None
+        self._cooldown = {}
+        self._performance_retry = 0.
+        self._samples = []
+        self._slow_windows = 0
+        self._window_start = 0.
+        self.switch_reason = None
+        self._stable = 0
+
+    def _candidates(self):
+        if self.config.backend != 'auto':
+            return (self.config.backend,)
+        order = list(WINDOWS_CAPTURE_BACKENDS)
+        if self.config.preference_file:
+            from backend.media.video.codec.probe import _device_signature
+            devices = _device_signature()
+            key = json.dumps((self._target.name, self._target.region, devices, sys.getwindowsversion().build))
+            path = Path(self.config.preference_file)
+            if self._preference and self._preference[1] != key:
+                self._cooldown.clear()
+            self._preference = path, key
+            preferred = None
+            try:
+                saved = json.loads(path.read_text(encoding='utf-8'))
+                if saved['key'] == key and 0 <= time.time() - saved['time'] < 86400:
+                    preferred = saved['backend']
+                    for name, until in saved.get('failed', {}).items():
+                        remaining = until - time.time()
+                        if name in order and 0 < remaining <= 30:
+                            self._cooldown[name] = max(self._cooldown.get(name, 0), time.monotonic() + remaining)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                pass
+            vendors = {name.upper().split('&')[0] for name, _, _ in devices if name.upper().startswith('PCI\\VEN_')}
+            if preferred not in order and len(vendors) > 1:
+                preferred = 'wgc'
+            if preferred in order:
+                order.remove(preferred)
+                order.insert(0, preferred)
+        return [b for b in order if self._cooldown.get(b, 0) <= time.monotonic()] + ['gdi']
+
+    def _save_preference(self, backend):
+        if not self._preference or self.config.backend != 'auto':
+            return
+        path, key = self._preference
+        now, wall = time.monotonic(), time.time()
+        failed = {name: wall + (until - now) for name, until in self._cooldown.items() if until > now}
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(dict(key=key, backend=backend, time=wall, failed=failed)), encoding='utf-8')
+        except OSError:
+            logger.debug('无法保存采集偏好', exc_info=True)
+
+    def _remember(self):
+        if not self._preference or self.backend == 'gdi' or self._stable >= 90:
+            return
+        if self._source is not None and getattr(self._source, 'reused', False):
+            return
+        self._stable += 1
+        if self._stable == 90:
+            self._save_preference(self.backend)
+
+    def _over_budget(self, now, cost_ms):
+        if self.config.backend != 'auto' or self.backend not in ('wgc', 'dxgi', 'dxcam'):
+            return False
+        if not getattr(self._source, 'reused', False):
+            self._samples.append(cost_ms)
+        elapsed = now - self._window_start
+        if elapsed < 1:
+            return False
+        samples, self._samples, self._window_start = self._samples, [], now
+        if len(samples) < 10 * elapsed or now < self._performance_retry:
+            self._slow_windows = 0
+            return False
+        p95 = sorted(samples)[math.ceil(.95 * len(samples)) - 1]
+        slow = p95 > max(16, 1000 / self.config.fps) and len(samples) < .85 * self.config.fps * elapsed
+        self._slow_windows = self._slow_windows + 1 if slow else 0
+        if self._slow_windows < 3:
+            return False
+        self._performance_retry = now + 30
+        self._slow_windows = 0
+        if not any(b != self.backend and self._cooldown.get(b, 0) <= time.monotonic()
+                   for b in WINDOWS_CAPTURE_BACKENDS):
+            return False
+        self.switch_reason = f'{self.backend}: capture P95={p95:.2f}ms, new={len(samples) / elapsed:.1f}fps'
+        return True
 
     def reconfigure(self, width, height, fps):
         from dataclasses import replace
         previous = self.config
         previous_start = self._start
         self.config = replace(previous, width=width, height=height, fps=fps)
+        if self.backend == 'wgc':
+            self._source.set_gpu(self.gpu_enabled and (width, height) == self._target.region[2:])
+            return
         if self.backend in ('dxgi', 'gdi'):
-            # Both read the original output region; scaling happens in the encoder.
             return
         try:
             self.open()
@@ -63,26 +156,49 @@ class DesktopCapture:
         finally:
             self._start = previous_start
 
-    def open(self):
+    def open(self, expected=None, *, last_accelerated=None):
+        from .wgc_capture import CaptureDenied
         self.close()
+        self._stable = 0
         self._start = time.perf_counter()
         self.failures.clear()
         from .dxgi_capture import target_display
         self._target = target_display(self.config.clamped_region())
-        if self.config.backend == 'auto' and self._target is None:
+        if expected and self._target != expected:
+            raise CaptureDenied('目标显示器已改变')
+        if self.config.backend in ('auto', 'wgc') and self._target is None:
             raise CaptureError('无法唯一确定目标显示器或采集区域越界')
-        backends = (*WINDOWS_CAPTURE_BACKENDS, 'gdi') if self.config.backend == 'auto' else (self.config.backend,)
+        backends = self._candidates()
+        if last_accelerated:
+            if last_accelerated in backends:
+                backends.remove(last_accelerated)
+            backends.insert(-1, last_accelerated)
         for backend in backends:
+            if (self.config.backend == 'auto' and backend not in ('gdi', last_accelerated)
+                    and time.perf_counter() - self._start > 3):
+                self.failures.append(f'{backend}: 首帧总预算已用完')
+                continue
             try:
                 self._open_backend(backend)
+                self._samples.clear()
+                self._window_start, self._slow_windows = time.perf_counter(), 0
+                self._cooldown.pop(backend, None)
+                if self.failures or last_accelerated:
+                    self._save_preference(None)
+                self.first_ms = round((time.perf_counter() - self._start) * 1000, 2)
                 logger.info('屏幕采集就绪: 后端=%s 输出=%s 适配器=%s LUID=%s 先前尝试=%s',
                             self.backend, getattr(self._source, 'output_name', None),
                             getattr(self._source, 'adapter_name', None), getattr(self._source, 'adapter_luid', None),
                             self.failures)
                 return
+            except CaptureDenied:
+                self.close()
+                raise
             except Exception as exc:
                 self.close()
                 self.failures.append(f"{backend}: {exc}")
+                if self._preference and self.config.backend == 'auto' and backend != 'gdi':
+                    self._cooldown[backend] = time.monotonic() + 30
         logger.warning('桌面采集初始化失败 region=%s: %s', self.config.clamped_region(), self.failures)
         raise CaptureError(
             "桌面采集初始化失败",
@@ -96,7 +212,13 @@ class DesktopCapture:
             from .dxgi_capture import target_display
             if target_display(region) != self._target:
                 raise CaptureError('目标显示器已改变')
-        if backend == 'gdi':
+        if backend == 'wgc':
+            from .wgc_capture import WgcCapture
+            size = self.config.width, self.config.height
+            self._source = WgcCapture(region, self._target, self._draw_mouse,
+                                      self.gpu_enabled and size == self._target.region[2:])
+            self._last = self._source.open(timeout=max(.05, min(1., 3 - (time.perf_counter() - self._start))))
+        elif backend == 'gdi':
             from .gdi_capture import GdiCapture
             if self.config.backend != 'auto' or self._target is None:
                 raise CaptureError('无法唯一确定 GDI 目标显示器')
@@ -148,7 +270,9 @@ class DesktopCapture:
             from .dxgi_capture import target_display
             if self._target is None or target_display(self.config.clamped_region()) != self._target:
                 raise CaptureError('DXCam 目标显示器已改变')
+            self._source.reused = True
             return self._dxcam_frame.with_data(self._dxcam_frame.data)
+        self._source.reused = False
         pixels = self._source.get_latest_frame()
         region = self.config.clamped_region()
         if (pixels is None or pixels.ndim != 3 or pixels.shape[2] != 4 or not pixels.size
@@ -161,18 +285,26 @@ class DesktopCapture:
 
     def read(self):
         import av
+        from .wgc_capture import CaptureDenied
         self.dxgi_sample = None
         self.gdi_sample = None
+        self.wgc_sample = None
+        mode = self.cursor_mode
+        begin = time.perf_counter()
         try:
-            if self.backend == "d3d11":
-                if self._draw_mouse != (self.cursor_mode != "local"):
+            if self.backend in ('d3d11', 'wgc'):
+                if self._draw_mouse != (mode != "local"):
                     start = self._start
                     try:
-                        self.open()
+                        self.open(self._target)
                     finally:
                         self._start = start
                     return self.read()
-                frame = Frame.from_av(self._gpu.read(), native=True)
+                if self.backend == 'wgc':
+                    frame = self._source.read()
+                    self.wgc_sample = dict(self._source.timings)
+                else:
+                    frame = Frame.from_av(self._gpu.read(), native=True)
             elif self.backend == "dxcam":
                 frame = self._read_dxcam()
             elif self.backend == 'gdi':
@@ -183,15 +315,15 @@ class DesktopCapture:
                 self.dxgi_sample = (self._source.reused, self._source.wait_ms, self._source.copy_ms)
             else:
                 raise CaptureError("采集器未打开")
-            if self.backend in {"dxcam", "dxgi", "gdi"}:
+            if self.backend in {"dxcam", "dxgi", "gdi", "wgc"}:
                 from backend.media.video.cursor.capture import CursorCapture
                 from backend.media.video.cursor.overlay import CursorOverlay
                 if not hasattr(self, "cursor"):
                     self.cursor = CursorCapture()
-                self.cursor.include_image = self.cursor_mode != "local"
+                self.cursor.include_image = mode != "local" and self.backend != 'wgc'
                 state = self.cursor.read()
                 self.cursor_visible = state.visible
-                if not state.is_empty and self.cursor_mode != "local":
+                if not state.is_empty and mode != "local" and self.backend != 'wgc':
                     if (self.dxgi_sample and self.dxgi_sample[0] and self._last is not None
                             and state == self._last_cursor):
                         frame = self._last.with_data(self._last.data)
@@ -204,22 +336,38 @@ class DesktopCapture:
                     self._last_cursor = None
             if self.backend == 'gdi':
                 self.gdi_sample = dict(self._source.timings, gdi_cursor_ms=(time.perf_counter() - cursor_start) * 1000)
-            frame.pts = self.timebase.ticks(time.perf_counter() - self._start)
-            self.cursor_applied_mode = self.cursor_mode
+            now = time.perf_counter()
+            if self._over_budget(now, (now - begin) * 1000):
+                previous, start = self.backend, self._start
+                self._cooldown[previous] = time.monotonic() + 30
+                try:
+                    self.open(self._target, last_accelerated=previous)
+                finally:
+                    self._start = start
+                return self.read()
+            frame.pts = self.timebase.ticks(now - self._start)
+            self.cursor_applied_mode = mode
             self._last = frame
+            self._remember()
             return frame
-        except (OSError, av.FFmpegError, CaptureError):
+        except CaptureDenied:
+            self.close()
+            raise
+        except (OSError, av.FFmpegError, CaptureError) as exc:
             if self.backend == 'gdi' or time.monotonic() < self._retry_at:
                 self.close()
                 raise
             self._retry_at = time.monotonic() + 1
+            self.switch_reason = f'{self.backend}: {exc}'
+            self._cooldown[self.backend] = time.monotonic() + 30
+            self._save_preference(None)
             start, target = self._start, self._target
             try:
                 from .dxgi_capture import target_display
                 if target and target_display(self.config.clamped_region()) != target:
                     self.close()
                     raise CaptureError('目标显示器已改变')
-                self.open()
+                self.open(target)
             finally:
                 self._start = start
             return self.read()

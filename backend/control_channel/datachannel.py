@@ -211,6 +211,15 @@ class RtcControlChannel(ControlChannel):
     def _write(self, data):
         self._send("control", data)
 
+    def send_command(self, command):
+        super().send_command(command)
+        # An ordered SCTP stream may hold every retry behind a missing message.
+        # Only duplicate epoch-checked retries, never an ordinary focus change.
+        args = command.args
+        if (command.name == 'input_focus' and isinstance(args, dict) and type(args.get('epoch')) is int
+                and args.get('retry') is True and args.get('recover') is True and args.get('active') is True):
+            self._send('motion', protocol.encode_json(command))
+
     def send_event(self, event):
         event = self.order.prepare(event)
         label = ("motion" if event.event_type in (protocol.EventType.MOUSE_MOVE, protocol.EventType.GAMEPAD)

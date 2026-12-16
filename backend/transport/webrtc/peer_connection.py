@@ -406,6 +406,8 @@ class RtcSession:
             self.control.on_message(lambda event: self.service._on_remote_input(event, self.settings)
                                     if self.service._control is self.control and not self.service._stop.is_set() else None)
             capture = build_capture(self.config)
+            from backend.media.video.codec.d3d11_encoder import available
+            capture.gpu_enabled = available(self.config.encode)
             self.service._pipeline.capture = capture
             video = DesktopTrack(capture, self.fail, self.metrics)
             self.tracks.append(video)
@@ -495,6 +497,12 @@ class RtcSession:
                         fps=self._effective_fps, bitrate_kbps=self.config.encode.bitrate_kbps)
         track = next(t for t in self.tracks if t.kind == "video")
         capture_changed = any(picture[k] != previous[k] for k in ("width", "height", "fps"))
+        if getattr(getattr(track, 'capture', None), 'backend', None) == 'wgc':
+            from backend.media.video.codec.d3d11_encoder import available
+            previous['gpu_enabled'] = track.capture.gpu_enabled
+            gpu = available(replace(self.config.encode, encoder=selection['encoder']))
+            picture = dict(picture, gpu_enabled=gpu)
+            capture_changed |= gpu != previous['gpu_enabled']
         async with self._encode_ahead.ordered_update():
             try:
                 if capture_changed:
@@ -555,6 +563,7 @@ class RtcSession:
             self._resource_read = self.loop.run_in_executor(None, self._resources.sample)
         sample = QualitySample(
             timestamp=now, actual_fps=stats.fps, bitrate_kbps=stats.bitrate_kbps,
+            activity_fps=getattr(getattr(video, 'activity', None), 'fps', None),
             feedback_age=now - self._feedback_at if self._feedback_at is not None else None,
             loss_rate=feedback.fractionLost / 256 if feedback else 0,
             jitter_ms=feedback.jitter / 90 if feedback else 0,
@@ -676,8 +685,16 @@ class RtcSession:
                                    extra['effective_kbps'] != extra['requested_kbps']),
                           last_action=extra.get('adaptation_reason'),
                           capture_backend=getattr(capture, 'backend', None),
+                          activity_fps=extra.get('video_load', {}).get('activity_fps'),
+                          capture_first_ms=getattr(capture, 'first_ms', None),
+                          capture_failures=list(getattr(capture, 'failures', ())),
+                          capture_switch=getattr(capture, 'switch_reason', None),
+                          capture_output=getattr(getattr(capture, '_source', None), 'output_name', None),
+                          capture_luid=getattr(getattr(capture, '_source', None), 'adapter_luid', None),
                           capture_adapter=getattr(getattr(capture, '_source', None), 'adapter_name', None),
                           encoder=self.encoder.name, encoder_target_bps=self.encoder.target_bitrate,
+                          frame_route=getattr(self.encoder, 'frame_route', 'cpu'),
+                          texture_error=getattr(self.encoder, 'texture_error', None),
                           encoder_context_bps=self.encoder.applied_bps,
                           payload_kbps=round(window['counts']['payload_bytes'] * 8 / interval / 1000, 2))
         extra['video_window'] = window

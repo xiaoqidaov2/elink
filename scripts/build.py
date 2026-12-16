@@ -28,6 +28,40 @@ def _venv_python() -> str:
     return sys.executable
 
 
+def build_d3d11(directory: Path) -> Path:
+    import hashlib
+    import urllib.request
+    directory = directory.resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    header = directory / 'nvEncodeAPI.h'
+    digest = 'dbdaa8bcbc2b9325bd24bc68b36170a8432411518040e8d4c8421608cf217425'
+    if not header.exists():
+        url = 'https://raw.githubusercontent.com/FFmpeg/nv-codec-headers/n12.1.14.0/include/ffnvcodec/nvEncodeAPI.h'
+        with urllib.request.urlopen(url, timeout=30) as response:
+            data = response.read()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise RuntimeError('Invalid NVENC SDK download')
+        header.write_bytes(data)
+    if hashlib.sha256(header.read_bytes()).hexdigest() != digest:
+        raise RuntimeError('Unexpected nvEncodeAPI.h checksum')
+    finder = Path(os.environ['ProgramFiles(x86)']) / 'Microsoft Visual Studio/Installer/vswhere.exe'
+    tools = subprocess.check_output([str(finder), '-latest', '-products', '*', '-requires',
+                                     'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property',
+                                     'installationPath', '-utf8'], encoding='utf-8').strip()
+    env = Path(tools) / 'VC/Auxiliary/Build/vcvars64.bat'
+    source = ROOT / 'backend/media/video/codec/d3d11_encoder.cpp'
+    dll = directory / 'elink_d3d11.dll'
+    # Import the MSVC environment into this build only.
+    variables = subprocess.check_output(f'call "{env}" >nul && set', shell=True, encoding='mbcs', errors='replace')
+    build_env = dict(line.split('=', 1) for line in variables.splitlines() if '=' in line and not line.startswith('='))
+    compiler = shutil.which('cl.exe', path=next(v for k, v in build_env.items() if k.lower() == 'path'))
+    if not compiler:
+        raise RuntimeError('MSVC x64 not found')
+    subprocess.run([compiler, '/nologo', '/O2', '/MT', '/EHsc', '/std:c++17', '/LD', '/I.', str(source),
+                    '/link', '/OUT:' + dll.name], cwd=directory, env=build_env, check=True)
+    return dll
+
+
 def build(dist_dir: Path | None = None, *, clean: bool = True, console: bool = False) -> Path:
     dist = (ROOT / (dist_dir or "dist")).resolve()
     output = dist / APP_NAME
@@ -99,6 +133,9 @@ def build(dist_dir: Path | None = None, *, clean: bool = True, console: bool = F
     ]
     if clean:
         args.insert(3, "--clean")
+    if os.name == 'nt':
+        dll = build_d3d11(dist / 'build' / 'd3d11')
+        args[3:3] = ['--add-binary', f'{dll}{os.pathsep}backend/media/video/codec']
     args.insert(3, "--console" if console else "--windowed")
 
     print("PyInstaller:", " ".join(args))

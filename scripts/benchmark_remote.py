@@ -6,6 +6,7 @@ import json
 import math
 import multiprocessing as mp
 import socket
+import sys
 import threading
 import time
 from contextlib import ExitStack
@@ -189,7 +190,57 @@ def _pressure_ok(events, duration):
                 and unloaded['mb'] > 0 and loaded['at'] < unloaded['at'] <= duration - 35)
 
 
-def paired(role, port, scenarios, seconds, pressure, synthetic, output, display):
+def _show_frame_marker():
+    from PySide6.QtCore import Qt, QTimer
+    from PySide6.QtWidgets import QWidget
+
+    class Marker(QWidget):
+        sequence = 0
+
+        def paintEvent(self, event):
+            self.sequence = (self.sequence + 1) & 0xffff
+            painter = QPainter(self)
+            painter.scale(1 / self.devicePixelRatioF(), 1 / self.devicePixelRatioF())
+            word = 0xa5 | (self.sequence << 8) | ((self.sequence ^ 0xffff) << 24)
+            for i in range(40):
+                painter.fillRect(i * 16, 0, 16, 32, QColor('white' if word & (1 << i) else 'black'))
+            painter.end()
+
+    marker = Marker()
+    marker.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint |
+                          Qt.WindowDoesNotAcceptFocus | Qt.WindowTransparentForInput)
+    marker.setAttribute(Qt.WA_ShowWithoutActivating)
+    screen = QApplication.primaryScreen()
+    ratio = screen.devicePixelRatio()
+    marker.setGeometry(screen.geometry().x(), screen.geometry().y() + round(400 / ratio),
+                       math.ceil(640 / ratio), math.ceil(32 / ratio))
+    marker.show()
+    timer = QTimer(marker)
+    timer.setTimerType(Qt.PreciseTimer)
+    timer.timeout.connect(marker.update)
+    timer.start(5)
+    return marker
+
+
+def _frame_sequence(frame):
+    # Read only 40 luma samples from the presented frame. Reject obscured markers.
+    if frame.width != 1920 or frame.height != 1080 or frame.pixel_format.value not in ('bgra', 'nv12', 'yuv420p'):
+        return None
+    step = 4 if frame.pixel_format.value == 'bgra' else 1
+    offset = 416 * frame.linesize + 8 * step
+    word = 0
+    for i in range(40):
+        pixel = frame.data[offset + i * 16 * step]
+        if 70 < pixel < 180:
+            return None
+        word |= (pixel >= 180) << i
+    sequence = (word >> 8) & 0xffff
+    if word & 255 == 0xa5 and sequence ^ (word >> 24) == 0xffff:
+        return sequence
+
+
+def paired(role, port, scenarios, seconds, pressure, synthetic, output, display, capture_backend='auto',
+           frame_marker=False, frame_route='auto'):
     """One loopback signalling endpoint per machine, joined by local port forwarding."""
     from types import SimpleNamespace
     from PySide6.QtCore import QEvent, QPointF, Qt
@@ -212,6 +263,15 @@ def paired(role, port, scenarios, seconds, pressure, synthetic, output, display)
     case_id = 0
     peer_done = threading.Event()
     worker = None
+    distinct, numbers = [], set()
+
+    def presented():
+        frames.append(clock())
+        if frame_marker:
+            number = _frame_sequence(view._drawn_frame)
+            if number is not None and number not in numbers:
+                numbers.add(number)
+                distinct.append(frames[-1])
 
     def finish_worker():
         nonlocal worker
@@ -295,12 +355,21 @@ def paired(role, port, scenarios, seconds, pressure, synthetic, output, display)
         return service.send_input(event)
 
     service = Recorder()
-    connection = DesktopConnection(service, 'bench-' + role, HostSettings())
+    settings = HostSettings(capture_backend='auto' if capture_backend == 'gdi' else capture_backend)
+    connection = DesktopConnection(service, 'bench-' + role, settings)
     connection.error.connect(fail)
     service.log.connect(lambda text, level: log('message', text=text, level=level))
     view = None
     with output.open('w', encoding='utf-8', buffering=1) as report, ExitStack() as stack:
         if host:
+            if frame_route == 'readback':
+                stack.enter_context(patch('backend.media.video.codec.d3d11_encoder.available', return_value=False))
+            if frame_marker:
+                marker = _show_frame_marker()
+                stack.callback(marker.close)
+            if capture_backend == 'gdi' and not synthetic:
+                from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
+                stack.enter_context(patch.object(DesktopCapture, '_candidates', return_value=['gdi']))
             if synthetic:
                 patterns = [desktop_pattern(1920, 1080, i) for i in range(12)]
 
@@ -329,7 +398,7 @@ def paired(role, port, scenarios, seconds, pressure, synthetic, output, display)
                 stack.enter_context(patch('backend.bootstrap.build_capture', Pattern))
             if not connection.server.listen(QHostAddress.SpecialAddress.LocalHost, port):
                 raise RuntimeError(connection.server.errorString())
-            log('listen', port=port, synthetic=synthetic)
+            log('listen', port=port, synthetic=synthetic, capture_backend=capture_backend, frame_route=frame_route)
         else:
             if app.platformName() == 'windows':
                 from backend.input_capture.windows.send_input_hook import SendInputHookCapture
@@ -342,7 +411,7 @@ def paired(role, port, scenarios, seconds, pressure, synthetic, output, display)
             view.bind_input(move, service.set_input_focus)
             service.frame_ready.connect(view.set_frame)
             view.presented.connect(service.frame_presented)
-            view.presented.connect(lambda: frames.append(clock()))
+            view.presented.connect(presented)
             service.cursor_changed.connect(view.set_cursor_state)
             window = SimpleNamespace(service=service, _stream_window=SimpleNamespace(preview=view))
             service.input_recovery.connect(lambda c, m: MainWindow._on_input_recovery(window, c, m),
@@ -365,10 +434,11 @@ def paired(role, port, scenarios, seconds, pressure, synthetic, output, display)
             connection.server.close()
             log('active', picture=connection._picture, selection=connection._selection, sink='recorder')
             for case_id, current in enumerate(scenarios, 1):
-                for series in (generated, received, applied, replies, ack_times, frames):
+                for series in (generated, received, applied, replies, ack_times, frames, distinct, numbers):
                     series.clear()
                 paused = False
                 events = []
+                routes = set()
                 start = clock()
                 offsets = [0, 0, 0]
                 log('start', pressure=pressure, seconds=seconds)
@@ -405,6 +475,9 @@ def paired(role, port, scenarios, seconds, pressure, synthetic, output, display)
                         last = now
                         stats = service.stats
                         extra = stats.extra
+                        video = extra.get('video_window') or {}
+                        if host and video.get('frame_route'):
+                            routes.add(video['frame_route'])
                         acks = replies[offsets[2]:]
                         log('sample', fps=stats.fps, kbps=stats.bitrate_kbps, video=extra.get('video_window'),
                             load=extra.get('video_load'), hold=extra.get('adaptation_hold'),
@@ -413,6 +486,7 @@ def paired(role, port, scenarios, seconds, pressure, synthetic, output, display)
                             extra.get('input_recovery'),
                             channel=extra.get('input_channel'), generated=len(generated), received=len(received),
                             applied=len(applied), replies=len(replies), frames=len(frames),
+                            distinct=len(distinct) if view and frame_marker else None,
                             move_gap_ms=sample_gap(applied, offsets[0], now) if host else None,
                             frame_gap_ms=sample_gap(frames, offsets[1], now) if view else None,
                             ack_p95_ms=_p95(acks),
@@ -422,10 +496,21 @@ def paired(role, port, scenarios, seconds, pressure, synthetic, output, display)
                 end = clock()
                 finish_worker()
                 issues = []
+                if view and frame_marker:
+                    gap = _worst_gap(distinct, start, end)
+                    rate = len(distinct) / (end - start)
+                    log('marker', distinct=len(distinct), fps=round(rate, 2), gap_ms=round(gap, 2))
+                    if not distinct or gap >= 1000:
+                        issues.append('marker_stalled')
                 move_gap = _worst_gap(applied, start, end) if host else None
                 frame_gap = _worst_gap(frames, start, end) if view else None
                 ack_gap = _worst_gap(ack_times, start, end) if view else None
                 if host:
+                    texture_routes = {'d3d11-nvenc', 'd3d11-nv12-nvenc'}
+                    if frame_route == 'texture' and (not routes or not routes <= texture_routes):
+                        issues.append('texture_route_not_verified')
+                    if frame_route == 'readback' and (not routes or routes & texture_routes):
+                        issues.append('readback_route_not_verified')
                     if not applied or move_gap >= 1000:
                         issues.append('input_stalled')
                     if pressure and not _pressure_ok(events, end - start):
@@ -760,6 +845,10 @@ def desktop_pattern(width, height, phase):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--paired', choices=('host', 'viewer'), help='Paired 1080p120, 10 Mbps via loopback signalling')
+    parser.add_argument('--capture-backend', choices=('auto', 'wgc', 'dxgi', 'd3d11', 'dxcam', 'gdi'), default='auto')
+    parser.add_argument('--frame-marker', action='store_true', help='Show/count distinct 1080p desktop markers on paired endpoints')
+    parser.add_argument('--frame-route', choices=('auto', 'readback', 'texture'), default='auto',
+                        help='Disable texture input or require verified GPU delivery on the paired host')
     parser.add_argument('--port', type=int, default=24465)
     parser.add_argument('--scenario', action='append', choices=('motion', 'border', 'pause', 'combined'))
     parser.add_argument('--pressure', action='store_true', help='Bounded Windows host memory load')
@@ -784,13 +873,20 @@ def main():
     args = vars(parser.parse_args())
     role, port = args.pop('paired'), args.pop('port')
     scenarios, pressure = args.pop('scenario'), args.pop('pressure')
+    capture_backend = args.pop('capture_backend')
+    frame_marker = args.pop('frame_marker')
+    frame_route = args.pop('frame_route')
+    if frame_marker and (not role or args['synthetic'] or args['seconds'] > 300):
+        parser.error('--frame-marker requires a real paired desktop and at most 300 seconds')
+    if (capture_backend != 'auto' or frame_route != 'auto') and (role != 'host' or args['synthetic'] or sys.platform != 'win32'):
+        parser.error('capture and encoding overrides require a real Windows paired host')
     if role:
         if not 1024 <= port <= 65535 or not 0 < args['seconds'] <= 600:
             parser.error('invalid benchmark port or duration')
         if pressure and (role != 'host' or args['seconds'] < 90 or not hasattr(ctypes, 'windll')):
             parser.error('pressure requires a Windows host and at least 90 seconds')
         return int(not paired(role, port, scenarios or ['combined'], args['seconds'], pressure,
-                              args['synthetic'], args['output'], args['display']))
+                              args['synthetic'], args['output'], args['display'], capture_backend, frame_marker, frame_route))
     if pressure or scenarios:
         parser.error('use --paired for pressure or input scenarios')
     output = args.pop("output")

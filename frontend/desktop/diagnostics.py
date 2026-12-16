@@ -331,8 +331,14 @@ def _runtime_imports() -> dict:
     if os.name == "nt":
         # comtypes requires STA; soundcard can reuse an existing COM apartment.
         libraries.insert(0, "dxcam")
+        libraries.extend(('backend.media.video.capture.windows.wgc_capture',
+                          'backend.media.video.codec.d3d11_encoder'))
     for library in libraries:
         importlib.import_module(library)
+    if os.name == 'nt' and getattr(sys, 'frozen', False):
+        from backend.media.video.codec.d3d11_encoder import load_bridge
+        load_bridge()
+        libraries.append('elink_d3d11.dll')
     return dict.fromkeys(libraries, "ok")
 
 

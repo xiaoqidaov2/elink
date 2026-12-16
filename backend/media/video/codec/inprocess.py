@@ -10,7 +10,7 @@ import av
 
 from backend.config.schema import VideoEncodeConfig
 from backend.errors.codec import CodecOpenError, DecodeError
-from backend.media.frame import Frame
+from backend.media.frame import Frame, FrameDomain
 from backend.media.timebase import Timebase
 from .base import BaseDecoder, BaseEncoder
 
@@ -127,6 +127,12 @@ class InprocessEncoder(BaseEncoder):
         self._reformatter = av.video.reformatter.VideoReformatter()
         self.convert_ms = self.codec_ms = None
         self.applied_bps = None
+        self._texture = None
+        self.texture_error = None
+        self.frame_route = 'cpu'
+        self._texture_window = None
+        self._texture_bytes = 0
+        self._texture_load = deque(maxlen=2)
         self._updates = queue.Queue(maxsize=1)
 
     def request_update(self, stream, config):
@@ -206,6 +212,59 @@ class InprocessEncoder(BaseEncoder):
         except Exception as exc:
             raise CodecOpenError(f"无法打开 {self.name}", detail=str(exc)) from exc
 
+    def _close_texture(self):
+        if self._texture is not None:
+            self._texture.close()
+            self._texture = None
+            self.force_keyframe = True
+
+    def _encode_texture(self, frame):
+        with frame.owner.lock:
+            if frame.owner.retired:
+                return []
+            return self._submit_texture(frame)
+
+    def _submit_texture(self, frame):
+        from .d3d11_encoder import TextureEncoder
+        start = time.perf_counter()
+        budget = self.config.bitrate_kbps * 1000
+        rate = min(budget, self.target_bitrate)
+        # Sparse desktop traffic is application-limited. Don't reset NVENC to
+        # the REMB floor unless the source is actually producing that much data.
+        if self._texture_window is None:
+            self._texture_window = start
+        elif start - self._texture_window >= 1:
+            self._texture_load.append(self._texture_bytes * 8 / (start - self._texture_window))
+            self._texture_window, self._texture_bytes = start, 0
+        if len(self._texture_load) < 2 or min(self._texture_load) < rate * .75:
+            rate = min(budget, max(rate, self._texture.bitrate if self._texture else budget))
+        if frame.owner.failed.is_set():
+            return []
+        try:
+            if self.name != 'h264_nvenc' or (frame.width, frame.height) != (self.stream.width, self.stream.height):
+                raise OSError('Texture requires same-size H.264 NVENC')
+            if self._texture and (self._texture.generation is not frame.owner.failed or
+                    (abs(self._texture.bitrate - rate) >= self._texture.bitrate * .2 and
+                     start - self._last_refresh >= 3)):
+                self._close_texture()
+            if self._texture is None:
+                self._texture = TextureEncoder(frame, self.stream, rate,
+                                               0 if self.config.on_demand_keyframes else self.config.gop)
+                self._last_refresh = start
+            packets = self._texture.encode(frame, self.force_keyframe)
+            self._texture_bytes += sum(p.size for p in packets)
+            self.applied_bps = self._texture.bitrate
+            self.frame_route = 'd3d11-nv12-nvenc' if self._texture.converted else 'd3d11-nvenc'
+            self.force_keyframe = False
+            self.convert_ms, self.codec_ms = 0., (time.perf_counter() - start) * 1000
+            return packets
+        except (OSError, AttributeError) as exc:
+            self._close_texture()
+            self.texture_error = str(exc)
+            frame.owner.failed.set()
+            self.force_keyframe = True
+            return []
+
     def encode(self, frame):
         try:
             stream, config, future = self._updates.get_nowait()
@@ -229,6 +288,10 @@ class InprocessEncoder(BaseEncoder):
                 else:
                     self.close()
                     self._context = replacement._context
+                    self._texture, replacement._texture = replacement._texture, None
+                    self._texture_window, self._texture_bytes = None, 0
+                    self._texture_load.clear()
+                    self.frame_route = replacement.frame_route
                     self._amf_adapter, self._delegate = replacement._amf_adapter, replacement._delegate
                     self.config, self.stream, self.name = config, stream, config.encoder
                     self.target_bitrate = config.bitrate_kbps * 1000
@@ -239,6 +302,10 @@ class InprocessEncoder(BaseEncoder):
                     self._opened = True
                     future.set_result(None)
                     return packets
+        if frame.domain == FrameDomain.D3D11:
+            return self._encode_texture(frame)
+        self._close_texture()
+        self.frame_route = 'readback-hardware' if self.name.endswith(('_nvenc', '_amf', '_qsv')) else 'cpu'
         if self._delegate is not None:
             self._delegate.force_keyframe = self.force_keyframe
             self._delegate.target_bitrate = self.target_bitrate
@@ -293,6 +360,7 @@ class InprocessEncoder(BaseEncoder):
                 if self._context is not None and self._context.is_open else [])
 
     def close(self):
+        self._close_texture()
         if self._delegate is not None:
             self._delegate.close()
         self._context = None
