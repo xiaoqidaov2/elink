@@ -1,7 +1,8 @@
-name: Windows Release
+name: Desktop Release
 
 on:
   push:
+    branches: [main]
     tags: ['v*']
   workflow_dispatch:
 
@@ -9,14 +10,14 @@ env:
   PYTHONIOENCODING: utf-8
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: windows-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  release:
+  windows:
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
@@ -37,10 +38,7 @@ jobs:
           $binary = Get-ChildItem 'C:\ProgramData\chocolatey\lib\ffmpeg' -Filter ffmpeg.exe -Recurse | Where-Object Length -gt 1MB | Select-Object -First 1
           if (-not $binary) { throw 'Actual ffmpeg distribution not found' }
           "ELINK_FFMPEG_DIR=$($binary.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-      - name: Verify tag matches application version
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          python -c "import os; from frontend.desktop import __version__; tag=os.environ['GITHUB_REF_NAME']; assert tag == f'v{__version__}', f'tag {tag} != v{__version__}'"
+      - run: python -m scripts.release check
       - name: Install package and build dependencies
         run: python -m pip install -e ".[dev]"
       - name: Build portable ZIP and verified installer
@@ -67,28 +65,77 @@ jobs:
           if (Test-Path out/package.err) { Get-Content out/package.err -Tail 200 }
           if (Test-Path dist/Elink/self-test.json) { Get-Content dist/Elink/self-test.json }
       - name: Show package summary
-        run: Get-Content dist/package-summary.json
+        run: |
+          Get-Content dist/package-summary.json
+          "VERSION=$(python main.py --version)" >> $env:GITHUB_ENV
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: elink-windows-x64
           path: |
-            dist/*/Elink-*-windows-x64.zip
-            dist/*/Elink-*-windows-x64-setup.exe
-            dist/*/SHA256SUMS.txt
-            dist/*/verification.json
+            dist/${{ env.VERSION }}/Elink-*-windows-x64.zip
+            dist/${{ env.VERSION }}/Elink-*-windows-x64-setup.exe
+            dist/${{ env.VERSION }}/SHA256SUMS.txt
+            dist/${{ env.VERSION }}/verification.json
           if-no-files-found: error
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          name: Elink ${{ github.ref_name }}
-          draft: false
-          prerelease: false
-          generate_release_notes: true
-          files: |
-            dist/*/Elink-*-windows-x64.zip
-            dist/*/Elink-*-windows-x64-setup.exe
-            dist/*/SHA256SUMS.txt
-            dist/*/verification.json
-          body_path: releases/${{ github.ref_name }}.md
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m scripts.release check
+      - name: Install desktop runtime and packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg xvfb xauth desktop-file-utils libgl1 libegl1 libgl1-mesa-dri libportaudio2 libpulse0 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-image0 libxcb-render-util0 libxcb-xinerama0 libxcb-randr0 libxcb-shape0 libxcb-xkb1 libx11-xcb1 libwayland-client0
+          python -m pip install -e '.[dev]'
+      - name: Regression and relocated Linux package tests
+        run: xvfb-run -a python -m scripts.package_linux --dist-dir dist
+      - name: Install, run and remove Debian package
+        run: |
+          sudo apt-get install -y ./dist/*/Elink-*-linux-amd64.deb
+          desktop-file-validate /usr/share/applications/elink.desktop
+          test -f /usr/share/icons/hicolor/scalable/apps/elink.svg
+          xvfb-run -a python -c "from scripts.package_linux import self_test, Path; print(self_test(Path('/opt/elink/Elink')))"
+          sudo apt-get remove -y elink
+          test ! -e /opt/elink/Elink
+          test ! -e /usr/share/applications/elink.desktop
+          echo "VERSION=$(python main.py --version)" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: elink-linux-x64
+          path: |
+            dist/${{ env.VERSION }}/Elink-*-linux-x64.tar.gz
+            dist/${{ env.VERSION }}/Elink-*-linux-amd64.deb
+            dist/${{ env.VERSION }}/SHA256SUMS.txt
+            dist/${{ env.VERSION }}/verification.json
+          if-no-files-found: error
+
+  release:
+    needs: [windows, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: elink-*-x64
+          path: out/artifacts
+      - name: Verify both platforms and assemble manifest
+        run: python -m scripts.release assemble
+      - name: Publish verified desktop packages once
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Elink $GITHUB_REF_NAME" \
+            --notes-file "releases/$GITHUB_REF_NAME.md" dist/*/*

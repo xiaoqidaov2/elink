@@ -1,62 +1,117 @@
-"""Linux 打包：PyInstaller 构建 → ``.tar.gz`` + 桌面项。
-
-Linux 上不做「安装器」，而是给一个可解压即用的目录 + ``.desktop`` 文件，
-用户自己放到 ``~/.local/opt`` 或 ``/opt``；这比维护 deb/rpm/AppImage 三套
-打包脚本便宜得多，也不会因为发行版差异而碎。
-"""
-
-from __future__ import annotations
+"""Build and verify Linux x86_64 viewer archives and Debian packages."""
 
 import argparse
+import hashlib
+import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-APP_NAME = "Elink"
+from frontend.desktop import __version__
+from scripts.build import ROOT
+
+CONFIG = ROOT / 'packaging/linux'
 
 
-def package(dist_dir: Path | None = None, *, run_tests: bool = True) -> Path:
-    if not sys.platform.startswith("linux"):
-        print("提示：当前不在 Linux 上，产出的包只在本机可用作验证。")
+def self_test(executable: Path) -> dict:
+    with tempfile.TemporaryDirectory(prefix='elink-test-') as data:
+        report = Path(data) / 'self-test.json'
+        env = dict(os.environ, ELINK_DATA_DIR=data)
+        env.pop('PYTHONPATH', None)
+        result = subprocess.run([str(executable.resolve()), '--self-test', str(report)],
+                                env=env, cwd=data, timeout=180)
+        r = json.loads(report.read_text(encoding='utf-8')) if report.exists() else {}
+        if (result.returncode or not r.get('ok') or not r.get('frozen') or r['version'] != __version__
+                or r['desktop_roles'] != ['viewer'] or r['registry']['module_import'] != 'ok'
+                or r['ui']['pages'] < 4 or r['media']['decoded_frames'] < 1
+                or not r['ffmpeg']['has_libx264']):
+            raise RuntimeError(f"Linux self-test failed ({result.returncode}): {r.get('error', r)}")
+        return dict(ok=True, frozen=True, exit_code=0, backend_import='ok', roles=r['desktop_roles'],
+                    ui_pages=r['ui']['pages'], decoded_frames=r['media']['decoded_frames'],
+                    ffmpeg=r['ffmpeg']['version'], qt_platform=r['qt_platform'])
 
-    from frontend.desktop import __version__
 
-    dist = (ROOT / (dist_dir or "dist")).resolve()
+def make_deb(folder: Path, target: Path, root: Path) -> None:
+    control = root / 'DEBIAN/control'
+    desktop = root / 'usr/share/applications/elink.desktop'
+    icon = root / 'usr/share/icons/hicolor/scalable/apps/elink.svg'
+    for path in (control, desktop, icon):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    control.write_text(f'''Package: elink
+Version: {__version__}
+Architecture: amd64
+Maintainer: Elink <yuyuyu501@users.noreply.github.com>
+Section: net
+Priority: optional
+Depends: libc6 (>= {platform.libc_ver()[1]}), ffmpeg, libgl1, libegl1, libxkbcommon-x11-0, libxcb-cursor0, libxcb-icccm4, libxcb-keysyms1, libxcb-image0, libxcb-render-util0, libxcb-xinerama0, libxcb-randr0, libxcb-shape0, libxcb-xkb1, libx11-xcb1, libwayland-client0, libpulse0, libportaudio2, libfontconfig1, libdbus-1-3
+Description: Elink desktop viewer for Windows hosts
+''', encoding='utf-8')
+    desktop.write_text((CONFIG / 'elink.desktop').read_text(encoding='utf-8').replace(
+        '@VERSION@', __version__), encoding='utf-8')
+    subprocess.run(['desktop-file-validate', str(desktop)], check=True)
+    shutil.copy2(CONFIG / 'elink.svg', icon)
+    shutil.copytree(folder, root / 'opt/elink', symlinks=True)
+    subprocess.run(['dpkg-deb', '--root-owner-group', '-Zgzip', '--build', str(root), str(target)],
+                   check=True)
 
-    if run_tests:
-        subprocess.run([sys.executable, "-m", "scripts.check"], cwd=ROOT, check=True)
 
+def package(dist_dir: Path | None = None, *, run_tests=True, portable_only=False) -> dict:
+    if sys.platform != 'linux' or platform.machine() != 'x86_64':
+        raise RuntimeError('Linux x86_64 required')
+    for tool in (['ffmpeg'] if portable_only else ['ffmpeg', 'dpkg-deb', 'desktop-file-validate']):
+        if not shutil.which(tool):
+            raise RuntimeError(f'Missing tool: {tool}')
     from scripts.build import build
 
-    executable = build(dist)
-    output = executable.parent
+    dist = (ROOT / (dist_dir or 'dist')).resolve()
+    if run_tests:
+        subprocess.run([sys.executable, '-m', 'scripts.check'], cwd=ROOT, check=True)
+    folder = build(dist).parent
+    out = dist / __version__
+    out.mkdir(exist_ok=True)
+    archive = out / f'Elink-{__version__}-linux-x64.tar.gz'
+    deb = out / f'Elink-{__version__}-linux-amd64.deb'
+    with tarfile.open(archive, 'w:gz', compresslevel=6) as tar:
+        tar.add(folder, arcname='Elink')
+    assets = {'tar': archive}
+    report = dict(app='Elink', version=__version__, platform='linux-x64',
+                  built_at=datetime.now(timezone.utc).isoformat(), commit=os.getenv('GITHUB_SHA'),
+                  run_id=os.getenv('GITHUB_RUN_ID'), run_attempt=os.getenv('GITHUB_RUN_ATTEMPT'))
+    with tempfile.TemporaryDirectory(dir=dist / 'build') as tmp:
+        work = Path(tmp)
+        with tarfile.open(archive) as tar:
+            tar.extractall(work / 'portable', filter='data')
+        report['self_test'] = self_test(work / 'portable/Elink/Elink')
+        if not portable_only:
+            make_deb(folder, deb, work / 'root')
+            subprocess.run(['dpkg-deb', '-x', str(deb), str(work / 'deb')], check=True)
+            report['deb_test'] = self_test(work / 'deb/opt/elink/Elink')
+            assets['deb'] = deb
+    hashes = {}
+    for key, path in assets.items():
+        with path.open('rb') as file:
+            digest = hashlib.file_digest(file, 'sha256').hexdigest()
+        hashes[path.name] = digest
+        report[key] = dict(name=path.name, sha256=digest, size=path.stat().st_size)
+    (out / 'SHA256SUMS.txt').write_text(''.join(f'{h}  {n}\n' for n, h in hashes.items()), encoding='ascii')
+    (out / 'verification.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+    summary = dict(report, hashes=hashes, package_dir=str(out))
+    for directory in (out, dist):
+        (directory / 'package-summary.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
+    print(json.dumps(summary, indent=2))
+    return summary
 
-    desktop = output / "elink.desktop"
-    template = (ROOT / "packaging" / "linux" / "elink.desktop").read_text(encoding="utf-8")
-    desktop.write_text(
-        template.replace("@EXEC@", str(output / APP_NAME)).replace("@VERSION@", __version__),
-        encoding="utf-8",
-    )
-    desktop.chmod(0o755)
 
-    icon = ROOT / "packaging" / "linux" / "elink.svg"
-    if icon.is_file():
-        shutil.copy2(icon, output / "elink.svg")
-
-    archive = dist / f"elink-{__version__}-linux-{os.uname().machine}.tar.gz"
-    with tarfile.open(archive, "w:gz") as tar:
-        tar.add(output, arcname=APP_NAME)
-    print(f"发布包: {archive}")
-    return archive
-
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dist-dir", type=Path, default=None)
-    parser.add_argument("--skip-tests", action="store_true")
+    parser.add_argument('--dist-dir', type=Path)
+    parser.add_argument('--skip-tests', action='store_true')
+    parser.add_argument('--portable-only', action='store_true')
     options = parser.parse_args()
-    package(options.dist_dir, run_tests=not options.skip_tests)
+    package(options.dist_dir, run_tests=not options.skip_tests, portable_only=options.portable_only)

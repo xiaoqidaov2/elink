@@ -158,6 +158,8 @@ def package(dist_dir: Path | None = None, *, installer: bool = True, run_tests: 
 
     executable = __import__("scripts.build", fromlist=["build"]).build(dist)
     report = run_self_test(executable)
+    if report.get('version') != __version__ or report.get('registry', {}).get('module_import') != 'ok':
+        raise RuntimeError('Frozen Windows version or backend mismatch')
 
     out_dir = dist / __version__
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -174,6 +176,10 @@ def package(dist_dir: Path | None = None, *, installer: bool = True, run_tests: 
     )
     verification = {
         "app": APP_NAME,
+        "platform": "windows-x64",
+        "commit": os.getenv('GITHUB_SHA'),
+        "run_id": os.getenv('GITHUB_RUN_ID'),
+        "run_attempt": os.getenv('GITHUB_RUN_ATTEMPT'),
         "version": __version__,
         "built_at": built_at.isoformat(),
         "format": "portable-folder" if setup is None else "portable-folder+inno-setup",

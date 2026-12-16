@@ -73,6 +73,8 @@ class UpdateTests(unittest.TestCase):
 
     def test_installed_application_selects_verified_installer(self):
         entry = self.release()
+        for suffix in ('linux-x64.tar.gz', 'linux-amd64.deb'):
+            entry['assets'].append(dict(name=f'Elink-9.0.0-{suffix}', size=500))
         with self.assertRaisesRegex(ValueError, 'setup.exe'):
             updates.select_release([entry], scope='currentuser')
         content = b'installer'
@@ -93,7 +95,8 @@ class UpdateTests(unittest.TestCase):
                 updates.sys, "frozen", True, create=True), patch.object(
                     updates.sys, "executable", str(root / "Elink.exe")):
                 self.assertEqual(updates.installation_dir(), root)
-            checksum = hashlib.sha256(content).hexdigest() + '  ' + name
+            checksum = (hashlib.sha256(content).hexdigest() + '  ' + name + '\n'
+                        + '0' * 64 + '  Elink-9.0.0-linux-amd64.deb\n')
             with patch.object(updates, 'data_dir', return_value=root / 'data'), patch.object(
                 updates, 'read_small', return_value=checksum.encode()), patch.object(
                     updates, 'response_for', return_value=io.BytesIO(content)):
@@ -223,14 +226,13 @@ class Stub {
                         parent.wait(timeout=5)
                         log = workspace / "update.log"
                         expected = "Previous application restored" if fail else "Update successful"
+                        # PowerShell may still hold update.log exclusively until the helper exits.
+                        self.assertEqual(helper.wait(timeout=15), int(fail))
+                        self.assertIn(expected, log.read_text(encoding="utf-8-sig"))
                         deadline = time.monotonic() + 15
-                        while time.monotonic() < deadline:
-                            text = log.read_text(encoding="utf-8-sig") if log.exists() else ""
-                            if expected in text and (target / "pid.txt").exists():
-                                break
+                        while not (target / "pid.txt").exists() and time.monotonic() < deadline:
                             time.sleep(.05)
-                        self.assertIn(expected, text)
-                        helper.wait(timeout=5)
+                        self.assertTrue((target / "pid.txt").exists())
                         self.assertEqual((target / "original").exists(), fail)
                         if not fail:
                             self.assertTrue((workspace / "app-ready").is_file())

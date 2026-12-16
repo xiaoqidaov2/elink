@@ -182,9 +182,20 @@ class PackagingTests(unittest.TestCase):
         for index, flag in enumerate(args):
             if flag == "--hidden-import":
                 self.assertFalse(args[index + 1].startswith("--"))
-        for library in ("aiortc", "aioice", "pylibsrtp", "soundcard", "sounddevice", "dxcam"):
+        self.assertEqual('dxcam' in args, sys.platform == 'win32')
+        self.assertEqual('--icon' in args, sys.platform == 'win32')
+        for library in ("aiortc", "aioice", "pylibsrtp", "soundcard", "sounddevice"):
             self.assertIn(library, args)
         self.assertEqual(args[args.index("--collect-all") + 1], "av")
+
+    def test_linux_package_rejects_wrong_host_before_build(self):
+        from scripts import package_linux
+        with patch('scripts.build.build') as build_app:
+            for host, arch in [('win32', 'AMD64'), ('linux', 'aarch64')]:
+                with patch.object(sys, 'platform', host), patch('platform.machine', return_value=arch):
+                    with self.assertRaises(RuntimeError):
+                        package_linux.package(self.root)
+            build_app.assert_not_called()
 
 
 if __name__ == "__main__":

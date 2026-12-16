@@ -1,97 +1,32 @@
-# 发布流程
+# 桌面发布流程
 
-目标仓库沿用旧版 Elink 的地址：`https://github.com/yuyuyu501/elink`。
-如果实际仓库不同，请同步修改 `packaging/windows/elink.iss` 中的
-`MyRepoURL`、README 链接和本文档。
+## 正式发布
 
-## 1. 版本号
+在 `yuyuyu501/elink` 的 `main` 分支和独立 Python 环境中进行。先核对 `pyproject.toml`、`frontend/desktop/__init__.py`、`releases/v<版本>.md`。发布说明受忽略规则影响，首次加入时使用 `git add -f releases/v<版本>.md`。按文件暂存已验收的改动，确认 `git diff --cached` 无关内容未混入。只在获准提交、推送与发布后执行：
 
-三处必须一致：
-
-- `pyproject.toml` 的 `[project].version`
-- `frontend/desktop/__init__.py` 的 `__version__`
-- 发布说明文件 `releases/v<版本>.md`（`docs/` 默认不进 Git）
-
-安装包沿用旧版的 AppId 和默认目录，安装新版会覆盖旧程序文件，保留
-`%LOCALAPPDATA%\Elink` 下的用户配置。
-
-## 2. 本地完整打包
-
-需要 Windows x64、Python 3.11–3.13、PyInstaller；安装包需要 Inno Setup 6。
-构建时通过 `ELINK_FFMPEG_DIR` 指向实际 ffmpeg 发行版的 `bin` 目录
-（含 libx264、SRT，且上级目录保留许可证）；不可使用 Chocolatey 启动器。
-可以复用本机已有的 ISCC：
-
-```powershell
-$env:ELINK_ISCC = 'E:\elink\.artifacts\toolchains\inno-6.7.3\ISCC.exe'
-python -m scripts.package_windows --dist-dir dist
+```bash
+python -m scripts.release check --version 0.7.4
+python -m scripts.release publish --version 0.7.4 --platform windows linux --message "Release 0.7.4: Windows and Linux desktop packages"
 ```
 
-产物按版本归档在一个 `dist/` 下：
+`publish` 对暂存改动执行回归并提交，推送 main，等待同一提交的 Windows Tests 与 Desktop Release。两者成功后推送 `v<版本>`，等待标签构建，验证公开资产并下载归档。无暂存内容时继续当前提交，不创建空提交。已有同提交标签不会重复推送，不允许覆盖其他提交的标签。
 
-```text
-dist/
-├── Elink/                                   # 当前 onedir 应用
-├── <version>/                               # 每个版本一个目录
-│   ├── Elink-<version>-windows-x64.zip      # 便携包
-│   ├── Elink-<version>-windows-x64-setup.exe# Inno Setup 安装包
-│   ├── SHA256SUMS.txt
-│   ├── verification.json
-│   └── package-summary.json
-└── package-summary.json                     # 最近一次构建摘要
+`.github/workflows/windows-release.yml` 在 Windows 和 Ubuntu 24.04 各自构建并测试；Linux 在 Xvfb 下检查解压、deb 内容、实际安装和卸载。汇总任务校验两端的版本、提交、运行编号、尝试次数、大小、摘要与冻结程序自检。只有标签推送可以发布。main 和手动触发仅构建验收，产物见各平台 artifact。
+
+## 状态和中断恢复
+
+```bash
+python -m scripts.release status --version 0.7.4
+python -m scripts.release archive --version 0.7.4
 ```
 
-多次构建不同版本时只新增 `dist/<version>/`，根目录不再出现多个 `dist-*`。
+标签前中断：检查工作区和远端 main，修复后重新执行 `publish`。CI 环境故障需在原提交上重跑整个工作流，不能仅重跑某一平台拼接不同尝试的资产。已发布版本不移动标签、不覆盖资产；已发布后下载中断只执行 `archive`。
 
-`scripts/package_windows.py` 会先跑回归测试，再用打包后的 exe 跑
-`--self-test`（界面、后端 import、编码/解封装/解码闭环）。自检失败不会产出发布资产。
-自检清除系统 ffmpeg 的 PATH，并使用临时配置目录，要求内置 ffmpeg 支持
-libx264 和 SRT、EXE 正常退出且报告通过。
+临时文件在 `out/downloads/`，恢复时复用已验证文件并对未完成文件请求 Range。正式目录 `dist/<版本>/` 存放 Windows x64 ZIP 和 setup.exe、Linux x64 tar.gz 和 amd64 deb、`SHA256SUMS.txt`、`verification.json` 及本地生成的 `package-summary.json`。校验后更新 `dist/package-summary.json`；旧版归档不回退最新版摘要。已存在但校验不符的目录需先人工核对，不自动覆盖。
 
-如果 `ELINK_ISCC` 未设置，脚本会查找 `Program Files` 下的 Inno Setup 6，
-或 PATH 中的 `ISCC`；找不到时构建失败。仅需便携 ZIP 时显式传入 `--no-installer`。
+## 仅本地构建验证
 
-## 3. GitHub Actions（推荐）
+仅在明确要求时使用独立测试环境。构建会重建 `dist/Elink/`，不要在已有正式同版本归档的目录执行。Python 3.12 虚拟环境中安装 `python -m pip install -e '.[dev]'`。各平台工具清单见工作流。
 
-- `.github/workflows/test.yml`：push / PR 时在 Windows runner 上跑
-  `scripts.check` + UI 自检。
-- `.github/workflows/windows-release.yml`：推送 `v*` 标签时自动
-  安装 ffmpeg / Inno Setup、打包、自检、上传 artifact，并用
-  `softprops/action-gh-release` 发布 Release。
-
-发布步骤：
-
-```powershell
-git tag v0.6.0
-git push origin v0.6.0
-```
-
-工作流会校验 tag 与 `__version__` 一致，读取
-`releases/v0.6.0.md` 作为 Release 正文，上传：
-
-- `dist/<version>/Elink-<version>-windows-x64.zip`
-- `dist/<version>/Elink-<version>-windows-x64-setup.exe`
-- `dist/<version>/SHA256SUMS.txt`
-- `dist/<version>/verification.json`
-
-Actions 使用仓库自带的 `GITHUB_TOKEN`（`permissions: contents: write`），
-不需要把个人 token 写进代码或本地环境。
-
-## 4. 手动上传
-
-如果暂时不用 Actions，可在 GitHub Release 页面手动上传上面的四个文件；
-发布说明直接使用 `releases/v<version>.md`。
-
-## 5. 替换旧版
-
-- 安装包 AppId 与旧版相同（`{A4735807-684B-4757-9EE5-88AFA2E6E791}`），
-  默认目录相同，安装新版会替换旧版程序。
-- 旧版用户配置不会被卸载删除。
-- 旧版的启动项 `HKCU\...\Run\Elink` 会在新版开机自启开关下继续更新；
-  卸载时如果命令指向当前安装目录会删除该值。
-
-## 6. 签名与安全
-
-当前安装包和 exe **未代码签名**，SmartScreen 可能提示；这是发布说明中的已知限制。
-若后续配置了代码签名证书，请在 `scripts/package_windows.py` 增加签名步骤，
-并在 `verification.json` 中把 `signed` 改为 `true`。
+- Windows x64：`python -m scripts.package_windows --dist-dir dist`。需要 MSVC、Inno Setup 6 和含 libx264、SRT 的 FFmpeg 发行版。`ELINK_FFMPEG_DIR` 指向含真实 ffmpeg.exe 的目录，上级保留许可证；`ELINK_ISCC` 可指定 ISCC.exe。沿用原 AppId 和配置，当前未代码签名。
+- Linux x86_64：`xvfb-run -a python -m scripts.package_linux --dist-dir dist`。需要 FFmpeg、桌面运行库、desktop-file-utils、dpkg。非 Debian 桌面可运行 `python -m scripts.package_linux --portable-only`。实机另测 Wayland 或 X11，XWayland 单列；Linux 仅观看，不提供 Windows 自动安装流程。

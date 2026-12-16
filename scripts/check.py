@@ -29,6 +29,7 @@ SUITES = (
     "tests/test_codec_selection.py",
     "tests/test_error_report.py",
     "tests/test_packaging.py",
+    "tests/test_release.py",
     "tests/test_updates.py",
     "tests/test_windows_privileges.py",
     "tests/test_elinkpad.py",
@@ -50,7 +51,8 @@ def run(suites: tuple[str, ...] = SUITES) -> int:
             continue
         path = ROOT / name
         if not path.is_file():
-            print(f"[SKIP] {name} 不存在")
+            failures.append(name)
+            print(f"[FAIL] {name} 不存在")
             continue
         print(f"[RUN ] {name}", flush=True)
         result = subprocess.run([sys.executable, str(path)], cwd=ROOT)

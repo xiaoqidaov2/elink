@@ -117,12 +117,8 @@ def build(dist_dir: Path | None = None, *, clean: bool = True, console: bool = F
         "soundcard",
         "--collect-all",
         "sounddevice",
-        "--collect-all",
-        "dxcam",
         "--hidden-import",
         "PySide6.QtOpenGLWidgets",
-        "--icon",
-        str(ROOT / "frontend" / "desktop" / "resources" / "elink.ico"),
         "--exclude-module",
         "pytest",
         "--exclude-module",
@@ -135,7 +131,8 @@ def build(dist_dir: Path | None = None, *, clean: bool = True, console: bool = F
         args.insert(3, "--clean")
     if os.name == 'nt':
         dll = build_d3d11(dist / 'build' / 'd3d11')
-        args[3:3] = ['--add-binary', f'{dll}{os.pathsep}backend/media/video/codec']
+        args[-1:-1] = ['--add-binary', f'{dll}{os.pathsep}backend/media/video/codec',
+                       '--collect-all', 'dxcam', '--icon', str(resources / 'elink.ico')]
     args.insert(3, "--console" if console else "--windowed")
 
     print("PyInstaller:", " ".join(args))
@@ -217,9 +214,6 @@ def _copy_extras(output: Path) -> None:
         source = ROOT / name
         if source.is_file():
             shutil.copy2(source, output / name)
-    docs = ROOT / "docs"
-    if docs.is_dir():
-        shutil.copytree(docs, output / "docs", dirs_exist_ok=True)
     licenses = ROOT / "licenses"
     if licenses.is_dir():
         shutil.copytree(licenses, output / "licenses", dirs_exist_ok=True)

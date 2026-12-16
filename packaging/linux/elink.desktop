@@ -1,14 +1,14 @@
 [Desktop Entry]
 Type=Application
-Name=elink
-GenericName=Remote Control
-GenericName[zh_CN]=远程控制
-Comment=Low-latency screen streaming and remote input
-Comment[zh_CN]=低延迟屏幕串流与远程控制
-Exec=@EXEC@
+Name=Elink
+GenericName=Remote Desktop Viewer
+GenericName[zh_CN]=远程桌面观看端
+Comment=View a Windows desktop
+Comment[zh_CN]=观看 Windows 桌面
+Exec=/opt/elink/Elink
 Icon=elink
 Terminal=false
 Categories=Network;RemoteAccess;
-Keywords=remote;desktop;stream;srt;
+Keywords=remote;desktop;stream;
 StartupWMClass=Elink
 X-DesktopVersion=@VERSION@

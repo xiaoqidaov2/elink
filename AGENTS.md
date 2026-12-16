@@ -61,18 +61,18 @@
 - 同版多端发布使用同一提交和标签，由各平台对应的 Actions 构建并验证，按平台和架构区分产物，统一汇总校验和、验证报告与构建来源，避免同名覆盖。所有纳入平台通过后再发布同一个 Release；各端按实际验收结果报告，不能以 Windows 成功代替三端成功。
 - 发布与应用内升级分开验收。版本检测可以共用，安装按平台、架构及安装方式选择匹配资产并校验，遵守系统授权。未适配的平台不得执行 Windows 更新脚本。未经用户授权不提交、打标签或发布。
 
-### Windows 正式发布
+### Windows、Linux 正式发布
 
-正式 Windows 发布统一使用 `.github/workflows/windows-release.yml`，不临时改为本机下载、安装编译器并手工制作正式安装包。
+正式桌面发布统一使用 `.github/workflows/windows-release.yml`（Desktop Release），不得以本机打包替代。Linux x86_64 仅交付观看端，Android 原型不纳入。授权后明确暂存本次文件，运行 `python -m scripts.release publish --version <版本> --message "<提交说明>"`。保留无关工作区改动。
 
 1. 保持 `pyproject.toml` 的版本、`frontend/desktop/__init__.py` 的版本和 `releases/v<version>.md` 一致。
-2. 按用户授权提交并推送已验证的代码；正式发布推送对应的 `v<version>` 标签，确认标签指向本次发布提交。
+2. 先验证并推送 main；同一提交的 Windows Tests、Desktop Release 双端预构建与汇总通过后，才推送对应的 `v<version>` 标签，确认标签指向本次发布提交。不得移动已发布标签。
 3. 由 Actions 的 Windows 环境安装 Python、项目依赖、ffmpeg 和 Inno Setup，执行 `python -m scripts.package_windows --dist-dir dist`。沿用该脚本完成回归测试、PyInstaller 构建、打包后 EXE 自检、ZIP 和安装包生成。
-4. 检查对应提交和标签的工作流结果、自检报告及发布资产。缺少安装包或自检失败时，不报告正式打包完成。
-5. 由工作流上传便携 ZIP、安装包、`SHA256SUMS.txt` 和 `verification.json` 到对应 GitHub Release。仅构建验收而未授权发布时，使用手动触发工作流及其 artifact。
-6. 将同一次 Actions 构建的发布文件下载回本地 `dist/<version>/`，核对文件完整性及 SHA-256；不得混用本地重打包文件和云端发布文件。
+4. Ubuntu runner 运行 `xvfb-run -a python -m scripts.package_linux --dist-dir dist`，对迁移后的 tar.gz、解包及安装后的 deb 分别自检并验证卸载。Xvfb 不替代实机验收。
+5. 汇总任务检查提交、运行编号和尝试次数、平台、版本、四个程序包和自检结果；仅标签推送才统一发布六项资产。main 和手动构建仅验收。失败后完整重跑双端，不拼接不同批次。
+6. `python -m scripts.release status --version <版本>` 查询状态，`python -m scripts.release archive --version <版本>` 恢复下载。核对 GitHub 摘要、校验清单和验证报告后再写入 `dist/<version>/`。不得混用本地重打包文件和云端发布文件。
 
-Windows 本地正式归档结构（其他平台正式接入后在同一版本目录追加产物）：
+桌面本地正式归档结构：
 
 ```text
 dist/
@@ -80,6 +80,8 @@ dist/
   <version>/
     Elink-<version>-windows-x64.zip
     Elink-<version>-windows-x64-setup.exe
+    Elink-<version>-linux-x64.tar.gz
+    Elink-<version>-linux-amd64.deb
     SHA256SUMS.txt
     verification.json
     package-summary.json

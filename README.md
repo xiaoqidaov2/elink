@@ -1,12 +1,23 @@
 # Elink
 
-Elink 是一款面向 Windows 的远程桌面与低延迟串流工具。两台电脑运行同一个客户端，通过 WebRTC 传输画面和声音。你可以接管远端键鼠，也可以只观看，不向对方发送操作。
+Elink 是一款远程桌面与低延迟串流工具。Windows 客户端可以控制、观看或共享桌面，Linux 客户端可以观看 Windows 桌面。
 
-[下载 Windows x64 版](https://github.com/yuyuyu501/elink/releases/latest) · [0.7.3 更新说明](releases/v0.7.3.md) · [历史版本](https://github.com/yuyuyu501/elink/releases)
+[下载 Windows 或 Linux 版](https://github.com/yuyuyu501/elink/releases/latest) · [0.7.4 更新说明](releases/v0.7.4.md) · [历史版本](https://github.com/yuyuyu501/elink/releases)
 
-0.7.3 正式安装包仅提供 Windows x64 版。Linux 桌面端可从源码运行，目前仅支持观看 Windows 桌面，不接管键鼠，也不作为被控端。[Android 原生工程](frontend/android/) 仅用于设备发现和信令握手验证，尚不支持音视频或远控。各端共用 [v1 互通约定](protocol/v1.md)。
+Linux 不接管键鼠，也不作为被控端。[Android 原生工程](frontend/android/) 仅用于设备发现和信令握手验证，尚不支持音视频或远控。各端共用 [v1 互通约定](protocol/v1.md)。
 
-## 第一次连接
+## Linux 安装与观看
+
+Ubuntu 24.04 amd64 可在下载目录执行 `sudo apt install ./Elink-0.7.4-linux-amd64.deb`，从应用菜单启动 Elink。卸载用 `sudo apt remove elink`。其他兼容的 x86_64 桌面系统可使用便携包：
+
+```bash
+tar -xzf Elink-0.7.4-linux-x64.tar.gz
+./Elink/Elink
+```
+
+便携包需要兼容 Ubuntu 24.04 的运行库（glibc 2.39 或更新）、带 libx264 的系统 FFmpeg、Qt 所需的 XCB 或 Wayland 图形库和音频运行库。打开「我的设备」，选择同一可信网络中的 Windows 设备并点击「观看模式」。Linux 升级请安装新版 deb 或将便携包解压到新目录，不使用 Windows 自动安装器。
+
+## Windows 第一次连接
 
 1. **两台电脑都安装或解压 Elink。** 安装版选择 `Elink-<版本>-windows-x64-setup.exe`。便携版选择 `Elink-<版本>-windows-x64.zip`，完整解压后运行 `Elink/Elink.exe`，不要单独复制 EXE。两种版本均内置 Python 运行时和 FFmpeg。
 2. **让两台电脑处于互通的可信网络中。** 在两端启动 Elink，保持被控端运行。客户端会自动发现设备，无需先在被控端手动推流。
@@ -70,7 +81,7 @@ ffmpeg -hide_banner -encoders | findstr libx264
 .\.venv\Scripts\python.exe main.py --ui
 ```
 
-源码入口不带参数时运行命令行媒体链路。只有打包后的 `Elink.exe` 默认打开桌面界面。
+源码入口不带参数时运行命令行媒体链路。打包后的 `Elink.exe` 和 `Elink` 默认打开桌面界面。
 
 ### 回归与自检
 
@@ -99,6 +110,6 @@ New-Item -ItemType Directory -Force -Path $demo | Out-Null
 
 ## 构建与发布
 
-正式 Windows 版本由 [Windows Release 工作流](.github/workflows/windows-release.yml) 构建。推送版本标签后，工作流执行回归测试、PyInstaller 构建、打包后 EXE 自检及安装包制作。每个正式版本提供便携 ZIP、安装包、`SHA256SUMS.txt` 和 `verification.json`。
+正式桌面版本由 [Desktop Release 工作流](.github/workflows/windows-release.yml) 分平台构建并验证。两端全部通过后，统一发布 Windows ZIP、EXE、Linux tar.gz、deb、`SHA256SUMS.txt` 和 `verification.json`。
 
 本地构建说明见 [RELEASING.md](RELEASING.md)，第三方组件说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
