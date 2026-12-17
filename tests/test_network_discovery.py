@@ -113,6 +113,24 @@ class NetworkCandidateTests(unittest.TestCase):
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_desktop_tls_is_explicit_and_never_a_grant(self):
+        service = DiscoveryService(instance_id='bbbbbbbb')
+        with patch('backend.network_access.grant') as grant:
+            for value in (True, 'true', False, 1, None):
+                service._remember(dict(PEER, desktop_tls=value), '192.0.2.9')
+                self.assertEqual(service.peers()[0]['desktop_tls'], value is True)
+            service._remember(PEER, '192.0.2.9')
+            self.assertFalse(service.peers()[0]['desktop_tls'])
+            grant.assert_not_called()
+
+    def test_obsolete_capability_is_neither_cached_nor_announced(self):
+        service = DiscoveryService(instance_id='bbbbbbbb')
+        with patch('backend.network_access.grant') as grant:
+            service._remember(dict(PEER, pair_tls=True), '192.0.2.9')
+            self.assertNotIn('pair_tls', service.peers()[0])
+            self.assertNotIn('pair_tls', service._payload('announce'))
+            grant.assert_not_called()
+
     def test_latest_host_path_updates_port_busy_and_roles_together(self):
         self.enterContext(patch('frontend.desktop.discovery.time.monotonic', return_value=100))
         self.service._remember({**PEER, 'session_port': 41000}, '192.168.1.10')

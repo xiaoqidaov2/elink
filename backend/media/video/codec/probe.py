@@ -23,9 +23,13 @@ logger = get_logger(__name__)
 
 
 def resolve_ffmpeg_path(ffmpeg_path: str = "ffmpeg") -> str:
-    """Frozen applications use their own dependency, including with older saved settings."""
+    """Resolve packaged Windows and unactivated Linux virtual environment installs."""
     if getattr(sys, "frozen", False) and sys.platform == "win32":
         return str(Path(sys.executable).parent / "ffmpeg" / "ffmpeg.exe")
+    if (sys.platform == "linux" and ffmpeg_path == "ffmpeg" and not getattr(sys, "frozen", False)
+            and sys.prefix != sys.base_prefix and not shutil.which(ffmpeg_path)):
+        # Launching .venv/bin/python directly does not put sibling tools on PATH.
+        return shutil.which(ffmpeg_path, path=str(Path(sys.prefix) / "bin")) or ffmpeg_path
     return ffmpeg_path
 
 @dataclass

@@ -1,11 +1,8 @@
-"""Linux 屏幕采集（X11 / Wayland）。
+"""Linux 原生 X11 屏幕采集。Wayland 的授权流由 portal.py 处理。
 
 当前实现用 ffmpeg 抓屏并输出 rawvideo，再由本类切帧成 ``Frame``：
 
 - X11：``-f x11grab``，最直接、延迟最低；
-- Wayland：``x11grab`` 拿不到内容，需要 PipeWire 屏幕共享（portal 授权后
-  通过 ``pipewire`` 设备抓），这一步依赖桌面环境的 portal 实现，暂未接入，
-  会在 ``open()`` 时给出明确错误。
 
 选 ffmpeg 而不是 ctypes 绑 XGetImage：X11 的大块像素传输用 XGetImage 会让
 服务端/客户端同步等待，ffmpeg 的 x11grab 已经处理了共享内存等优化。
@@ -14,8 +11,14 @@
 from __future__ import annotations
 
 import os
+import select
 import shutil
 import subprocess
+import time
+from dataclasses import replace
+
+from backend.config.schema import CaptureConfig
+from backend.platform import native_x11
 
 from backend.errors.base import ElinkError, ErrorCode
 from backend.logging.logger import get_logger
@@ -27,12 +30,6 @@ logger = get_logger(__name__)
 
 class CaptureError(ElinkError):
     code = ErrorCode.IO
-
-
-def _is_wayland() -> bool:
-    return bool(os.environ.get("WAYLAND_DISPLAY")) or (
-        os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
-    )
 
 
 class X11GrabCapture:
@@ -50,8 +47,10 @@ class X11GrabCapture:
         ffmpeg_path: str = "ffmpeg",
     ) -> None:
         self.region = region
-        self.fps = fps
-        self.display = display or os.environ.get("DISPLAY", ":0")
+        self.config = CaptureConfig(backend='x11grab', fps=fps, region=region)
+        self.display = display or os.environ.get('DISPLAY', '')
+        self.cursor_mode = self.cursor_applied_mode = 'smart'
+        self.cursor_visible = True
         self.timebase = timebase or Timebase.mpegts()
         self.ffmpeg_path = ffmpeg_path
         self._proc: subprocess.Popen[bytes] | None = None
@@ -70,11 +69,10 @@ class X11GrabCapture:
         return self._height
 
     def open(self) -> None:
-        if _is_wayland():
-            raise CaptureError(
-                "Wayland 会话需要 PipeWire 屏幕共享（portal 授权）通路，当前未接入；"
-                "可临时切到 X11 会话或在 XWayland 下抓取"
-            )
+        if not native_x11() or self.display != os.environ.get('DISPLAY'):
+            raise CaptureError('只能共享当前已登录的原生 X11 桌面')
+        if self._proc is not None:
+            raise CaptureError('采集器已打开')
 
         ffmpeg = shutil.which(self.ffmpeg_path)
         if not ffmpeg:
@@ -82,20 +80,29 @@ class X11GrabCapture:
 
         x, y, width, height = self.region or (0, 0, 0, 0)
         if width <= 0 or height <= 0:
-            # 未指定区域时抓整个屏幕：先向 ffmpeg 要默认尺寸由 x11grab 决定
-            width, height = _query_screen_size(self.display) or (1920, 1080)
+            from backend.media.device.display import _list_x11_displays
+            displays = _list_x11_displays()
+            if not displays:
+                raise CaptureError('无法获取 X11 屏幕尺寸')
+            x, y, width, height = displays[0].region
         width -= width % 2
         height -= height % 2
 
+        out_w, out_h = self.config.width or width, self.config.height or height
+        if not (0 < out_w <= width and 0 < out_h <= height and x >= 0 and y >= 0):
+            raise CaptureError('画面尺寸超出 X11 采集区域')
+        self.cursor_applied_mode = self.cursor_mode
         command = [
             ffmpeg,
             "-hide_banner",
             "-loglevel", "error",
             "-nostdin",
             "-f", "x11grab",
-            "-framerate", f"{self.fps:g}",
+            '-draw_mouse', '0' if self.cursor_applied_mode == 'local' else '1',
+            "-framerate", f"{self.config.fps:g}",
             "-video_size", f"{width}x{height}",
             "-i", f"{self.display}+{x},{y}",
+            '-threads', '1', '-s', f'{out_w}x{out_h}',
             "-pix_fmt", "bgra",
             "-f", "rawvideo",
             "pipe:1",
@@ -105,16 +112,16 @@ class X11GrabCapture:
                 command,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 bufsize=0,
             )
         except OSError as exc:
             raise CaptureError("启动 x11grab 失败", detail=str(exc)) from exc
 
-        self._width = width
-        self._height = height
+        self._width = out_w
+        self._height = out_h
         self._origin = (x, y)
-        self._frame_bytes = width * height * 4
+        self._frame_bytes = out_w * out_h * 4
         self._start = 0.0
         logger.info("屏幕采集就绪(X11): 区域=(%d,%d) %dx%d", x, y, width, height)
 
@@ -124,30 +131,61 @@ class X11GrabCapture:
             return
         try:
             proc.terminate()
-            proc.wait(timeout=3)
+            proc.wait(timeout=1)
         except (subprocess.TimeoutExpired, OSError):
             proc.kill()
-        self._proc = None
+            proc.wait(timeout=1)
+        finally:
+            if proc.stdout:
+                proc.stdout.close()
+            self._proc = None
+
+    def reconfigure(self, width, height, fps, **options):
+        if options.get('backend', 'auto') not in ('auto', 'x11grab'):
+            raise CaptureError('X11 不支持此采集方式')
+        # Only replace a working source after the candidate delivers a full frame.
+        candidate = X11GrabCapture(self.region, fps, self.display, self.timebase, self.ffmpeg_path)
+        candidate.config = replace(self.config, width=width, height=height, fps=fps)
+        candidate.cursor_mode = self.cursor_mode
+        try:
+            candidate.open()
+            first = candidate.read()
+        except Exception:
+            candidate.close()
+            raise
+        self.close()
+        self._proc, self.config = candidate._proc, candidate.config
+        self._width, self._height = candidate.width, candidate.height
+        self._frame_bytes, self._start = candidate._frame_bytes, candidate._start
+        self.cursor_applied_mode = candidate.cursor_applied_mode
+        return first
 
     def read(self) -> Frame:
-        import time
-
+        if self.cursor_mode != self.cursor_applied_mode:
+            if 'local' in (self.cursor_mode, self.cursor_applied_mode):
+                return self.reconfigure(self.width, self.height, self.config.fps)
+            self.cursor_applied_mode = self.cursor_mode
         proc = self._proc
         if proc is None or proc.stdout is None:
             raise CaptureError("采集器未打开")
 
-        buffer = bytearray()
-        while len(buffer) < self._frame_bytes:
-            chunk = proc.stdout.read(self._frame_bytes - len(buffer))
-            if not chunk:
+        buffer = bytearray(self._frame_bytes)
+        remaining = memoryview(buffer)
+        deadline = time.monotonic() + 3
+        while remaining:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0 or not select.select([proc.stdout], [], [], timeout)[0]:
+                raise CaptureError('X11 桌面采集超时')
+            count = proc.stdout.readinto(remaining)
+            if not count:
                 raise CaptureError("x11grab 进程已退出")
-            buffer += chunk
+            remaining = remaining[count:]
 
         if not self._start:
             self._start = time.perf_counter()
         pts = self.timebase.ticks(time.perf_counter() - self._start)
         return Frame(
-            data=bytes(buffer),
+            data=buffer,
             timebase=self.timebase,
             pts=pts,
             width=self._width,
@@ -164,32 +202,11 @@ class X11GrabCapture:
         self.close()
 
 
-def _query_screen_size(display: str) -> tuple[int, int] | None:
-    """用 xdpyinfo 取屏幕尺寸；拿不到就交给调用方兜底。"""
-    xdpyinfo = shutil.which("xdpyinfo")
-    if not xdpyinfo:
-        return None
-    try:
-        output = subprocess.run(
-            [xdpyinfo, "-display", display],
-            capture_output=True,
-            text=True,
-            timeout=3,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return None
-    for line in output.splitlines():
-        if "dimensions:" in line:
-            parts = line.split()[1].split("x")
-            try:
-                return int(parts[0]), int(parts[1])
-            except (IndexError, ValueError):
-                return None
-    return None
-
-
-def create_capture(config=None) -> X11GrabCapture:
-    """平台注册表用的工厂。"""
+def create_capture(config=None, *, ffmpeg_path: str | None = None) -> X11GrabCapture:
+    """平台注册表及 WebRTC 主机共用的采集工厂。"""
     region = getattr(config, "region", None) if config else None
     fps = getattr(config, "fps", 30.0) if config else 30.0
-    return X11GrabCapture(region=region, fps=fps)
+    capture = X11GrabCapture(region=region, fps=fps, ffmpeg_path=ffmpeg_path or 'ffmpeg')
+    if config:
+        capture.config = replace(config, backend='x11grab')
+    return capture

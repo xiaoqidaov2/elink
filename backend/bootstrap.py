@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import BinaryIO
 
@@ -29,6 +30,10 @@ logger = get_logger(__name__)
 
 class BootstrapError(ElinkError):
     code = ErrorCode.INVALID_STATE
+
+
+class FFmpegUnavailableError(BootstrapError):
+    """The executable itself failed, independently of the selected codec."""
 
 
 class Runtime:
@@ -62,7 +67,7 @@ def prepare_environment(config: AppConfig) -> tuple[ProbeResult, CodecRegistry]:
     config.encode.ffmpeg_path = resolve_ffmpeg_path(config.encode.ffmpeg_path)
     probe = probe_ffmpeg(config.encode.ffmpeg_path)
     if not probe.available:
-        raise BootstrapError(
+        raise FFmpegUnavailableError(
             "未找到可用的 ffmpeg，请在 PATH 中提供或设置 encode.ffmpeg_path",
             detail=probe.error,
         )
@@ -96,15 +101,19 @@ def build_capture(config: AppConfig):
     """按平台构建屏幕采集实现。"""
     backend = config.capture.backend
     if backend in ("auto", *WINDOWS_CAPTURE_BACKENDS):
-        if os.name != "nt":
-            raise BootstrapError(
-                "当前里程碑只实现了 Windows 屏幕采集", detail=os.name
+        if os.name == "nt":
+            from backend.media.video.capture.windows.dxgi_desktop_duplication import (
+                DesktopCapture,
             )
-        from backend.media.video.capture.windows.dxgi_desktop_duplication import (
-            DesktopCapture,
-        )
 
-        return DesktopCapture(config.capture)
+            return DesktopCapture(config.capture)
+        if sys.platform.startswith("linux") and backend == "auto":
+            from backend.media.video.capture.linux.pipewire import create_capture
+
+            return create_capture(config.capture, ffmpeg_path=config.encode.ffmpeg_path)
+        raise BootstrapError(
+            f"当前平台不支持屏幕采集方式: {backend}", detail=os.name
+        )
 
     raise BootstrapError(f"未知采集后端: {backend}", detail=backend)
 

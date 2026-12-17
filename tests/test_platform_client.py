@@ -7,7 +7,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import PropertyMock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
@@ -38,36 +38,167 @@ class LinuxViewerTests(unittest.TestCase):
 
     def setUp(self):
         self.enterContext(patch('backend.platform.detect_platform', return_value=Platform.LINUX))
+        self.enterContext(patch.dict(os.environ, {
+            'DISPLAY': '', 'WAYLAND_DISPLAY': 'wayland-0', 'XDG_SESSION_TYPE': 'wayland'
+        }))
         detect.cache_clear()
         self.addCleanup(detect.cache_clear)
         self.service = SessionService()
         self.connection = DesktopConnection(self.service, 'bbbbbbbb', HostSettings())
         self.addCleanup(self.connection.close)
 
+    def test_headless_has_no_desktop_roles(self):
+        with patch.dict(os.environ, DISPLAY='', WAYLAND_DISPLAY=''):
+            self.assertEqual(detect().desktop_roles, ())
+
     def test_no_listener_or_local_host(self):
+        self.service.start_host(HostSettings())
+        self.assertFalse(self.service.running)
+        self.assertFalse(self.service._inject_remote_input(None))
         self.assertFalse(self.connection.start(0))
         self.assertFalse(self.connection.server.isListening())
         discovery = DiscoveryService(instance_id='bbbbbbbb')
         discovery.set_connection(49321, False)
         msg = discovery._payload('announce')
-        self.assertEqual(msg['roles'], ['viewer'])
+        self.assertEqual(msg['roles'], ['viewer', 'controller'])
         self.assertFalse(msg['session_port'] or msg['probe_only'])
-        self.service.start_host(HostSettings())
-        self.assertFalse(self.service.running)
+        self.assertFalse(self.connection.start(0))
         self.assertFalse(self.service.capture_backends)
-        self.assertFalse(self.service._inject_remote_input(None))
         self.connection.connect_peer({}, ViewerSettings(), True)
         self.assertIsNone(self.connection.socket)
         self.assertFalse({'soundcard', 'sounddevice', 'dxcam'} & _runtime_imports().keys())
 
-    def test_no_input_even_with_saved_preferences(self):
+    def test_native_x11_advertises_host_role(self):
+        with patch.dict(os.environ, {'DISPLAY': ':0', 'WAYLAND_DISPLAY': '', 'XDG_SESSION_TYPE': 'x11',
+                                     'QT_QPA_PLATFORM': 'xcb', 'ELINK_SELF_TEST': ''}), \
+                patch('backend.platform._linux_x11_host_session', return_value=True):
+            detect.cache_clear()
+            self.assertEqual(detect().desktop_roles, ('host', 'viewer', 'controller'))
+            discovery = DiscoveryService(instance_id='bbbbbbbb')
+            discovery.set_connection(49321, True)
+            message = discovery._payload('announce')
+            self.assertIn('host', message['roles'])
+            self.assertTrue(message['probe_only'])
+            detect.cache_clear()
+
+    def test_xwayland_does_not_advertise_linux_host(self):
+        with patch.dict(os.environ, {'DISPLAY': ':0', 'WAYLAND_DISPLAY': 'wayland-0',
+                                     'XDG_SESSION_TYPE': 'wayland'}):
+            detect.cache_clear()
+            self.assertEqual(detect().desktop_roles, ('viewer', 'controller'))
+            detect.cache_clear()
+
+    def request_share(self, control=True):
+        self.enterContext(patch('backend.platform.native_x11', return_value=True))
+        self.enterContext(patch('backend.platform._linux_x11_host_session', return_value=True))
+        conn = self.connection
+        conn.role, conn.phase = 'host', 'connecting'
+        conn.socket = Mock()
+        self.addCleanup(setattr, conn, 'socket', None)
+        self.start = self.enterContext(patch.object(self.service, 'start_host'))
+        requests = []
+        conn.approval_requested.connect(lambda token, enabled: requests.append((token, enabled)))
+        conn._message(dict(kind='request', target=conn.identity, session='cccccccc', id='aaaaaaaa',
+                           control=control, transport='webrtc', picture=saved_picture(ViewerSettings())))
+        self.start.assert_not_called()
+        self.assertEqual(conn.phase, 'authorizing')
+        self.assertEqual(requests[0][1], control)
+        return requests[0][0]
+
+    def test_share_approval_is_single_use_and_watch_cannot_escalate(self):
+        token = self.request_share()
+        conn = self.connection
+        conn.answer_share(object(), 'control')
+        self.start.assert_not_called()
+        conn.answer_share(token, 'view')
+        self.assertFalse(self.start.call_args.args[0].allow_inject)
+        self.assertEqual(json.loads(conn.socket.write.call_args.args[0])['control'], False)
+        conn.answer_share(token, 'control')
+        self.start.assert_called_once()
+        conn.phase = 'active'
+        conn._message(dict(kind='mode', control=True, session='cccccccc'))
+        self.assertFalse(conn._control)
+
+    def test_host_rejects_request_or_late_consent(self):
+        token = self.request_share()
+        self.connection._started -= 26
+        with patch.object(self.connection, '_report'):
+            self.connection.answer_share(token, 'control')
+        self.assertEqual(self.connection.phase, 'stopping')
+        self.start.assert_not_called()
+
+    def test_no_control_for_watch_request(self):
+        token = self.request_share(False)
+        self.connection.answer_share(token, 'control')
+        self.assertFalse(self.start.call_args.args[0].allow_inject)
+
+    def test_explicit_control_excludes_clipboard_and_gamepads(self):
+        token = self.request_share()
+        self.connection.answer_share(token, 'control')
+        settings = self.start.call_args.args[0]
+        self.assertTrue(settings.allow_inject)
+        self.assertFalse(settings.clipboard_enabled or settings.gamepad_enabled)
+        self.assertEqual(self.service.capture_backends, ('auto',))
+
+    def test_share_prompt_defaults_to_deny_and_stop_button_disconnects(self):
+        from frontend.desktop.ui.window import MainWindow
+        window = MainWindow(auto_refresh=False)
+        self.addCleanup(window.deleteLater)
+        self.addCleanup(window.connection.close)
+        self.addCleanup(window.discovery.stop)
+        conn = window.connection
+        window.host_page.allow_inject.setChecked(True)
+        with patch.object(conn, 'socket', Mock()), patch.object(conn, 'answer_share') as answer:
+            conn.role, conn.phase = 'host', 'authorizing'
+            for selected, choice in [(None, 'deny'), ('仅观看', 'view'), ('允许控制', 'control')]:
+                token = object()
+                conn.approval_requested.emit(token, True)
+                prompt = window._share_prompt
+                self.assertEqual(prompt.defaultButton().text(), '拒绝')
+                if selected:
+                    next(b for b in prompt.buttons() if b.text() == selected).click()
+                else:
+                    prompt.close()
+                answer.assert_called_with(token, choice)
+                self.assertIsNone(window._share_prompt)
+            conn.approval_requested.emit(object(), False)
+            self.assertNotIn('允许控制', [b.text() for b in window._share_prompt.buttons()])
+            conn.phase = 'active'
+            conn.changed.emit()
+            self.assertIsNone(window._share_prompt)
+            self.assertEqual(answer.call_count, 3)
+            self.assertFalse(window.stop_sharing.isHidden())
+            with patch.object(conn, 'disconnect') as disconnect:
+                window.stop_sharing.click()
+                disconnect.assert_called_once()
+            conn.phase, conn.role = 'idle', ''
+
+    def test_linux_controller_does_not_send_native_x11_scans(self):
+        from frontend.desktop.ui.preview import PreviewWidget
+        from PySide6.QtCore import Qt
+        preview = PreviewWidget()
+        self.addCleanup(preview.close)
+        events = []
+        preview.bind_input(lambda e: events.append(e) or True, lambda _: True)
+        preview.captured = True
+        for key in (Qt.Key.Key_A, Qt.Key.Key_Left, Qt.Key.Key_Control, Qt.Key.Key_Semicolon,
+                    Qt.Key.Key_Right, Qt.Key.Key_Insert, Qt.Key.Key_Delete, Qt.Key.Key_Exclam):
+            event = Mock()
+            event.key.return_value = key
+            event.isAutoRepeat.return_value = False
+            preview._key(event, True)
+        self.assertEqual([(e.key_code, e.scan_code) for e in events],
+                         [(65, 0), (37, 0), (17, 0), (186, 0), (39, 0), (45, 0), (46, 0), (49, 0)])
+
+    def test_remote_control_role_is_available_without_linux_hosting(self):
         settings = ViewerSettings(control_enabled=True)
         with patch('frontend.desktop.service.threading.Thread'):
             self.service.start_viewer(settings)
             live = self.service._viewer_live
-            self.assertFalse(live.control_enabled or live.gamepad_enabled or live.clipboard_enabled)
+            self.assertTrue(live.control_enabled)
+            self.assertFalse(live.clipboard_enabled)
             self.service.set_control_enabled(True, live)
-            self.assertFalse(live.control_enabled)
+            self.assertTrue(live.control_enabled)
         page = SettingsPage(Path.cwd())
         self.assertFalse(page.check_update.isEnabled() or page.admin_row.toggle.isEnabled())
         page.deleteLater()
@@ -83,9 +214,10 @@ class LinuxViewerTests(unittest.TestCase):
         stream.set_input_available(True)
         stream.set_session_active(True)
         self.assertFalse(stream.volume_menu.menuAction().isEnabled())
-        self.assertFalse(stream.mouse_menu.menuAction().isEnabled())
-        self.assertFalse(stream.preview.control_enabled)
+        self.assertTrue(stream.mouse_menu.menuAction().isEnabled())
+        self.assertTrue(stream.preview.control_enabled)
         self.assertIsNone(stream.preview._raw_mouse)
+        self.assertEqual([a.data() for a in stream.display_choices.actions()], ['cpu'])
         stream.preview.frame_presented.connect(conn.frame_presented)
         self.service.frame_ready.connect(stream.set_frame)
         self.service.frame_ready.emit(_synthetic_frame(0))
@@ -164,6 +296,52 @@ class LinuxViewerTests(unittest.TestCase):
             running.return_value = False
             wait(lambda: not conn.busy)
             sock.close()
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux desktop media integration')
+    def test_linux_authorized_watch_with_synthetic_capture_over_webrtc(self):
+        from frontend.desktop.diagnostics import WIDTH, HEIGHT
+        from backend.media.video.capture.linux.pipewire import X11GrabCapture
+        self.enterContext(patch('backend.platform.native_x11', return_value=True))
+        self.enterContext(patch('backend.platform._linux_x11_host_session', return_value=True))
+        self.enterContext(patch('frontend.desktop.service._display_region', return_value=(0, 0, WIDTH, HEIGHT)))
+        opened = self.enterContext(patch.object(X11GrabCapture, 'open'))
+        closed = self.enterContext(patch.object(X11GrabCapture, 'close'))
+        self.enterContext(patch.object(X11GrabCapture, 'read', side_effect=lambda: _synthetic_frame(1)))
+        host = self.connection
+        self.assertTrue(host.server.listen(QHostAddress('127.0.0.1'), 0))
+        viewer = DesktopConnection(SessionService(), 'aaaaaaaa', HostSettings())
+        self.addCleanup(viewer.close)
+        errors, frames, approvals = [], [], []
+        host.approval_requested.connect(lambda token, control: approvals.append((token, control)))
+        host.error.connect(errors.append)
+        viewer.error.connect(errors.append)
+        viewer.service.frame_ready.connect(frames.append)
+        viewer.service.frame_ready.connect(viewer.frame_presented)
+
+        def wait(predicate):
+            deadline = time.monotonic() + 20
+            while not predicate():
+                APP.processEvents()
+                self.assertFalse(errors, errors)
+                self.assertLess(time.monotonic(), deadline, (host.phase, viewer.phase))
+                time.sleep(.005)
+
+        settings = ViewerSettings(stream_width=WIDTH, stream_height=HEIGHT,
+                                  codec_preferences={host.identity: dict(codec='h264', encoder='libx264', decoder='h264')})
+        viewer.connect_peer(dict(id=host.identity, ip='127.0.0.1', session_port=host.server.serverPort()),
+                            settings, True)
+        wait(lambda: approvals)
+        opened.assert_not_called()
+        self.assertTrue(approvals[0][1])
+        host.answer_share(approvals[0][0], 'view')
+        wait(lambda: host.phase == viewer.phase == 'active' and len(frames) >= 3)
+        self.assertFalse(host.service._host_live.allow_inject or viewer.service._viewer_live.control_enabled)
+        self.assertEqual(viewer.capture_actual, 'x11grab')
+        self.assertFalse(viewer.service.set_input_focus(True))
+        host.disconnect()
+        wait(lambda: not host.busy and not viewer.busy)
+        closed.assert_called_once()
+        self.assertFalse(errors)
 
     def test_audio_is_drained_without_windows_playback(self):
         stop = threading.Event()

@@ -24,6 +24,7 @@ from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QButtonGroup,
     QFileDialog,
     QFrame,
@@ -117,9 +118,7 @@ class MainWindow(QMainWindow):
         self._host_settings = host_settings
         self._viewer_settings = viewer_settings
         self._stats_overlay_enabled = viewer_settings.stats_visible
-        self.connection = DesktopConnection(
-            self.service, self.discovery.identity, host_settings, self
-        )
+        self.connection = DesktopConnection(self.service, self.discovery.identity, host_settings, self)
 
         central = QFrame(self)
         central.setObjectName("windowRoot")
@@ -240,6 +239,12 @@ class MainWindow(QMainWindow):
         if 'host' not in detect().desktop_roles:
             self.host_page.setEnabled(False)
             self.overview_page.start_button.setEnabled(False)
+            if detect().platform.value == "linux":
+                reason = '共享桌面需要 X11 的 x11grab 和 XTest，或 Wayland 的系统屏幕共享服务、libportal 与 GStreamer PipeWire。'
+                self.host_page.setToolTip(reason)
+                self.overview_page.start_button.setToolTip(reason)
+        if not detect().is_windows:
+            self.host_page.clipboard_switch.setEnabled(False)
         self.devices_page = DevicesPage(local_name=self.discovery.name)
         self.settings_page = SettingsPage(self.root)
 
@@ -272,6 +277,10 @@ class MainWindow(QMainWindow):
         row.addWidget(self.status_label)
         row.addStretch(1)
         self.control_label = label("控制通道未连接", "caption")
+        self.stop_sharing = QPushButton('结束共享')
+        self.stop_sharing.hide()
+        self.stop_sharing.clicked.connect(self._disconnect_session)
+        row.addWidget(self.stop_sharing)
         self.control_label.setToolTip("控制通道未连接")
         row.addWidget(self.control_label)
         row.addWidget(divider(vertical=True, length=16))
@@ -302,6 +311,7 @@ class MainWindow(QMainWindow):
 
         self.host_page.start_requested.connect(lambda settings: self._start_host(settings, navigate=True))
         self.host_page.stop_requested.connect(self.service.stop)
+        self.host_page.allow_inject.toggled.connect(self._host_input_changed)
         self.host_page.back_requested.connect(lambda: self._show_page("overview"))
         self.host_page.clipboard_toggled.connect(lambda enabled: self._toggle_clipboard("host", enabled))
         self.host_page.report_requested.connect(lambda: self._export_report("host"))
@@ -312,6 +322,8 @@ class MainWindow(QMainWindow):
             message, "error", fault_id=self.connection.fault_id,
             source=self.connection._fault_source))
         self.connection.changed.connect(self._connection_changed)
+        self._share_prompt = None
+        self.connection.approval_requested.connect(self._approve_share)
         self.connection.capture_changed.connect(self._refresh_capture)
         self.connection.connected.connect(self._session_connected)
         self.connection.picture_applied.connect(self._picture_applied)
@@ -323,6 +335,7 @@ class MainWindow(QMainWindow):
         self.connection.finished.connect(self._session_finished)
 
         settings = self.settings_page
+        settings.clear_access.clicked.connect(self._forget_access)
         settings.startup_changed.connect(self._change_startup)
         settings.tray_changed.connect(self._change_tray)
         settings.admin_changed.connect(self._change_admin)
@@ -362,6 +375,9 @@ class MainWindow(QMainWindow):
             return
         if self.service.running:
             self._show_page("host")
+            return
+        if detect().portal_mode != 'none':
+            self.notice_bar.show_message('Wayland 桌面共享需由对端发起连接，再在本机选择屏幕。', 'info')
             return
         settings = replace(settings, capture_backend=self._host_settings.capture_backend)
         self._host_settings = settings
@@ -609,7 +625,6 @@ class MainWindow(QMainWindow):
     def _on_discovery_status(self, message: str) -> None:
         enabled = self.discovery.running
         self.devices_page.set_discovery_state(enabled)
-        self.settings_page.set_discovery_state(enabled, message)
         if "不可用" in message:
             self.notice_bar.show_message(message, "error")
 
@@ -653,17 +668,99 @@ class MainWindow(QMainWindow):
         if self._stream_window is not None:
             self._stream_window.refresh_capture(self.connection)
 
+    def _host_input_changed(self, enabled):
+        if self._loading_settings:
+            return
+        self._host_settings.allow_inject = enabled
+        self.connection.host.allow_inject = enabled
+        conn = self.connection
+        if not enabled and conn.role == 'host' and conn._control:
+            if conn.phase == 'active':
+                conn._control = conn._control_granted = False
+                self.service.set_host_control(False)
+                conn._send('mode', control=False)
+                conn.changed.emit()
+            elif conn.phase not in ('idle', 'connecting', 'authorizing', 'stopping'):
+                conn.disconnect()
+        self._persist_ui()
+
+    def _forget_access(self):
+        if QMessageBox.question(self, '清除桌面授权', '清除本机保存的所有桌面授权和身份核对记录？\n'
+                                '当前自动共享将结束，下次来访需重新确认。',
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.connection.forget_access()
+        except OSError:
+            self.notice_bar.show_message('清除授权失败，请检查本机数据目录权限。', 'error')
+            return
+        self.notice_bar.show_message('已清除本机保存的桌面授权。', 'info')
+
+    def _approve_share(self, token, control):
+        peer = self.connection.socket.peerAddress().toString()
+        control = control and self.host_page.allow_inject.isChecked()
+        action = '观看并控制' if control else '观看'
+        hint = '还需在系统窗口中选择屏幕。' if detect().portal_mode != 'none' else ''
+        code = self.connection.verification_code
+        prompt = QMessageBox(QMessageBox.Icon.Question, 'Elink · 桌面共享',
+                             f'{peer} 请求{action}本机桌面。\n{hint}请在 25 秒内完成授权。', parent=self)
+        remember = QCheckBox('记住这次授权，今后按所选权限自动允许') if code else None
+        if remember is not None:
+            prompt.setInformativeText(f'请与主控端核对：{code}。不一致时请拒绝。')
+            prompt.setCheckBox(remember)
+        else:
+            prompt.setInformativeText('普通连接，仅本次有效。')
+        self._share_prompt = prompt
+        deny = prompt.addButton('拒绝', QMessageBox.ButtonRole.RejectRole)
+        watch = prompt.addButton('仅观看', QMessageBox.ButtonRole.AcceptRole)
+        allow = prompt.addButton('允许控制', QMessageBox.ButtonRole.AcceptRole) if control else None
+        prompt.setDefaultButton(deny)
+        prompt.setEscapeButton(deny)
+
+        def answered(_):
+            button = prompt.clickedButton()
+            if self._share_prompt is prompt:
+                self._share_prompt = None
+                choice = 'view' if button is watch else 'control' if allow and button is allow else 'deny'
+                if choice != 'deny' and remember is not None and remember.isChecked():
+                    self.connection.answer_share(token, choice, remember=True)
+                else:
+                    self.connection.answer_share(token, choice)
+            prompt.deleteLater()
+
+        prompt.finished.connect(answered)
+        self.showNormal()
+        prompt.open()
+
     def _connection_changed(self) -> None:
         self._refresh_capture()
         phase = self.connection.phase
+        if self._share_prompt and phase != 'authorizing':
+            prompt, self._share_prompt = self._share_prompt, None
+            prompt.reject()
+        sharing = self.connection.role == 'host' and phase not in (
+            'idle', 'connecting', 'probing', 'authorizing', 'stopping')
+        self.stop_sharing.setVisible(sharing)
+        self.stop_sharing.setText('取消共享' if phase == 'portal' else '结束共享')
+        if sharing and phase == 'portal':
+            self.notice_bar.show_message('等待系统授权和共享画面，请在系统窗口中选择屏幕。', 'info')
+        if sharing and phase == 'active':
+            self.host_page.allow_inject.setEnabled(True)
+            peer = self.connection.socket.peerAddress().toString() if self.connection.socket else ''
+            mode = '控制' if self.connection._control else '观看'
+            self.stop_sharing.setText(f'{peer} · {mode} · 结束共享')
+            self.notice_bar.show_message(f'正在共享桌面 · {peer} · ' + ('允许控制' if self.connection._control else '仅观看'), 'info')
         self._on_peers(self.discovery.peers())
         if self._stream_window:
             self._stream_window.set_session_active(
                 phase == "active" or self.connection._live is not None or self.connection._live_committing,
                 settings_ready=phase not in {"idle", "stopping"})
             status = '调整中' if phase in {'updating', 'validating', 'negotiating'} else '连接中'
+            if phase == 'connecting' and self.connection.verification_code:
+                status = '核对码 ' + self.connection.verification_code
             if phase == 'active':
-                status = '已连接' if detect().is_windows else '观看中'
+                status = '已连接' if self.connection._control or detect().is_windows else '观看中'
             self._stream_window.set_status(status, 'ok' if phase == 'active' else 'busy')
             if phase in {"stopping", "idle"}:
                 self._close_stream_window()
@@ -944,7 +1041,6 @@ class MainWindow(QMainWindow):
             self.connection.start()
         self.discovery.start()
         self.devices_page.set_discovery_state(self.discovery.running)
-        self.settings_page.set_discovery_state(self.discovery.running)
         self._on_peers(self.discovery.peers())
         self._sync_discovery_hosting("idle")
         self._persist_ui()

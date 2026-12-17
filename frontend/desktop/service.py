@@ -287,6 +287,7 @@ class SessionService(QObject):
         self._reset_input_progress()
         self._input_error_id = ""
         self._capture_region = None
+        self._portal = None
         self._viewer_live: ViewerSettings | None = None
         self._clipboard: ClipboardBridge | None = None
         self._pads = None
@@ -490,18 +491,27 @@ class SessionService(QObject):
         threading.Thread(target=run, name="device-enum", daemon=True).start()
 
     # ---- 启动 ----
-    def start_host(self, settings: HostSettings, *, preferred_capture=False) -> None:
+    def start_host(self, settings: HostSettings, *, preferred_capture=False, portal=None) -> None:
         if 'host' not in detect().desktop_roles:
             self.log.emit('当前平台不支持本机推流', 'warn')
             return
         if self.running:
             self.log.emit("已有会话在运行，请先停止", "warn")
             return
+        if not detect().is_windows:
+            settings = replace(settings, capture_backend='auto', clipboard_enabled=False, gamepad_enabled=False)
+        if portal is not None:
+            if (detect().portal_mode == 'none' or not portal.size or not portal.poll()
+                    or settings.transport != 'webrtc' or settings.allow_inject and not portal.control):
+                raise ValueError('系统共享权限与会话不匹配')
+        elif detect().portal_mode != 'none':
+            raise ValueError('Wayland 共享需先在本机确认远端请求')
+        config, filters = _host_config(settings, portal.size if portal else None)
+        self._portal = portal
         self._settings_snapshot = {"mode": "host", **asdict(settings)}
         self._preferred_capture = preferred_capture
         self._host_live = settings
         self._begin("host")
-        config, filters = _host_config(settings)
         settings = replace(settings, width=config.encode.width or settings.width,
                            height=config.encode.height or settings.height)
         self._host_live = settings
@@ -517,8 +527,13 @@ class SessionService(QObject):
         if 'viewer' not in detect().desktop_roles:
             self.log.emit('当前平台不支持观看', 'warn')
             return
-        if 'controller' not in detect().desktop_roles:
+        roles = detect().desktop_roles
+        if 'controller' not in roles:
             settings = replace(settings, control_enabled=False, clipboard_enabled=False, gamepad_enabled=False)
+        elif detect().platform.value == "linux":
+            # Linux keyboard/mouse input is supported, while clipboard and gamepad
+            # transports remain Windows-only in this release.
+            settings = replace(settings, clipboard_enabled=False, gamepad_enabled=False)
         if self.running:
             self.log.emit("已有会话在运行，请先停止", "warn")
             return
@@ -596,6 +611,7 @@ class SessionService(QObject):
         self._pipeline = None
         self._session_audio = None
         self._host_live = None
+        self._portal = None
         self._viewer_live = None
         self._mode = ""
         self.state_changed.emit("idle", reason)
@@ -677,7 +693,7 @@ class SessionService(QObject):
             renderer = _QtRenderer(self._frame_sink()) if self._mode == "viewer" else None
             runtime = RtcSession(self, config, settings, renderer)
             self._rtc_runtime = runtime
-            if ((self._mode == "host" and settings.allow_inject)
+            if detect().is_windows and ((self._mode == "host" and settings.allow_inject)
                     or (self._mode == "viewer" and settings.control_enabled)):
                 self._start_clipboard()
                 self._start_gamepad_host() if self._mode == "host" else self._start_gamepad_viewer()
@@ -772,7 +788,10 @@ class SessionService(QObject):
     @property
     def capture_backends(self):
         from backend.config.schema import WINDOWS_CAPTURE_BACKENDS
-        return ('auto', *WINDOWS_CAPTURE_BACKENDS) if 'host' in detect().desktop_roles else ()
+        info = detect()
+        if 'host' not in info.desktop_roles:
+            return ()
+        return ('auto', *WINDOWS_CAPTURE_BACKENDS) if info.is_windows else ('auto',)
 
     @property
     def actual_capture(self):
@@ -963,9 +982,9 @@ class SessionService(QObject):
     def set_host_control(self, enabled: bool) -> None:
         if self._host_live is not None:
             self._host_live.allow_inject = enabled
-            self._host_live.gamepad_enabled = enabled
-            self._host_live.clipboard_enabled = enabled
-            if enabled:
+            self._host_live.gamepad_enabled = enabled and detect().is_windows
+            self._host_live.clipboard_enabled = enabled and detect().is_windows
+            if enabled and detect().is_windows:
                 self._start_clipboard()
                 self._start_gamepad_host()
             else:
@@ -1171,12 +1190,32 @@ class SessionService(QObject):
                                          context={**self.error_context, "stage": "input"})
         self.log.emit(f"远控输入失败：{exc}", "warn")
 
-    def _inject_remote_input(self, event: InputEvent) -> bool:
+    def _ensure_remote_injector(self) -> bool:
+        if self._injector is not None:
+            return True
         if 'host' not in detect().desktop_roles:
             return False
-        if self._injector is None:
-            from backend.input_injection.windows.send_input import SendInputInjector
-            self._injector = SendInputInjector(region=self._capture_region)
+        try:
+            if detect().platform.value == "linux":
+                if self._portal is not None:
+                    from backend.input_injection.linux.portal_input import PortalInjector
+                    self._injector = PortalInjector(self._portal)
+                else:
+                    from backend.input_injection.linux.xtest_inject import XTestInjector
+                    injector = XTestInjector(region=self._capture_region)
+                    injector.open()
+                    self._injector = injector
+            else:
+                from backend.input_injection.windows.send_input import SendInputInjector
+                self._injector = SendInputInjector(region=self._capture_region)
+            return True
+        except Exception as exc:
+            self._input_failure(exc)
+            return False
+
+    def _inject_remote_input(self, event: InputEvent) -> bool:
+        if not self._ensure_remote_injector():
+            return False
         success = self._injector.inject(event)
         if success:
             self._stats.injected_events += 1
@@ -1191,6 +1230,8 @@ class SessionService(QObject):
                     self._input_failure(exc)
 
     def _on_remote_input(self, message, settings: HostSettings) -> None:
+        if self._host_live is not None:
+            settings = self._host_live
         capture = getattr(self._pipeline, 'capture', None)
         wake = getattr(capture, 'wake', None)
         if isinstance(message, ControlCommand):
@@ -1200,6 +1241,10 @@ class SessionService(QObject):
                     capture.cursor_mode = mouse_mode(message.args.get("mode"))
                     if wake:
                         wake()
+                return
+            if (message.name == "input_focus" and isinstance(message.args, dict)
+                    and message.args.get("active") is True and settings.allow_inject
+                    and detect().platform.value == "linux" and not self._ensure_remote_injector()):
                 return
             if (self._input_session is not None and isinstance(message.args, dict)
                     and (settings.allow_inject or not message.args.get("active"))):
@@ -1235,6 +1280,8 @@ class SessionService(QObject):
 
     # ---- 内部：剪贴板 ----
     def _start_clipboard(self) -> None:
+        if not detect().is_windows:
+            return
         if self._clipboard is not None and self._clipboard.running:
             return
         bridge = ClipboardBridge(self._send_clipboard)
@@ -1250,7 +1297,7 @@ class SessionService(QObject):
             bridge.stop()
 
     def set_clipboard_enabled(self, enabled: bool) -> None:
-        if enabled and 'controller' in detect().desktop_roles:
+        if enabled and detect().is_windows:
             self._start_clipboard()
         else:
             self._stop_clipboard()
@@ -1480,6 +1527,12 @@ def _percentile(values: list[float], percent: float) -> float:
 
 # ---- 配置构造 ----
 def _display_region(index: int) -> tuple[int, int, int, int] | None:
+    if not detect().is_windows:
+        from backend.media.device.display import _list_x11_displays
+        displays = _list_x11_displays()
+        if not 0 <= index < len(displays):
+            raise RuntimeError('无法获取所选 X11 屏幕，请检查显示器连接')
+        return displays[index].region
     displays = list_displays()
     if not displays:
         return None
@@ -1487,8 +1540,8 @@ def _display_region(index: int) -> tuple[int, int, int, int] | None:
     return chosen.region
 
 
-def _host_config(settings: HostSettings) -> tuple[AppConfig, list]:
-    region = _display_region(settings.display_index)
+def _host_config(settings: HostSettings, portal_size=None) -> tuple[AppConfig, list]:
+    region = (0, 0, *portal_size) if portal_size else _display_region(settings.display_index)
     config = AppConfig(mode="send")
     config.capture.backend = settings.capture_backend
     from .paths import data_dir
@@ -1507,7 +1560,7 @@ def _host_config(settings: HostSettings) -> tuple[AppConfig, list]:
         config.encode.gop = max(1, int(settings.fps * 2))
     config.transport.kind = settings.transport
     config.transport.path = settings.file_path
-    config.audio.enabled = settings.transport != "file"
+    config.audio.enabled = detect().is_windows and settings.transport != "file"
     config.validate()
 
     filters: list = []
@@ -1516,7 +1569,7 @@ def _host_config(settings: HostSettings) -> tuple[AppConfig, list]:
         height = min(settings.height, region[3]) & ~1
         config.encode.width, config.encode.height = width, height
         config.capture.width, config.capture.height = width, height
-        if (width, height) != (region[2], region[3]):
+        if detect().is_windows and (width, height) != (region[2], region[3]):
             filters.append(Scaler(width, height))
     return config, filters
 

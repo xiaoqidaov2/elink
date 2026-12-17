@@ -100,6 +100,29 @@ def _is_android() -> bool:
     return "android" in _platform.platform().lower()
 
 
+def native_x11() -> bool:
+    if (not os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+            or os.environ.get("XDG_SESSION_TYPE", "").lower() != "x11"
+            or os.environ.get("QT_QPA_PLATFORM", "").lower() in {"offscreen", "minimal"}
+            or os.environ.get("ELINK_SELF_TEST") == "1"):
+        return False
+    display = os.environ['DISPLAY']
+    return display.startswith(':') and all(part.isdigit() for part in display[1:].split('.', 1))
+
+
+@functools.lru_cache(maxsize=1)
+def _linux_x11_host_session() -> bool:
+    # Probe capabilities without capturing pixels or sending events.
+    import subprocess
+    from backend.input_injection.linux.xtest_inject import XTestInjector, InjectionError
+    try:
+        with XTestInjector():
+            result = subprocess.run(['ffmpeg', '-hide_banner', '-devices'], capture_output=True, timeout=3)
+            return result.returncode == 0 and b'x11grab' in result.stdout
+    except (OSError, AttributeError, InjectionError, subprocess.SubprocessError):
+        return False
+
+
 def detect_platform() -> Platform:
     """当前运行平台。注意 Android 也会返回 linux 的内核信息，需先判 Android。"""
     if sys.platform.startswith("win"):
@@ -142,11 +165,33 @@ class PlatformInfo:
         return self.platform is Platform.WINDOWS
 
     @property
+    def portal_mode(self) -> str:
+        if (self.platform is not Platform.LINUX or native_x11()
+                or os.environ.get('XDG_SESSION_TYPE', '').lower() != 'wayland'
+                or os.environ.get('QT_QPA_PLATFORM', '').lower() in {'offscreen', 'minimal'}
+                or os.environ.get('ELINK_SELF_TEST') == '1'):
+            return 'none'
+        from pathlib import Path
+        display = os.environ.get('WAYLAND_DISPLAY')
+        runtime = os.environ.get('XDG_RUNTIME_DIR')
+        if not display or not runtime or not (Path(runtime) / display).is_socket():
+            return 'none'
+        from backend.media.video.capture.linux.portal import probe
+        return probe()
+
+    @property
     def desktop_roles(self) -> tuple[str, ...]:
         """Only advertise roles wired into the desktop session, not theoretical OS support."""
         if self.is_windows:
             return ('host', 'viewer', 'controller')
-        return ('viewer',) if self.platform is Platform.LINUX else ()
+        if self.platform is Platform.LINUX:
+            if not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+                return ()
+            roles = ['viewer', 'controller']
+            if (native_x11() and _linux_x11_host_session()) or self.portal_mode != 'none':
+                roles.insert(0, 'host')
+            return tuple(roles)
+        return ()
 
     @property
     def is_android(self) -> bool:

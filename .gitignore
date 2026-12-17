@@ -16,6 +16,9 @@ build*/
 *.exe
 *.msi
 releases*/
+!/releases/
+/releases/*
+!/releases/v*.md
 
 # Python
 __pycache__/

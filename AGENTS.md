@@ -63,7 +63,7 @@
 
 ### Windows、Linux 正式发布
 
-正式桌面发布统一使用 `.github/workflows/windows-release.yml`（Desktop Release），不得以本机打包替代。Linux x86_64 仅交付观看端，Android 原型不纳入。授权后明确暂存本次文件，运行 `python -m scripts.release publish --version <版本> --message "<提交说明>"`。保留无关工作区改动。
+正式桌面发布统一使用 `.github/workflows/windows-release.yml`（Desktop Release），不得以本机打包替代。自 0.7.5 起，Linux x86_64 交付观看和主控功能，实验性被控按原生 X11 或 Wayland 的实际能力及授权启用。发布说明分别注明实机验收范围和系统授权限制，不以 Xvfb 自检代替被控验收。Android 原型不纳入。授权后明确暂存本次文件，运行 `python -m scripts.release publish --version <版本> --message "<提交说明>"`。保留无关工作区改动。
 
 1. 保持 `pyproject.toml` 的版本、`frontend/desktop/__init__.py` 的版本和 `releases/v<version>.md` 一致。
 2. 先验证并推送 main；同一提交的 Windows Tests、Desktop Release 双端预构建与汇总通过后，才推送对应的 `v<version>` 标签，确认标签指向本次发布提交。不得移动已发布标签。

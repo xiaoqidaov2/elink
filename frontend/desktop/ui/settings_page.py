@@ -74,7 +74,7 @@ class SettingsPage(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(14)
         outer.addWidget(title("设置"))
-        outer.addWidget(label("本机行为、设备发现与诊断入口。", "pageSubtitle"))
+        outer.addWidget(label("本机行为、数据与诊断。", "pageSubtitle"))
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -107,12 +107,10 @@ class SettingsPage(QWidget):
         self.gamepad_backend.setEnabled(detect().is_windows)
         general.add(label("本机手柄注入后端"))
         general.add(self.gamepad_backend)
+        self.clear_access = QPushButton('清除已记住的桌面授权')
+        self.clear_access.setToolTip('清除本机保存的授权和身份核对记录，结束当前自动共享')
+        general.add(self.clear_access)
         content.addWidget(general)
-
-        discovery = Card("设备发现", "通过各网络接口自动寻找运行 Elink 的机器")
-        self.discovery_hint = hint("发现服务已开启。")
-        discovery.add(self.discovery_hint)
-        content.addWidget(discovery)
 
         data = Card("数据与诊断", "设置、日志与截图都保存在本机")
         path_label = QLabel(str(root))
@@ -158,7 +156,6 @@ class SettingsPage(QWidget):
             value.setWordWrap(True)
             row.addWidget(value, 1)
             about.body().addLayout(row)
-        about.add(hint("界面参考网易 UU 远程 4.x，并吸收 E:\\elink 的设备发现与设置逻辑。"))
         self.update_previews = QCheckBox("包含预览版本")
         about.add(self.update_previews)
         update_buttons = QHBoxLayout()
@@ -225,9 +222,6 @@ class SettingsPage(QWidget):
             if available
             else "当前平台不支持开机自启动"
         )
-
-    def set_discovery_state(self, enabled: bool, message: str = "") -> None:
-        self.discovery_hint.setText(message or ("发现服务已开启。" if enabled else "发现服务已关闭。"))
 
     def set_startup_state(self, enabled: bool) -> None:
         self.startup_row.toggle.blockSignals(True)

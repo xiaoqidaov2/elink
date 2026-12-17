@@ -69,7 +69,8 @@ def verify_platform(directory, report, platform, version, source):
                 test['ui_pages'] >= 4 and test['decoded_frames'] > 0 and test['backend_import'] == 'ok'
                 and test['ffmpeg'], f'{platform}: failed {key}')
         if platform == 'linux':
-            require(test['roles'] == ['viewer'] and test['qt_platform'] == 'xcb', 'Expected Xvfb viewer')
+            roles = ['viewer'] if version in ('0.7.3', '0.7.4') else ['viewer', 'controller']
+            require(test['roles'] == roles and test['qt_platform'] == 'xcb', 'Expected Xvfb client without hosting')
         else:
             require(test['system_ffmpeg_excluded'] and report['bundled_ffmpeg']['sha256'], 'External FFmpeg')
     hashes = {}

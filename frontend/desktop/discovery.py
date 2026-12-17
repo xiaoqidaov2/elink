@@ -316,6 +316,8 @@ class DiscoveryService(QObject):
 
     def _payload(self, kind: str, **extra: Any) -> dict[str, Any]:
         roles = detect().desktop_roles
+        if not self._session_port:
+            roles = tuple(role for role in roles if role != 'host')
         payload: dict[str, Any] = {
             "proto": PROTOCOL,
             "kind": kind,
@@ -327,6 +329,7 @@ class DiscoveryService(QObject):
             "session_port": self._session_port if 'host' in roles else 0,
             "roles": list(roles),
             "probe_only": 'host' in roles and self._session_port > 0,
+            "desktop_tls": 'host' in roles and self._session_port > 0,
             "busy": self._busy,
         }
         payload.update(extra)
@@ -358,6 +361,7 @@ class DiscoveryService(QObject):
             "busy": bool(message.get("busy")),
             "roles": message.get('roles', ['host'] if message.get('session_port') else []),
             "probe_only": message.get('probe_only', False),
+            "desktop_tls": message.get('desktop_tls') is True,
             "ip": ip,
             "interface": interface,
             "_seen": time.monotonic(),

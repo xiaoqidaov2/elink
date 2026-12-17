@@ -1,4 +1,4 @@
-"""Build and verify Linux x86_64 viewer archives and Debian packages."""
+"""Build and verify Linux x86_64 desktop archives and Debian packages."""
 
 import argparse
 import hashlib
@@ -20,6 +20,9 @@ CONFIG = ROOT / 'packaging/linux'
 
 
 def self_test(executable: Path) -> dict:
+    helper = Path('backend/media/video/capture/linux/portal_worker.py')
+    if (executable.parent / '_internal' / helper).read_bytes() != (ROOT / helper).read_bytes():
+        raise RuntimeError('Wayland portal helper does not match the source')
     with tempfile.TemporaryDirectory(prefix='elink-test-') as data:
         report = Path(data) / 'self-test.json'
         env = dict(os.environ, ELINK_DATA_DIR=data)
@@ -28,7 +31,7 @@ def self_test(executable: Path) -> dict:
                                 env=env, cwd=data, timeout=180)
         r = json.loads(report.read_text(encoding='utf-8')) if report.exists() else {}
         if (result.returncode or not r.get('ok') or not r.get('frozen') or r['version'] != __version__
-                or r['desktop_roles'] != ['viewer'] or r['registry']['module_import'] != 'ok'
+                or r['desktop_roles'] != ['viewer', 'controller'] or r['registry']['module_import'] != 'ok'
                 or r['ui']['pages'] < 4 or r['media']['decoded_frames'] < 1
                 or not r['ffmpeg']['has_libx264']):
             raise RuntimeError(f"Linux self-test failed ({result.returncode}): {r.get('error', r)}")
@@ -49,8 +52,9 @@ Architecture: amd64
 Maintainer: Elink <yuyuyu501@users.noreply.github.com>
 Section: net
 Priority: optional
-Depends: libc6 (>= {platform.libc_ver()[1]}), ffmpeg, libgl1, libegl1, libxkbcommon-x11-0, libxcb-cursor0, libxcb-icccm4, libxcb-keysyms1, libxcb-image0, libxcb-render-util0, libxcb-xinerama0, libxcb-randr0, libxcb-shape0, libxcb-xkb1, libx11-xcb1, libwayland-client0, libpulse0, libportaudio2, libfontconfig1, libdbus-1-3
-Description: Elink desktop viewer for Windows hosts
+Depends: libc6 (>= {platform.libc_ver()[1]}), ffmpeg, libgl1, libegl1, libxkbcommon-x11-0, libxcb-cursor0, libxcb-icccm4, libxcb-keysyms1, libxcb-image0, libxcb-render-util0, libxcb-xinerama0, libxcb-randr0, libxcb-shape0, libxcb-xkb1, libx11-xcb1, libxtst6, libwayland-client0, libpulse0, libportaudio2, libfontconfig1, libdbus-1-3
+Suggests: python3-gi, gir1.2-xdp-1.0, gir1.2-gstreamer-1.0, gir1.2-gst-plugins-base-1.0, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, xdg-desktop-portal
+Description: Elink remote desktop client with optional X11 and Wayland sharing
 ''', encoding='utf-8')
     desktop.write_text((CONFIG / 'elink.desktop').read_text(encoding='utf-8').replace(
         '@VERSION@', __version__), encoding='utf-8')

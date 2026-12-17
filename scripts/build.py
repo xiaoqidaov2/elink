@@ -125,10 +125,15 @@ def build(dist_dir: Path | None = None, *, clean: bool = True, console: bool = F
         "tests",
         "--exclude-module",
         "tkinter",
+        "--exclude-module",
+        "backend.media.video.capture.linux.portal_worker",
         str(ROOT / "main.py"),
     ]
     if clean:
         args.insert(3, "--clean")
+    if sys.platform == 'linux':
+        folder = 'backend/media/video/capture/linux'
+        args[-1:-1] = ['--add-data', f'{ROOT / folder / "portal_worker.py"}{os.pathsep}{folder}']
     if os.name == 'nt':
         dll = build_d3d11(dist / 'build' / 'd3d11')
         args[-1:-1] = ['--add-binary', f'{dll}{os.pathsep}backend/media/video/codec',

@@ -440,7 +440,7 @@ class DevicesPage(QWidget):
         ready = self._local_ready
         state = "等待连接" if ready else "监听未就绪"
         if 'host' not in detect().desktop_roles:
-            state = '仅观看，不接受传入连接'
+            state = '可观看和控制其他设备，不接受传入连接' if 'controller' in detect().desktop_roles else '不接受传入连接'
         elif self._local_hosting:
             state = "会话运行中"
         lines = [

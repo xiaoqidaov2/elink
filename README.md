@@ -1,21 +1,32 @@
 # Elink
 
-Elink 是一款远程桌面与低延迟串流工具。Windows 客户端可以控制、观看或共享桌面，Linux 客户端可以观看 Windows 桌面。
+Elink 是一款远程桌面与低延迟串流工具。Windows 和 Linux 客户端都可以观看或控制远程桌面。Linux 共享本机桌面为实验功能，取决于桌面环境和系统授权。
 
-[下载 Windows 或 Linux 版](https://github.com/yuyuyu501/elink/releases/latest) · [0.7.4 更新说明](releases/v0.7.4.md) · [历史版本](https://github.com/yuyuyu501/elink/releases)
+[下载 Windows 或 Linux 版](https://github.com/yuyuyu501/elink/releases/latest) · [0.7.5 更新说明](releases/v0.7.5.md) · [历史版本](https://github.com/yuyuyu501/elink/releases)
 
-Linux 不接管键鼠，也不作为被控端。[Android 原生工程](frontend/android/) 仅用于设备发现和信令握手验证，尚不支持音视频或远控。各端共用 [v1 互通约定](protocol/v1.md)。
+[Android 原生工程](frontend/android/) 仅用于设备发现和信令握手验证，尚不支持音视频或远控。各端共用 [v1 互通约定](protocol/v1.md)。
 
-## Linux 安装与观看
+## Linux 安装与远控
 
-Ubuntu 24.04 amd64 可在下载目录执行 `sudo apt install ./Elink-0.7.4-linux-amd64.deb`，从应用菜单启动 Elink。卸载用 `sudo apt remove elink`。其他兼容的 x86_64 桌面系统可使用便携包：
+Ubuntu 24.04 amd64 可在下载目录执行 `sudo apt install ./Elink-0.7.5-linux-amd64.deb`，从应用菜单启动 Elink。卸载用 `sudo apt remove elink`。其他兼容的 x86_64 桌面系统可使用便携包：
 
 ```bash
-tar -xzf Elink-0.7.4-linux-x64.tar.gz
+tar -xzf Elink-0.7.5-linux-x64.tar.gz
 ./Elink/Elink
 ```
 
-便携包需要兼容 Ubuntu 24.04 的运行库（glibc 2.39 或更新）、带 libx264 的系统 FFmpeg、Qt 所需的 XCB 或 Wayland 图形库和音频运行库。打开「我的设备」，选择同一可信网络中的 Windows 设备并点击「观看模式」。Linux 升级请安装新版 deb 或将便携包解压到新目录，不使用 Windows 自动安装器。
+便携包需要兼容 Ubuntu 24.04 的运行库（glibc 2.39 或更新）、带 libx264 的系统 FFmpeg、Qt 所需的 XCB 或 Wayland 图形库和音频运行库。升级时安装新版 deb 或将便携包解压到新目录。Linux 暂不支持系统声音、跨端剪贴板、虚拟手柄或应用内自动安装更新。
+
+在「我的设备」选择在线电脑，点击「进入桌面」请求键鼠控制，或选择「观看模式」。作为被控端时，Linux 还需要以下条件：
+
+- **Wayland**：需要系统 Python 3、PyGObject、libportal、GStreamer、PipeWire 插件和桌面 Portal 后端。在系统窗口选择要共享的屏幕；授权仅包含画面时只能观看。重连时系统可能再次要求确认。
+- **原生 X11**：需要本地图形会话、支持 `x11grab` 的 FFmpeg 和 XTest。该模式尚未完成原生 X11 实机验收。
+
+## 桌面共享授权
+
+两端支持加密桌面连接时，请核对两边显示的核对码。被控端可拒绝、仅允许观看或允许控制。勾选「记住这次授权」后，同一设备按原权限重连可省去 Elink 确认；仅观看不会自动升级为控制。可在设置中清除已记住的桌面授权。此选项不代替 Wayland 系统授权。旧版普通连接每次都要确认。
+
+能发现设备但连接超时时，请检查被控端是否正在监听，以及路由和防火墙是否允许主控端访问会话端口（默认 `49321/TCP`）。Elink 不会自动修改防火墙。
 
 ## Windows 第一次连接
 

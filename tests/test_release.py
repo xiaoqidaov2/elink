@@ -21,7 +21,7 @@ class ReleaseTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, GITHUB_SHA='abc', GITHUB_RUN_ID='42', GITHUB_RUN_ATTEMPT='1'))
         self.enterContext(patch.object(release, 'ROOT', self.root))
         test = dict(ok=True, frozen=True, exit_code=0, backend_import='ok', ui_pages=4, decoded_frames=12,
-                    ffmpeg='test', qt_platform='xcb', roles=['viewer'], system_ffmpeg_excluded=True)
+                    ffmpeg='test', qt_platform='xcb', roles=['viewer', 'controller'], system_ffmpeg_excluded=True)
         for system, items in release.PLATFORMS.items():
             directory = self.root / f'elink-{system}-x64'
             directory.mkdir()

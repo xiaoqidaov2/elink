@@ -11,6 +11,11 @@ CASES = json.loads((ROOT / 'protocol/fixtures/v1.json').read_text(encoding='utf-
 
 
 class WireTests(unittest.TestCase):
+    def test_unknown_field_does_not_override_standard_fields(self):
+        message = dict(CASES['discovery'][0]['message'], pair_tls=True)
+        self.assertTrue(wire.valid_discovery(message))
+        self.assertFalse(wire.valid_discovery(dict(message, busy='false')))
+
     def test_discovery(self):
         for case in CASES['discovery']:
             payload = wire.discovery_bytes(case['message'])

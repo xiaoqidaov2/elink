@@ -411,16 +411,22 @@ class RtcSession:
                                                        notify=self.control.send_command)
             self.control.on_message(lambda event: self.service._on_remote_input(event, self.settings)
                                     if self.service._control is self.control and not self.service._stop.is_set() else None)
-            capture = build_capture(self.config)
-            from backend.media.video.codec.d3d11_encoder import available
-            capture.gpu_enabled = available(self.config.encode)
+            if getattr(self.service, '_portal', None) is not None:
+                from backend.media.video.capture.linux.portal import PortalCapture
+                capture = PortalCapture(self.service._portal, self.config.capture)
+            else:
+                capture = build_capture(self.config)
+            from backend.platform import detect
+            if detect().is_windows:
+                from backend.media.video.codec.d3d11_encoder import available
+                capture.gpu_enabled = available(self.config.encode)
             preferred = getattr(self.service, '_preferred_capture', False)
             if preferred:
                 capture.preferred_start = True
             self.service._pipeline.capture = capture
             video = DesktopTrack(capture, self.fail, self.metrics)
             self.tracks.append(video)
-            if preferred:
+            if preferred or not detect().is_windows:
                 await video.ready.wait()
                 if self._failure:
                     raise self._failure
@@ -434,9 +440,12 @@ class RtcSession:
             sender = self.pc.addTrack(video)
             sender._RTCRtpSender__encoder = SelectedEncoder(self.encoder, stats, self.fail, video)
             self._encode_ahead = EncodeAhead(sender)
-            self.tracks.append(LoopbackTrack(
-                lambda exc: self.service.log.emit(f"系统声音采集不可用：{exc}", "warn")))
-            self.pc.addTrack(self.tracks[-1])
+            if detect().is_windows:
+                self.tracks.append(LoopbackTrack(
+                    lambda exc: self.service.log.emit(f"系统声音采集不可用：{exc}", "warn")))
+                self.pc.addTrack(self.tracks[-1])
+            else:
+                self.pc.addTransceiver('audio', direction='inactive')
             self.control.attach(self.pc.createDataChannel("control", ordered=True))
             # Keep both streams reliable on the shared SCTP association. Motion
             # stays unordered: the receiver discards late positions by sequence.
@@ -527,7 +536,8 @@ class RtcSession:
         if switching:
             previous.update(capture_backend=capture.config.backend, restore_backend=capture.backend)
             capture_changed = True
-        if switching or getattr(capture, 'backend', None) == 'wgc':
+        if ((switching or getattr(capture, 'backend', None) == 'wgc')
+                and getattr(capture, 'backend', None) not in ('x11grab', 'pipewire')):
             from backend.media.video.codec.d3d11_encoder import available
             previous['gpu_enabled'] = track.capture.gpu_enabled
             gpu = available(replace(self.config.encode, encoder=selection['encoder']))

@@ -223,6 +223,7 @@ def run_self_test(output: Path) -> int:
     ``ELINK_SELFTEST_HEADLESS=1`` 时才切到 offscreen——注意 offscreen 下
     系统字体库是空的，截图里的文字会变成方块，这属于环境限制而非程序缺陷。
     """
+    os.environ["ELINK_SELF_TEST"] = "1"
     if os.environ.get("ELINK_SELFTEST_HEADLESS") == "1":
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
     output.parent.mkdir(parents=True, exist_ok=True)

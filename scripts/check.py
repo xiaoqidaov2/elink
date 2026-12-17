@@ -15,6 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SUITES = (
     'tests/test_wire_contract.py',
     'tests/test_platform_client.py',
+    'tests/test_linux_remote.py',
+    'tests/test_linux_portal.py',
+    'tests/test_network_access.py',
     "tests/test_mpegts_roundtrip.py",
     "tests/test_protocols.py",
     "tests/test_audio_and_session.py",

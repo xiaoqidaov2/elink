@@ -272,7 +272,7 @@ class PreviewWidget(QWidget):
             return
         self.release_input()
         self.mouse_mode = mode
-        self._relative = relative_mouse(mode, self._cursor_visible)
+        self._relative = self._raw_mouse is not None and relative_mouse(mode, self._cursor_visible)
 
     def set_sensitivity(self, value) -> None:
         self._sensitivity = MouseSensitivity(value)
@@ -303,7 +303,7 @@ class PreviewWidget(QWidget):
             if isinstance(boundary, int) and boundary > self._frame_pts:
                 self._cursor_boundary = boundary
         self._mouse_confirmed = True
-        relative = relative_mouse(self.mouse_mode, self._cursor_visible)
+        relative = self._raw_mouse is not None and relative_mouse(self.mouse_mode, self._cursor_visible)
         if relative != self._relative:
             captured = self.captured
             self.release_input()
@@ -456,13 +456,33 @@ class PreviewWidget(QWidget):
 
     def _key(self, event, pressed: bool) -> None:
         if self.captured and not event.isAutoRepeat():
-            vk = int(event.nativeVirtualKey() or 0)
-            if not vk:
-                vk = {Qt.Key.Key_Tab: 9, Qt.Key.Key_Return: 13, Qt.Key.Key_Escape: 27,
-                      Qt.Key.Key_Backspace: 8, Qt.Key.Key_Shift: 16, Qt.Key.Key_Control: 17,
-                      Qt.Key.Key_Alt: 18, Qt.Key.Key_Left: 37, Qt.Key.Key_Up: 38,
-                      Qt.Key.Key_Right: 39, Qt.Key.Key_Down: 40}.get(event.key(), int(event.key()))
-            scan = int(event.nativeScanCode() or 0)
+            windows = detect().is_windows
+            vk = int(event.nativeVirtualKey() or 0) if windows else 0
+            # The wire input contract carries Windows-compatible virtual keys.
+            # X11 keysyms returned by Qt exceed one byte for navigation/function keys.
+            if not 0 < vk <= 255:
+                vk = {Qt.Key.Key_Tab: 0x09, Qt.Key.Key_Backtab: 0x09,
+                      Qt.Key.Key_Return: 0x0D, Qt.Key.Key_Enter: 0x0D,
+                      Qt.Key.Key_Escape: 0x1B, Qt.Key.Key_Backspace: 0x08,
+                      Qt.Key.Key_Shift: 0x10, Qt.Key.Key_Control: 0x11,
+                      Qt.Key.Key_Alt: 0x12, Qt.Key.Key_Meta: 0x5B,
+                      Qt.Key.Key_Left: 0x25, Qt.Key.Key_Up: 0x26,
+                      Qt.Key.Key_Right: 0x27, Qt.Key.Key_Down: 0x28,
+                      Qt.Key.Key_Home: 0x24, Qt.Key.Key_End: 0x23,
+                      Qt.Key.Key_PageUp: 0x21, Qt.Key.Key_PageDown: 0x22,
+                      Qt.Key.Key_Insert: 0x2D, Qt.Key.Key_Delete: 0x2E,
+                      **{getattr(Qt.Key, f'Key_F{i}'): 0x6F + i for i in range(1, 13)}}.get(
+                          event.key(), int(event.key()) if 0 <= int(event.key()) <= 255 else 0)
+            # Navigation VKs can equal ASCII punctuation, e.g. VK_DELETE and '.'.
+            if not windows and 0 < event.key() < 128:
+                symbols = (';:', '=+', ',<', '-_', '.>', '/?', '`~', '[{', '\\|', ']}', "'\"")
+                for code, pair in zip((186, 187, 188, 189, 190, 191, 192, 219, 220, 221, 222), symbols):
+                    if event.key() in map(ord, pair):
+                        vk = code
+                        break
+                if chr(event.key()) in ')!@#$%^&*(':
+                    vk = 0x30 + ')!@#$%^&*('.index(chr(event.key()))
+            scan = int(event.nativeScanCode() or 0) if windows else 0
             if 0 < vk <= 255 and vk not in (0x77, 0x79, 0x7A):
                 self._send(InputEvent(EventType.KEY, key_code=vk, scan_code=scan & 255,
                                       pressed=pressed, extra={"extended": bool(scan & 0x100)}))

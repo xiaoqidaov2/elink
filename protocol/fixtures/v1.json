@@ -1,13 +1,16 @@
 {
   "limits": {"datagram":2048, "line":131072},
   "discovery": [
+    {"result":"probe", "message":{"proto":"elink-discovery-v1","kind":"announce","id":"dddddddd","name":"Desktop","platform":"Windows","hosting":false,"session_port":49321,"probe_only":true,"desktop_tls":true}},
     {"result":"legacy", "message":{"proto":"elink-discovery-v1","kind":"announce","id":"aaaaaaaa","name":"书房","platform":"Windows 11","version":"0.7.2","hosting":false,"session_port":49321}},
     {"result":"probe", "message":{"proto":"elink-discovery-v1","kind":"announce","id":"aaaaaaaa","name":"桌面 🖥","platform":"Windows 11","hosting":false,"session_port":49321,"busy":false,"roles":["host","viewer","controller"],"probe_only":true,"future":1}},
     {"result":"query", "message":{"proto":"elink-discovery-v1","kind":"query","id":"bbbbbbbb","name":"Android","hosting":false,"session_port":0,"roles":[]}},
     {"result":"invalid", "message":{"proto":"elink-discovery-v1","kind":"announce","id":"aaaaaaaa","name":"X"}},
     {"result":"invalid", "message":{"proto":"elink-discovery-v1","kind":"announce","id":"aaaaaaaa","name":"X","hosting":false,"session_port":true}},
     {"result":"invalid", "message":{"proto":"elink-discovery-v1","kind":"announce","id":"aaaaaaaa","name":"X","hosting":false,"roles":[1]}},
-    {"result":"invalid", "message":{"proto":"elink-discovery-v1","kind":"announce","id":"aaaaaaaa","name":"X","hosting":false,"probe_only":"true"}}
+    {"result":"invalid", "message":{"proto":"elink-discovery-v1","kind":"announce","id":"aaaaaaaa","name":"X","hosting":false,"probe_only":"true"}},
+    {"result":"probe", "message":{"proto":"elink-discovery-v1","kind":"announce","id":"cccccccc","name":"Desktop","platform":"Windows","hosting":false,"session_port":49321,"probe_only":true,"pair_tls":true}},
+    {"result":"legacy", "message":{"proto":"elink-discovery-v1","kind":"announce","id":"cccccccc","name":"Desktop","hosting":false,"session_port":49321,"pair_tls":"true"}}
   ],
   "session": {
     "watch":{"proto":"elink-session-v1","kind":"request","id":"bbbbbbbb","target":"aaaaaaaa","session":"cccccccc","control":false,"transport":"webrtc","picture":{"width":1920,"height":1080,"fps":30,"bitrate_kbps":4000}},

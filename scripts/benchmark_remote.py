@@ -15,7 +15,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QSurfaceFormat
-from PySide6.QtWidgets import QApplication
+from PySide6.QtNetwork import QHostAddress
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from frontend.desktop.connection import DesktopConnection
 from frontend.desktop.service import HostSettings, SessionService, ViewerSettings
@@ -245,7 +246,6 @@ def paired(role, port, scenarios, seconds, pressure, synthetic, output, display,
     from types import SimpleNamespace
     from PySide6.QtCore import QEvent, QPointF, Qt
     from PySide6.QtGui import QMouseEvent
-    from PySide6.QtNetwork import QHostAddress
     from backend.control_channel.protocol import ControlCommand, EventType, InputEvent
     from backend.media.frame import Frame
     from frontend.desktop.ui.window import MainWindow
@@ -356,7 +356,7 @@ def paired(role, port, scenarios, seconds, pressure, synthetic, output, display,
 
     service = Recorder()
     settings = HostSettings(capture_backend='auto' if capture_backend == 'gdi' else capture_backend)
-    connection = DesktopConnection(service, 'bench-' + role, settings)
+    connection = DesktopConnection(service, 'bench-host' if host else 'aaaaaaaa', settings)
     connection.error.connect(fail)
     service.log.connect(lambda text, level: log('message', text=text, level=level))
     view = None
@@ -398,6 +398,14 @@ def paired(role, port, scenarios, seconds, pressure, synthetic, output, display,
                 stack.enter_context(patch('backend.bootstrap.build_capture', Pattern))
             if not connection.server.listen(QHostAddress.SpecialAddress.LocalHost, port):
                 raise RuntimeError(connection.server.errorString())
+            def approve_benchmark(token, control):
+                mode = '观看并控制' if control else '观看'
+                answer = QMessageBox.question(None, 'Elink · 双机测试', f'允许本次测试{mode}桌面？',
+                                              QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                choice = 'control' if control else 'view'
+                connection.answer_share(token, choice if answer == QMessageBox.Yes else 'deny')
+
+            connection.approval_requested.connect(approve_benchmark)
             log('listen', port=port, synthetic=synthetic, capture_backend=capture_backend, frame_route=frame_route)
         else:
             if app.platformName() == 'windows':
@@ -573,7 +581,7 @@ def run(seconds=5, width=1920, height=1080, fps=120,
         raise RuntimeError("GPU benchmark requires an interactive desktop")
     host_service, viewer_service = SessionService(), SessionService()
     host = DesktopConnection(host_service, "benchmark-host", HostSettings())
-    viewer = DesktopConnection(viewer_service, "benchmark-viewer", HostSettings())
+    viewer = DesktopConnection(viewer_service, "aaaaaaaa", HostSettings())
     frames, cursors, errors, applied = [], [], [], []
     quality_samples, encoder_events = [], []
     active = start = initial = None
@@ -697,10 +705,12 @@ def run(seconds=5, width=1920, height=1080, fps=120,
             finally:
                 for probe in probes:
                     probe.close()
-            if host.start(port):
+            if host.server.listen(QHostAddress.SpecialAddress.LocalHost, port):
                 break
         else:
             raise RuntimeError("没有可用的测试端口")
+        host.approval_requested.connect(lambda token, _: host.answer_share(
+            token, 'view' if viewer.socket and host.socket.peerPort() == viewer.socket.localPort() else 'deny'))
         settings = ViewerSettings(stream_width=width, stream_height=height, stream_fps=fps,
                                   stream_bitrate_kbps=bitrate * 1000,
                                   codec_preferences={"benchmark-host": {

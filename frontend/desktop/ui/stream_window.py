@@ -345,7 +345,8 @@ class StreamWindow(QWidget):
         self.capture_failure.setEnabled(False)
         self.capture_choices.triggered.connect(self._submit_capture)
         self.refresh_capture(None)
-        _, self.display_choices = self._picture_choices("显示方式", DISPLAY_MODES)
+        modes = DISPLAY_MODES if detect().is_windows else (DISPLAY_MODES[-1],)
+        _, self.display_choices = self._picture_choices("显示方式", modes)
         self.display_choices.triggered.connect(
             lambda action: self.preview.set_display_mode(action.data()))
         self.picture_menu.aboutToShow.connect(self.picture_requested.emit)
@@ -478,13 +479,14 @@ class StreamWindow(QWidget):
             self.capture_failure.setText('切换失败：' + ' '.join(error.split())[:44])
         self.capture_menu.menuAction().setEnabled(bool(choices))
         for action in self.capture_choices.actions():
+            action.setVisible(action.data() in choices)
             action.setEnabled(action.data() in choices)
             action.setChecked(bool(choices) and action.data() == connection.capture_policy)
         if not choices:
             self.capture_status.setText('被控端未提供采集选项')
             return
         actual = connection.capture_actual
-        name = 'DXCam' if actual == 'dxcam' else actual.upper()
+        name = {'dxcam': 'DXCam', 'x11grab': 'X11 (FFmpeg)', 'pipewire': 'Wayland (PipeWire)'}.get(actual, actual.upper())
         self.capture_status.setText(('切换中 · ' if connection.capture_pending else '')
                                     + '当前使用：' + (name or '等待画面'))
 

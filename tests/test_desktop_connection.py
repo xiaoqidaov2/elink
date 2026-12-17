@@ -21,6 +21,7 @@ from PySide6.QtNetwork import QAbstractSocket, QNetworkProxy, QNetworkProxyFacto
 from PySide6.QtWidgets import QApplication
 
 from frontend.desktop.connection import DesktopConnection, PROTOCOL, picture_settings
+from frontend.desktop.access import AccessStore
 from frontend.desktop.service import HostSettings, SessionService, ViewerSettings
 from frontend.desktop.settings import UiSettings, _merge
 from backend.platform import Platform, PlatformInfo
@@ -100,7 +101,10 @@ class ConnectionTests(unittest.TestCase):
                                     return_value=PlatformInfo(Platform.WINDOWS, 'x86_64')))
         self.host_media, self.viewer_media = Media(), Media()
         self.host = DesktopConnection(self.host_media, "host", HostSettings())
-        self.viewer = DesktopConnection(self.viewer_media, "viewer", HostSettings())
+        self.viewer = DesktopConnection(self.viewer_media, "aaaaaaaa", HostSettings())
+        self.approvals = []
+        self.choice = 'control'
+        self.host.approval_requested.connect(self.answer)
         self.assertTrue(self.host.start(0))
         self.assertTrue(self.viewer.start(0))
         self.peer = {"id": "host", "ip": "127.0.0.1",
@@ -109,6 +113,11 @@ class ConnectionTests(unittest.TestCase):
         self.viewer.picture_applied.connect(self.applied.append)
         self.viewer.error.connect(self.errors.append)
         self.viewer.mode_applied.connect(self.modes.append)
+
+    def answer(self, token, control):
+        self.approvals.append((token, control))
+        if self.choice:
+            self.host.answer_share(token, self.choice, remember=getattr(self, 'remember', False))
 
     def tearDown(self):
         self.viewer.close()
@@ -131,6 +140,77 @@ class ConnectionTests(unittest.TestCase):
         client.write(self.host._encode('probe', id='bbbbbbbb', target='host', session='cccccccc'))
         wait_until(client.canReadLine)
         return client, json.loads(bytes(client.readLine()))
+
+    def secure_pair(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.host.access = AccessStore(self.root / 'host')
+        self.viewer.access = AccessStore(self.root / 'viewer')
+        self.peer['desktop_tls'] = True
+        self.remember = True
+
+    def hangup(self):
+        self.viewer.disconnect()
+        wait_until(lambda: self.host.phase == self.viewer.phase == 'idle')
+
+    def test_tls_reconnect_and_revocation(self):
+        self.secure_pair()
+        with patch('backend.network_access.grant') as grant:
+            self.connect()
+            wait_until(lambda: self.viewer.access.file.exists())
+            self.assertTrue(self.host.verification_code)
+            self.assertEqual(self.host.verification_code, self.viewer.verification_code)
+            if sys.platform == 'linux':
+                for file in (self.host.access.directory / 'identity', self.host.access.file):
+                    self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+            self.hangup()
+            self.host.access = AccessStore(self.root / 'host')
+            self.viewer.access = AccessStore(self.root / 'viewer')
+            self.choice = 'deny'
+            self.connect()
+            self.assertEqual(len(self.approvals), 1)
+            self.assertTrue(self.host_media.inject)
+            self.host.forget_access()
+            wait_until(lambda: self.host.phase == self.viewer.phase == 'idle')
+            self.assertFalse(self.host.access.file.exists())
+            self.viewer.connect_peer(self.peer, ViewerSettings(), True)
+            wait_until(lambda: len(self.approvals) == 2 and self.viewer.phase == 'idle')
+            self.assertFalse(self.host.access.file.exists())
+            grant.assert_not_called()
+
+    def test_tls_watch_scope_and_single_use(self):
+        self.secure_pair()
+        self.remember = False
+        self.connect()
+        self.hangup()
+        self.assertFalse(self.host.access.file.exists())
+        self.remember = True
+        self.choice = 'view'
+        self.connect()
+        self.hangup()
+        self.connect(False)
+        self.assertFalse(self.host_media.inject)
+        self.assertEqual(len(self.approvals), 2)
+        self.hangup()
+        self.connect(True)
+        self.assertEqual(len(self.approvals), 3)
+        self.assertFalse(self.host_media.inject)
+
+    def test_tls_changed_identity_and_downgrade_fail_closed(self):
+        self.secure_pair()
+        self.connect()
+        wait_until(lambda: self.viewer.access.file.exists())
+        self.hangup()
+        original = self.viewer.access
+        self.viewer.access = AccessStore(self.root / 'other')
+        self.viewer.connect_peer(self.peer, ViewerSettings(), True)
+        wait_until(lambda: self.viewer.phase == self.host.phase == 'idle')
+        self.assertEqual(len(self.host_media.starts), 1)
+        self.assertEqual(len(self.approvals), 1)
+        self.viewer.access = original
+        self.viewer.connect_peer(dict(self.peer, desktop_tls=False), ViewerSettings(), True)
+        wait_until(lambda: self.viewer.phase == self.host.phase == 'idle')
+        self.assertEqual(len(self.approvals), 1)
+        self.assertTrue(any('加密连接' in error for error in self.errors))
 
     def test_probe_is_signaling_only_and_releases_immediately(self):
         client, ack = self.probe_socket()
@@ -241,16 +321,50 @@ class ConnectionTests(unittest.TestCase):
         self.assertEqual(self.viewer_media.starts[0].transport, "webrtc")
         self.assertEqual(len(self.applied), 1)
 
-    def test_watch_switch_changes_host_permission_without_restarting_media(self):
+    def test_watch_cannot_upgrade_on_either_peer(self):
         self.connect(False)
         self.assertFalse(self.host_media.inject)
         self.viewer.set_control(True)
-        wait_until(lambda: self.modes == [True])
-        self.assertTrue(self.host_media.inject)
-        self.viewer.set_control(False)
-        wait_until(lambda: self.modes == [True, False])
+        self.assertEqual(self.modes, [False])
+        self.viewer._send('mode', control=True)
+        wait_until(lambda: self.modes == [False, False])
+        self.host._send('mode', control=True)
+        wait_until(lambda: len(self.modes) == 3)
+        self.assertFalse(self.viewer._control or self.modes[-1])
         self.assertFalse(self.host_media.inject)
         self.assertEqual(len(self.host_media.starts), 1)
+
+    def test_reconnect_requires_fresh_consent_after_rejection_and_cancel(self):
+        self.choice = None
+        for i in range(3):
+            self.viewer.connect_peer(self.peer, ViewerSettings(), True)
+            wait_until(lambda: len(self.approvals) == i + 1)
+            token, allowed = self.approvals[-1]
+            self.assertTrue(allowed)
+            self.assertFalse(self.host_media.starts)
+            if i == 0:
+                self.host.answer_share(token, 'deny')
+            elif i == 1:
+                self.viewer.disconnect()
+            else:
+                self.host.answer_share(self.approvals[1][0], 'control')
+                self.assertFalse(self.host_media.starts)
+                self.host.answer_share(token, 'view')
+                wait_until(lambda: self.host.phase == self.viewer.phase == 'active')
+                self.assertFalse(self.host_media.inject or self.viewer._control)
+                self.host.disconnect()
+            wait_until(lambda: not self.host.busy and not self.viewer.busy)
+
+    def test_unsupported_handshake_closes_without_request_or_media(self):
+        sock = QTcpSocket()
+        self.addCleanup(sock.abort)
+        sock.connectToHost('127.0.0.1', self.peer['session_port'])
+        self.assertTrue(sock.waitForConnected(1000))
+        sock.write(self.host._encode('secure', id='aaaaaaaa', target='host', session='bbbbbbbb', pair=True))
+        wait_until(sock.canReadLine)
+        self.assertEqual(json.loads(bytes(sock.readLine()))['kind'], 'error')
+        wait_until(lambda: not self.host.busy)
+        self.assertFalse(self.approvals or self.host_media.starts)
 
     def test_picture_restart_preserves_session_and_commits_after_frames(self):
         from frontend.desktop.paths import error_dir
@@ -460,7 +574,7 @@ class ConnectionTests(unittest.TestCase):
         sock = QTcpSocket()
         sock.connectToHost("127.0.0.1", self.peer["session_port"])
         wait_until(lambda: self.host.socket is not None)
-        payload = json.dumps({"proto": PROTOCOL, "kind": "request", "id": "viewer",
+        payload = json.dumps({"proto": PROTOCOL, "kind": "request", "id": "aaaaaaaa", "session": "bbbbbbbb",
                               "target": "host", "control": False, "transport": "webrtc",
                               "picture": {"width": 1280, "height": 720, "fps": 30,
                                           "bitrate_kbps": 4000}}).encode() + b"\n"
@@ -499,7 +613,7 @@ class ConnectionTests(unittest.TestCase):
         self.assertEqual(self.host.fault_id, self.viewer.fault_id)
         from frontend.desktop.paths import error_dir
         text = "\n".join(path.read_text(encoding="utf-8") for path in error_dir().glob("*.txt"))
-        self.assertIn('"source": "remote:viewer"', text)
+        self.assertIn(f'"source": "remote:{self.viewer.identity}"', text)
 
     def test_recovery_starts_a_new_fault_after_rollback(self):
         from frontend.desktop.paths import error_dir
@@ -633,6 +747,7 @@ class CapableMedia(Media):
 
 
 class CodecConnectionTests(unittest.TestCase):
+    answer = ConnectionTests.answer
     connect = ConnectionTests.connect
     tearDown = ConnectionTests.tearDown
 
@@ -663,6 +778,26 @@ class CodecConnectionTests(unittest.TestCase):
         self.connect()
         self.assertEqual(self.host_media.starts[-1].encoder, "libx264")
         self.assertFalse(self.errors)
+
+    def test_missing_host_ffmpeg_does_not_retry_codecs(self):
+        from backend.bootstrap import FFmpegUnavailableError, prepare_environment
+        from backend.config.schema import AppConfig
+        from backend.media.video.codec.probe import ProbeResult
+        from frontend.desktop import error_report
+
+        def fail_start(settings):
+            with patch('backend.bootstrap.probe_ffmpeg', return_value=ProbeResult(error='not found')):
+                with self.assertRaises(FFmpegUnavailableError) as failure:
+                    prepare_environment(AppConfig(mode='send'))
+            self.host_media.failure_details = error_report.error_details(failure.exception)
+            self.host_media.state_changed.emit('error', str(failure.exception))
+
+        with patch.object(self.host_media, 'start_host', side_effect=fail_start) as start:
+            self.viewer.connect_peer(self.peer, ViewerSettings(), True)
+            wait_until(lambda: self.errors and self.host.phase == self.viewer.phase == 'idle')
+            start.assert_called_once()
+            self.assertEqual(len(self.errors), 1)
+            self.assertIn('被控端无法运行 FFmpeg', self.errors[0])
 
     def test_auto_preflight_failure_tries_next_decoder(self):
         self.viewer_media.validation_failure = ("decoder", "h264_qsv")
@@ -705,6 +840,7 @@ class CodecConnectionTests(unittest.TestCase):
         self.host.deleteLater()
         self.host_media = Media()
         self.host = DesktopConnection(self.host_media, "host", HostSettings())
+        self.host.approval_requested.connect(self.answer)
         self.assertTrue(self.host.start(0))
         self.peer["session_port"] = self.host.server.serverPort()
         self.connect()
@@ -808,6 +944,7 @@ class LiveMedia(CapableMedia):
 
 
 class LiveConnectionTests(unittest.TestCase):
+    answer = ConnectionTests.answer
     def test_unavailable_saved_capture_falls_back_without_overwriting_preference(self):
         settings = ViewerSettings(capture_preferences={'host': 'wgc'})
         self.host_media._host_live = HostSettings(capture_backend='auto')

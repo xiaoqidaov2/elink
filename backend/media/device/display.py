@@ -45,6 +45,10 @@ def list_displays() -> list[DisplayInfo]:
         displays = _list_windows_displays()
         if displays:
             return displays
+    elif sys.platform.startswith("linux"):
+        displays = _list_x11_displays()
+        if displays:
+            return displays
     return [_primary_display()]
 
 
@@ -151,3 +155,74 @@ def virtual_desktop_region() -> tuple[int, int, int, int]:
     right = max(display.x + display.width for display in displays)
     bottom = max(display.y + display.height for display in displays)
     return (left, top, right - left, bottom - top)
+
+
+def _list_x11_displays() -> list[DisplayInfo]:  # pragma: no cover - requires X11
+    """Enumerate connected X11 outputs; fall back to the X screen dimensions."""
+    import os
+    import re
+    import shutil
+    import subprocess
+
+    if not os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        return []
+    xrandr = shutil.which("xrandr")
+    if xrandr:
+        try:
+            result = subprocess.run([xrandr, "--query"], capture_output=True, text=True, timeout=3, check=False)
+            outputs = []
+            pattern = re.compile(r"^([^ ]+) connected(?: primary)? (\d+)x(\d+)([+-]\d+)([+-]\d+)")
+            for line in result.stdout.splitlines():
+                match = pattern.match(line)
+                if match:
+                    name, width, height, x, y = match.groups()
+                    outputs.append((name, int(width), int(height), int(x), int(y)))
+            if outputs:
+                primary = next((line.split()[0] for line in result.stdout.splitlines()
+                                if " connected primary " in line), outputs[0][0])
+                outputs.sort(key=lambda item: item[0] != primary)
+                return [DisplayInfo(index=i, name=name, x=x, y=y, width=width, height=height,
+                                    primary=name == primary)
+                        for i, (name, width, height, x, y) in enumerate(outputs)]
+        except (OSError, subprocess.SubprocessError):
+            logger.debug("xrandr 显示器枚举失败", exc_info=True)
+    # Use Xlib directly when xrandr is not installed so the primary display size
+    # does not silently fall back to the historical 1920x1080 placeholder.
+    try:
+        import ctypes
+        import ctypes.util
+        library = ctypes.util.find_library("X11")
+        if library:
+            x11 = ctypes.CDLL(library)
+            x11.XOpenDisplay.restype = ctypes.c_void_p
+            x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            x11.XDisplayWidth.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            x11.XDisplayWidth.restype = ctypes.c_int
+            x11.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            x11.XDisplayHeight.restype = ctypes.c_int
+            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            display = x11.XOpenDisplay(os.environ["DISPLAY"].encode())
+            if display:
+                try:
+                    width = int(x11.XDisplayWidth(display, 0))
+                    height = int(x11.XDisplayHeight(display, 0))
+                    if width > 0 and height > 0:
+                        return [DisplayInfo(index=0, name="X11 screen", x=0, y=0,
+                                            width=width, height=height, primary=True)]
+                finally:
+                    x11.XCloseDisplay(display)
+    except (OSError, AttributeError):
+        logger.debug("Xlib 屏幕尺寸探测失败", exc_info=True)
+    xdpyinfo = shutil.which("xdpyinfo")
+    if xdpyinfo:
+        try:
+            result = subprocess.run([xdpyinfo, "-display", os.environ["DISPLAY"]],
+                                    capture_output=True, text=True, timeout=3, check=False)
+            match = re.search(r"dimensions:\s+(\d+)x(\d+)", result.stdout)
+            if match:
+                width, height = map(int, match.groups())
+                return [DisplayInfo(index=0, name="X11 screen", x=0, y=0, width=width,
+                                    height=height, primary=True)]
+        except (OSError, subprocess.SubprocessError):
+            logger.debug("xdpyinfo 屏幕尺寸探测失败", exc_info=True)
+    return []

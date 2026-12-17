@@ -8,14 +8,14 @@ import time
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt, QTimer
 from PySide6.QtGui import QMouseEvent, QPainter, QPixmap
-from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLineEdit, QPushButton, QStyle, QStyleOptionSlider
+from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLabel, QLineEdit, QPushButton, QStyle, QStyleOptionSlider
 from PySide6.QtTest import QTest
 
 from frontend.desktop import icons
@@ -101,6 +101,12 @@ class DisplayModeTests(unittest.TestCase):
 
 
 class DevicePageTests(unittest.TestCase):
+    def test_legacy_extension_does_not_add_a_pairing_menu(self):
+        self.page.open_peer(PEER['id'])
+        self.page.set_peers([dict(PEER, pair_tls=True)])
+        self.assertEqual([action.text() for action in self.page.menu.actions()], ['设备信息'])
+        self.assertFalse(self.requests)
+
     def setUp(self):
         if sys.platform != 'win32':
             self.enterContext(patch('frontend.desktop.ui.devices_page.detect',
@@ -142,14 +148,17 @@ class DevicePageTests(unittest.TestCase):
         self.page.watch_button.click()
         self.assertEqual(len(self.requests), 1)
 
-    def test_watch_only_requires_remote_host(self):
+    def test_linux_can_control_supported_remote_host_but_not_viewer_only_peer(self):
+        self.enterContext(patch.dict(os.environ, WAYLAND_DISPLAY='wayland-0'))
         with patch('frontend.desktop.ui.devices_page.detect', return_value=PlatformInfo(Platform.LINUX, 'x86_64')):
             self.page.open_peer(PEER['id'])
-            self.assertFalse(self.page.enter_button.isEnabled())
+            self.assertTrue(self.page.enter_button.isEnabled())
             self.page._request_connection(True)
             self.page.watch_button.click()
-            self.assertEqual([mode for _, mode in self.requests], [False])
-            self.page.set_peers([{**PEER, 'roles': ['viewer']}])
+            self.assertEqual([mode for _, mode in self.requests], [True, False])
+            viewer_only = {**PEER, 'roles': ['viewer']}
+            self.page.set_peers([viewer_only])
+            self.assertFalse(self.page.enter_button.isEnabled())
             self.assertFalse(self.page.watch_button.isEnabled())
 
     def test_detail_toolbar_keeps_only_file_and_watch_actions(self):
@@ -281,6 +290,57 @@ class DevicePageTests(unittest.TestCase):
 
 
 class WindowConnectionTests(unittest.TestCase):
+    def test_remember_is_explicit_and_not_available_in_plain_sessions(self):
+        conn = self.window.connection
+        with patch.object(conn, 'socket', MagicMock()), patch.object(conn, 'answer_share') as answer:
+            self.window._approve_share('single', False)
+            prompt = self.window._share_prompt
+            self.assertIsNone(prompt.checkBox())
+            prompt.reject()
+            answer.assert_called_once_with('single', 'deny')
+            with patch.object(conn, '_tls', MagicMock(code='1234 ABCD')):
+                self.window._approve_share('next', True)
+                prompt = self.window._share_prompt
+                self.assertIn('1234 ABCD', prompt.informativeText())
+                self.assertFalse(prompt.checkBox().isChecked())
+                prompt.checkBox().setChecked(True)
+                next(b for b in prompt.buttons() if b.text() == '仅观看').click()
+                answer.assert_called_with('next', 'view', remember=True)
+
+    def test_clear_access_requires_confirmation(self):
+        from PySide6.QtWidgets import QMessageBox
+        with patch.object(self.window.connection, 'forget_access') as clear, \
+                patch.object(QMessageBox, 'question', side_effect=[QMessageBox.No, QMessageBox.Yes]):
+            self.window.settings_page.clear_access.click()
+            clear.assert_not_called()
+            self.window.settings_page.clear_access.click()
+            clear.assert_called_once_with()
+
+    def test_settings_omit_discovery_and_trust_but_device_status_still_updates(self):
+        page = self.window.settings_page
+        labels = [label.text() for label in page.findChildren(QLabel)]
+        self.assertIn('常规', labels)
+        self.assertIn('数据与诊断', labels)
+        self.assertFalse({'可信设备', '设备发现'} & set(labels))
+        self.assertNotIn('管理可信设备', [b.text() for b in page.findChildren(QPushButton)])
+        with patch.object(self.window.devices_page, 'set_discovery_state') as update:
+            self.window._on_discovery_status('发现服务已开启。')
+            update.assert_called_once_with(self.window.discovery.running)
+
+    def test_disable_host_input_releases_and_cannot_auto_upgrade(self):
+        window = self.window
+        conn = window.connection
+        conn.phase, conn.role = 'active', 'host'
+        conn._control = conn._control_granted = True
+        with patch.object(window.service, 'set_host_control') as release, patch.object(conn, '_send') as send:
+            window.host_page.allow_inject.setChecked(False)
+            self.assertFalse(conn._control or conn._control_granted or conn.host.allow_inject)
+            release.assert_called_once_with(False)
+            send.assert_called_once_with('mode', control=False)
+            window.host_page.allow_inject.setChecked(True)
+            self.assertFalse(conn._control)
+        conn.phase, conn.role = 'idle', ''
+
     def test_capture_menu_uses_host_choices_and_confirms_only_after_frame(self):
         self.assertFalse(hasattr(self.window.settings_page, 'capture_backend'))
         self.window._session_connected(ViewerSettings())
