@@ -282,11 +282,16 @@ class Stub {
                     shutil.copy2(executable, payload / "Elink.exe")
                     if fail:
                         (payload / "fail").touch()
-                    parent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(2)"])
+                    # Keep the parent alive until the helper has acquired its process handle.
+                    parent = subprocess.Popen(
+                        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+                        stdin=subprocess.PIPE,
+                    )
                     try:
                         with patch.object(updates.os, "getpid", return_value=parent.pid):
                             helper = updates.launch_helper(workspace, target, case / "data")
                         (workspace / "armed").touch()
+                        parent.stdin.close()
                         parent.wait(timeout=5)
                         log = workspace / "update.log"
                         expected = "Previous application restored" if fail else "Update successful"
@@ -301,6 +306,7 @@ class Stub {
                         if not fail:
                             self.assertTrue((workspace / "app-ready").is_file())
                     finally:
+                        parent.stdin.close()
                         if parent.poll() is None:
                             parent.terminate()
                             parent.wait(timeout=5)
