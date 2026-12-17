@@ -70,9 +70,7 @@ class FrameCipher:
         max_frames_per_key: int = 1_000_000,
     ) -> None:
         if not _CRYPTO_AVAILABLE:
-            raise E2eeError(
-                "E2EE 需要 cryptography 包（pip install cryptography）"
-            )
+            raise E2eeError("E2EE 需要 cryptography 包（pip install cryptography）")
         if len(key) not in (16, 24, 32):
             raise E2eeError(f"非法密钥长度: {len(key)}")
         self._aead = AESGCM(key)
@@ -108,13 +106,17 @@ class FrameCipher:
         return EncryptedPayload(ciphertext=ciphertext, key_id=self.key_id, counter=counter)
 
     def decrypt(self, payload: EncryptedPayload) -> bytes:
-        aead = self._aead if payload.key_id == self.key_id else self._recent_keys.get(payload.key_id)
+        aead = (
+            self._aead if payload.key_id == self.key_id else self._recent_keys.get(payload.key_id)
+        )
         if aead is None:
             raise E2eeError(f"未知的密钥版本: {payload.key_id}")
 
         nonce = self._prefix + struct.pack("!Q", payload.counter & 0xFFFFFFFFFFFFFFFF)
         try:
-            return aead.decrypt(nonce, payload.ciphertext, self._aad(payload.key_id, payload.counter))
+            return aead.decrypt(
+                nonce, payload.ciphertext, self._aad(payload.key_id, payload.counter)
+            )
         except Exception as exc:  # cryptography 抛 InvalidTag
             raise E2eeError("E2EE 解密失败（密钥不匹配或数据被篡改）") from exc
 

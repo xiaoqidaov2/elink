@@ -69,14 +69,22 @@ class _MSLLHOOKSTRUCT(ctypes.Structure):
 HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
 
 user32.SetWindowsHookExW.restype = ctypes.c_void_p
-user32.SetWindowsHookExW.argtypes = [
-    ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD
-]
+user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
 user32.CallNextHookEx.restype = ctypes.c_ssize_t
 user32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
 user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
-user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
-user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.GetMessageW.argtypes = [
+    ctypes.POINTER(wintypes.MSG),
+    wintypes.HWND,
+    wintypes.UINT,
+    wintypes.UINT,
+]
+user32.PostThreadMessageW.argtypes = [
+    wintypes.DWORD,
+    wintypes.UINT,
+    wintypes.WPARAM,
+    wintypes.LPARAM,
+]
 
 # 64 位下句柄必须声明为指针宽度，否则会被截断成 32 位
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
@@ -93,8 +101,9 @@ class SendInputHookCapture:
 
     backend = "lowlevel_hook"
 
-    def __init__(self, *, capture_injected: bool = False, keyboard_only: bool = False,
-                 active=lambda: True) -> None:
+    def __init__(
+        self, *, capture_injected: bool = False, keyboard_only: bool = False, active=lambda: True
+    ) -> None:
         self.capture_injected = capture_injected
         self.keyboard_only = keyboard_only
         self.active = active
@@ -161,7 +170,9 @@ class SendInputHookCapture:
         )
         try:
             if not self.keyboard_only:
-                self._mouse_hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_proc, module, 0)
+                self._mouse_hook = user32.SetWindowsHookExW(
+                    WH_MOUSE_LL, self._mouse_proc, module, 0
+                )
             if not self._keyboard_hook or (not self.keyboard_only and not self._mouse_hook):
                 raise HookError("钩子安装失败", detail={"win32": ctypes.get_last_error()})
             message = wintypes.MSG()

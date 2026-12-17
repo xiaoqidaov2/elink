@@ -19,7 +19,6 @@ import time
 from backend.errors.network import NetworkError
 from backend.logging.logger import get_logger
 from backend.nat.stun import (
-    ATTR_ERROR_CODE,
     ATTR_LIFETIME,
     ATTR_MESSAGE_INTEGRITY,
     ATTR_NONCE,
@@ -105,7 +104,9 @@ class TurnClient:
         )
 
     def refresh(self) -> None:
-        self._authenticated_request(METHOD_REFRESH, [(ATTR_LIFETIME, struct.pack("!I", self.lifetime_s))])
+        self._authenticated_request(
+            METHOD_REFRESH, [(ATTR_LIFETIME, struct.pack("!I", self.lifetime_s))]
+        )
 
     # ---- 内部 ----
     def _allocate_attributes(self) -> list[tuple[int, bytes]]:
@@ -184,7 +185,9 @@ class TurnClient:
 
         for _ in range(2):
             try:
-                response = self._send(self._build(method, attributes, with_auth=True), with_auth=True)
+                response = self._send(
+                    self._build(method, attributes, with_auth=True), with_auth=True
+                )
             except _AuthRequired:
                 continue
             if response.message_class != CLASS_SUCCESS:

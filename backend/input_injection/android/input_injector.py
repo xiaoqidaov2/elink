@@ -62,7 +62,9 @@ class InputInjector:
         if event.event_type is protocol.EventType.TOUCH:
             return self._inject_touch(event)
         if event.event_type in (protocol.EventType.MOUSE_BUTTON, protocol.EventType.MOUSE_MOVE):
-            return self._inject_touch(event, move_only=event.event_type is protocol.EventType.MOUSE_MOVE)
+            return self._inject_touch(
+                event, move_only=event.event_type is protocol.EventType.MOUSE_MOVE
+            )
         if event.event_type is protocol.EventType.KEY:
             return self._inject_key(event)
         if event.event_type is protocol.EventType.MOUSE_WHEEL:
@@ -97,9 +99,7 @@ class InputInjector:
 
     def _inject_key(self, event: protocol.InputEvent) -> bool:
         key_event = autoclass("android.view.KeyEvent")
-        android_event = key_event(
-            ACTION_DOWN if event.pressed else ACTION_UP, event.key_code
-        )
+        android_event = key_event(ACTION_DOWN if event.pressed else ACTION_UP, event.key_code)
         if self._manager.injectInputEvent(android_event, INJECT_INPUT_EVENT_MODE_ASYNC):
             self.injected += 1
             return True
@@ -112,7 +112,7 @@ class InputInjector:
         motion = motion_event.obtain(now, now, ACTION_SCROLL, float(event.x), float(event.y), 0)
         try:
             motion.setSource(0x2002)  # SOURCE_MOUSE
-            motion.setAxisValue(0x0000000a, float(event.delta))  # AXIS_VSCROLL
+            motion.setAxisValue(0x0000000A, float(event.delta))  # AXIS_VSCROLL
             if self._manager.injectInputEvent(motion, INJECT_INPUT_EVENT_MODE_ASYNC):
                 self.injected += 1
                 return True

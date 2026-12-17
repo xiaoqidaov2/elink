@@ -180,7 +180,9 @@ class SendInputInjector:
     def _send_mouse(self, *, flags: int, data: int, dx: int = 0, dy: int = 0) -> bool:
         item = _INPUT()
         item.type = INPUT_MOUSE
-        item.union.mi = _MOUSEINPUT(dx=dx, dy=dy, mouseData=data, dwFlags=flags, time=0, dwExtraInfo=0)
+        item.union.mi = _MOUSEINPUT(
+            dx=dx, dy=dy, mouseData=data, dwFlags=flags, time=0, dwExtraInfo=0
+        )
         return self._send(item)
 
     # ---- 键盘 ----
@@ -232,10 +234,18 @@ class SendInputInjector:
     def _send(self, item: _INPUT, count: int = 1) -> bool:
         sent = user32.SendInput(count, ctypes.byref(item), ctypes.sizeof(_INPUT))
         if sent != count:
-            raise InjectionError("Windows 输入注入失败", detail={
-                "stage": "SendInput", "sent": sent, "expected": count,
-                "win32": ctypes.get_last_error(), "input_type": item.type,
-                "flags": item.union.mi.dwFlags if item.type == INPUT_MOUSE else item.union.ki.dwFlags,
-            })
+            raise InjectionError(
+                "Windows 输入注入失败",
+                detail={
+                    "stage": "SendInput",
+                    "sent": sent,
+                    "expected": count,
+                    "win32": ctypes.get_last_error(),
+                    "input_type": item.type,
+                    "flags": item.union.mi.dwFlags
+                    if item.type == INPUT_MOUSE
+                    else item.union.ki.dwFlags,
+                },
+            )
         self.injected += count
         return True

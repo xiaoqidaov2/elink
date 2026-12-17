@@ -35,7 +35,12 @@ class SessionState(str, enum.Enum):
 _TRANSITIONS: dict[SessionState, frozenset[SessionState]] = {
     SessionState.IDLE: frozenset({SessionState.CONNECTING, SessionState.CLOSED}),
     SessionState.CONNECTING: frozenset(
-        {SessionState.NEGOTIATING, SessionState.RECONNECTING, SessionState.FAILED, SessionState.CLOSED}
+        {
+            SessionState.NEGOTIATING,
+            SessionState.RECONNECTING,
+            SessionState.FAILED,
+            SessionState.CLOSED,
+        }
     ),
     SessionState.NEGOTIATING: frozenset(
         {SessionState.STREAMING, SessionState.FAILED, SessionState.CLOSED}
@@ -117,7 +122,9 @@ class SessionStateMachine:
             self.history.append(change)
             listeners = list(self._listeners)
 
-        logger.info("会话状态: %s -> %s%s", current.value, target.value, f" ({reason})" if reason else "")
+        logger.info(
+            "会话状态: %s -> %s%s", current.value, target.value, f" ({reason})" if reason else ""
+        )
         for listener in listeners:
             try:
                 listener(change)

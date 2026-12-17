@@ -18,13 +18,23 @@ class WasapiPlayback:
 
     def open(self):
         import sounddevice as sd
-        self._stream = sd.OutputStream(samplerate=self.sample_rate, channels=self.channels,
-                                       dtype="float32", latency="low", callback=self._callback)
+
+        self._stream = sd.OutputStream(
+            samplerate=self.sample_rate,
+            channels=self.channels,
+            dtype="float32",
+            latency="low",
+            callback=self._callback,
+        )
         self._stream.start()
 
     def write(self, frame):
         import numpy as np
-        pixels = np.frombuffer(frame.data, dtype="<i2").reshape(-1, frame.channels).astype("float32") / 32768
+
+        pixels = (
+            np.frombuffer(frame.data, dtype="<i2").reshape(-1, frame.channels).astype("float32")
+            / 32768
+        )
         self.write_samples(pixels)
         return True
 
@@ -44,9 +54,9 @@ class WasapiPlayback:
                     self._pending = self._queue.popleft()
                 count = min(frames - at, len(self._pending))
                 if volume:
-                    output[at:at + count] = self._pending[:count]
+                    output[at : at + count] = self._pending[:count]
                     if volume != 1:
-                        output[at:at + count] *= volume
+                        output[at : at + count] *= volume
                 self._pending = self._pending[count:]
                 at += count
 

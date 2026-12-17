@@ -25,6 +25,7 @@ from backend.media.stream import CodecId, MediaType, StreamInfo  # noqa: E402
 from backend.media.timebase import Timebase  # noqa: E402
 from backend.media.video.codec.decoding.h264.h264 import H264Decoder  # noqa: E402
 from backend.media.video.codec.encoding.h264.libx264 import Libx264Encoder  # noqa: E402
+from backend.media.video.codec.probe import resolve_ffmpeg_path  # noqa: E402
 
 WIDTH, HEIGHT, FPS, FRAMES = 320, 240, 30, 30
 TIMEBASE = Timebase.mpegts()
@@ -122,7 +123,7 @@ def test_decode_yields_all_frames() -> None:
 
 def test_ffmpeg_accepts_our_ts() -> None:
     """让 ffmpeg 独立解码我们封装的 TS，确保没有损坏帧。"""
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = shutil.which(resolve_ffmpeg_path())
     if not ffmpeg:
         print("跳过：未安装 ffmpeg")
         return

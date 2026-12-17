@@ -170,9 +170,7 @@ class IceAgent:
                 pair.rtt_ms = (time.perf_counter() - began) * 1000
                 self.nominated = pair
                 self.state = IceState.CONNECTED
-                logger.info(
-                    "ICE 连通: %s (RTT %.1fms)", pair.describe(), pair.rtt_ms
-                )
+                logger.info("ICE 连通: %s (RTT %.1fms)", pair.describe(), pair.rtt_ms)
                 return pair
             pair.state = "failed"
 

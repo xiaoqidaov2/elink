@@ -96,9 +96,7 @@ def xor_address(address: str, port: int, transaction_id: bytes) -> bytes:
 
     packed = socket.inet_pton(socket.AF_INET6, address)
     mask = cookie + transaction_id
-    body = struct.pack("!BBH", 0x00, 0x02, xored_port) + bytes(
-        a ^ b for a, b in zip(packed, mask)
-    )
+    body = struct.pack("!BBH", 0x00, 0x02, xored_port) + bytes(a ^ b for a, b in zip(packed, mask))
     return body
 
 
@@ -206,7 +204,9 @@ class StunMessage:
         return code, reason
 
 
-def build_binding_request(username: str | None = None, transaction_id: bytes | None = None) -> StunMessage:
+def build_binding_request(
+    username: str | None = None, transaction_id: bytes | None = None
+) -> StunMessage:
     message = StunMessage(
         method=METHOD_BINDING,
         message_class=CLASS_REQUEST,

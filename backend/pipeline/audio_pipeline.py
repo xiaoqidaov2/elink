@@ -176,9 +176,8 @@ class AudioPipeline:
         self.stats.packets_out += 1
         self.stats.bytes_out += size
         samples = packet.duration or 0
-        self.stats.extra["media_seconds"] = (
-            self.stats.extra.get("media_seconds", 0.0)
-            + (samples / 1_000_000.0 if packet.timebase == Timebase.microseconds() else 0.0)
+        self.stats.extra["media_seconds"] = self.stats.extra.get("media_seconds", 0.0) + (
+            samples / 1_000_000.0 if packet.timebase == Timebase.microseconds() else 0.0
         )
 
     def _apply_filters(self, frame: Frame) -> Frame:
@@ -215,8 +214,13 @@ class SessionAudio:
         self.failure = ""
         self.packets = self.frames = 0
         if muxer is not None:
-            muxer.audio_stream = StreamInfo(stream_id=1, media_type=MediaType.AUDIO,
-                                            codec=CodecId.AAC, sample_rate=48000, channels=2)
+            muxer.audio_stream = StreamInfo(
+                stream_id=1,
+                media_type=MediaType.AUDIO,
+                codec=CodecId.AAC,
+                sample_rate=48000,
+                channels=2,
+            )
         self.worker = threading.Thread(target=self._run, name="srt-audio", daemon=True)
         self.worker.start()
 
@@ -234,12 +238,18 @@ class SessionAudio:
     def _run(self):
         capture = codec = None
         try:
-            stream = StreamInfo(stream_id=1, media_type=MediaType.AUDIO, codec=CodecId.AAC,
-                                sample_rate=48000, channels=2)
+            stream = StreamInfo(
+                stream_id=1,
+                media_type=MediaType.AUDIO,
+                codec=CodecId.AAC,
+                sample_rate=48000,
+                channels=2,
+            )
             if self.muxer is not None:
                 from backend.media.audio.capture.windows.wasapi_capture import WasapiCapture
                 from backend.media.audio.codec.encoding.aac import AacEncoder
-                while not self.closed.is_set() and not self.muxer.ready.wait(.05):
+
+                while not self.closed.is_set() and not self.muxer.ready.wait(0.05):
                     pass
                 if self.closed.is_set():
                     return
@@ -255,8 +265,9 @@ class SessionAudio:
                         self.packets += 1
                     self.frames += 1
             else:
-                from backend.media.audio.playback.windows.wasapi_playback import WasapiPlayback
                 from backend.media.audio.codec.decoding.aac import AacDecoder
+                from backend.media.audio.playback.windows.wasapi_playback import WasapiPlayback
+
                 self.playback = WasapiPlayback()
                 self.playback.volume = self.volume
                 self.playback.open()
@@ -264,7 +275,7 @@ class SessionAudio:
                 codec.open()
                 while not self.closed.is_set():
                     try:
-                        packet = self.queue.get(timeout=.05)
+                        packet = self.queue.get(timeout=0.05)
                     except queue.Empty:
                         continue
                     self.packets += 1

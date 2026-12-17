@@ -13,11 +13,13 @@ from typing import Any
 from PySide6.QtCore import QByteArray, QObject, QTimer, Signal
 from PySide6.QtNetwork import QAbstractSocket, QHostAddress, QNetworkProxy, QUdpSocket
 
+from backend.platform import detect
+
 from . import __version__
 from .network_candidates import network_candidates
 from .network_interfaces import network_interfaces
-from backend.platform import detect
-from .wire import DISCOVERY_PROTOCOL as PROTOCOL, MAX_DATAGRAM, decode_discovery, discovery_bytes
+from .wire import DISCOVERY_PROTOCOL as PROTOCOL
+from .wire import MAX_DATAGRAM, decode_discovery, discovery_bytes
 
 DISCOVERY_PORT = 49320
 DISCOVERY_PORTS = (DISCOVERY_PORT, 39220, 43220)
@@ -67,8 +69,8 @@ class DiscoveryService(QObject):
         self._retry = QTimer(self)
         self._retry.setInterval(250)
         self._retry.timeout.connect(self._refresh_target)
-        self._target = ''
-        self._target_ip = ''
+        self._target = ""
+        self._target_ip = ""
         self._target_deadline = 0.0
 
     # ---- 生命周期 ----
@@ -126,7 +128,7 @@ class DiscoveryService(QObject):
             return
         self._timer.stop()
         self._retry.stop()
-        self._target = ''
+        self._target = ""
         for bound, _interface in self._bindings.values():
             bound.close()
             bound.deleteLater()
@@ -162,7 +164,7 @@ class DiscoveryService(QObject):
         return self._snapshot()
 
     def confirm_after_close(self, peer: dict) -> None:
-        identifier = peer.get('id')
+        identifier = peer.get("id")
         if not self._running or not identifier:
             return
         self.cancel_other_refresh(identifier)
@@ -170,9 +172,9 @@ class DiscoveryService(QObject):
         self._prune(now)
         # Only a new announcement may replace the pre-session idle state.
         for path in self._peers.get(identifier, {}).values():
-            path['_pending'] = True
+            path["_pending"] = True
         self._target = identifier
-        self._target_ip = peer['ip']
+        self._target_ip = peer["ip"]
         self._target_deadline = now + 2.0
         self._retry.start()
         self._publish()
@@ -180,7 +182,7 @@ class DiscoveryService(QObject):
 
     def cancel_other_refresh(self, identifier: str) -> None:
         if self._target and self._target != identifier:
-            self._target = ''
+            self._target = ""
             self._retry.stop()
             self._publish()
 
@@ -188,9 +190,9 @@ class DiscoveryService(QObject):
         if not self._target or not self._running:
             return
         if time.monotonic() >= self._target_deadline:
-            self.cancel_other_refresh('')
+            self.cancel_other_refresh("")
             return
-        data = QByteArray(discovery_bytes(self._payload('query', nonce=uuid.uuid4().hex[:12])))
+        data = QByteArray(discovery_bytes(self._payload("query", nonce=uuid.uuid4().hex[:12])))
         self._send_to_ports(self._socket, data, QHostAddress(self._target_ip))
 
     # ---- 定时器 ----
@@ -236,12 +238,15 @@ class DiscoveryService(QObject):
                 bound.readyRead.connect(lambda bound=bound: self._read_datagrams(bound))
                 self._bindings[ip] = (bound, interface)
             else:
-                self.status_changed.emit(f"网卡 {interface['name']} 发现不可用：{bound.errorString()}")
+                self.status_changed.emit(
+                    f"网卡 {interface['name']} 发现不可用：{bound.errorString()}"
+                )
                 bound.deleteLater()
         self._candidates = network_candidates(self._interfaces)
         targets = {(item["ip"], item["interface_index"]) for item in self._candidates}
         self._last_targeted_queries = {
-            target: sent for target, sent in self._last_targeted_queries.items()
+            target: sent
+            for target, sent in self._last_targeted_queries.items()
             if target in targets
         }
         self._publish_status()
@@ -288,9 +293,7 @@ class DiscoveryService(QObject):
         self._broadcast(payload)
         data = QByteArray(discovery_bytes(payload))
         now = time.monotonic()
-        bindings = {
-            interface["index"]: bound for bound, interface in self._bindings.values()
-        }
+        bindings = {interface["index"]: bound for bound, interface in self._bindings.values()}
         for candidate in self._candidates:
             target = (candidate["ip"], candidate["interface_index"])
             bound = bindings.get(candidate["interface_index"])
@@ -311,13 +314,17 @@ class DiscoveryService(QObject):
         data = QByteArray(discovery_bytes(payload))
         for bound, interface in self._bindings.values():
             # /31 and /32 tunnels have no usable subnet broadcast.
-            if interface["can_broadcast"] and interface["broadcast"] and 0 <= interface["prefix"] < 31:
+            if (
+                interface["can_broadcast"]
+                and interface["broadcast"]
+                and 0 <= interface["prefix"] < 31
+            ):
                 self._send_to_ports(bound, data, QHostAddress(interface["broadcast"]))
 
     def _payload(self, kind: str, **extra: Any) -> dict[str, Any]:
         roles = detect().desktop_roles
         if not self._session_port:
-            roles = tuple(role for role in roles if role != 'host')
+            roles = tuple(role for role in roles if role != "host")
         payload: dict[str, Any] = {
             "proto": PROTOCOL,
             "kind": kind,
@@ -325,11 +332,11 @@ class DiscoveryService(QObject):
             "name": self._name,
             "platform": self._platform,
             "version": __version__,
-            "hosting": self._hosting and 'host' in roles,
-            "session_port": self._session_port if 'host' in roles else 0,
+            "hosting": self._hosting and "host" in roles,
+            "session_port": self._session_port if "host" in roles else 0,
             "roles": list(roles),
-            "probe_only": 'host' in roles and self._session_port > 0,
-            "desktop_tls": 'host' in roles and self._session_port > 0,
+            "probe_only": "host" in roles and self._session_port > 0,
+            "desktop_tls": "host" in roles and self._session_port > 0,
             "busy": self._busy,
         }
         payload.update(extra)
@@ -345,9 +352,9 @@ class DiscoveryService(QObject):
 
     def _remember(self, message: dict[str, Any], ip: str, interface: str = "") -> None:
         identifier = message["id"]
-        if identifier == self._target and not message.get('busy'):
+        if identifier == self._target and not message.get("busy"):
             self._retry.stop()
-            self._target = ''
+            self._target = ""
         paths = self._peers.setdefault(identifier, {})
         # Arrival order breaks ties on platforms with coarse monotonic clocks.
         paths.pop(ip, None)
@@ -359,9 +366,9 @@ class DiscoveryService(QObject):
             "hosting": bool(message.get("hosting")),
             "session_port": int(message.get("session_port") or 0),
             "busy": bool(message.get("busy")),
-            "roles": message.get('roles', ['host'] if message.get('session_port') else []),
-            "probe_only": message.get('probe_only', False),
-            "desktop_tls": message.get('desktop_tls') is True,
+            "roles": message.get("roles", ["host"] if message.get("session_port") else []),
+            "probe_only": message.get("probe_only", False),
+            "desktop_tls": message.get("desktop_tls") is True,
             "ip": ip,
             "interface": interface,
             "_seen": time.monotonic(),
@@ -371,17 +378,17 @@ class DiscoveryService(QObject):
         now = time.monotonic()
         peers = []
         for paths in self._peers.values():
-            live = [peer for peer in paths.values() if now - peer['_seen'] <= PEER_TTL_S]
+            live = [peer for peer in paths.values() if now - peer["_seen"] <= PEER_TTL_S]
             if not live:
                 continue
             newest = live[-1]
-            live.sort(key=lambda peer: peer['ip'])
+            live.sort(key=lambda peer: peer["ip"])
             # Keep the stable address for display-only peers without a listener.
-            item = {key: value for key, value in newest.items() if not key.startswith('_')}
-            if not any(path['session_port'] for path in live):
-                item.update(ip=live[0]['ip'], interface=live[0]['interface'])
-            if newest.get('_pending'):
-                item['confirmation'] = 'pending' if self._target == item['id'] else 'timeout'
+            item = {key: value for key, value in newest.items() if not key.startswith("_")}
+            if not any(path["session_port"] for path in live):
+                item.update(ip=live[0]["ip"], interface=live[0]["interface"])
+            if newest.get("_pending"):
+                item["confirmation"] = "pending" if self._target == item["id"] else "timeout"
             item["addresses"] = [
                 {"ip": peer["ip"], "interface": peer["interface"]} for peer in live
             ]
@@ -406,7 +413,9 @@ def _valid_ip(value: str) -> bool:
     try:
         address = ipaddress.ip_address(value)
         return address.version == 4 and not (
-            address.is_unspecified or address.is_loopback or address.is_multicast
+            address.is_unspecified
+            or address.is_loopback
+            or address.is_multicast
             or value == "255.255.255.255"
         )
     except ValueError:

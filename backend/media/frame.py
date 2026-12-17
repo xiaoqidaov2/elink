@@ -75,7 +75,9 @@ class Frame:
             if self.width <= 0 or self.height <= 0:
                 raise ValueError(f"视频帧缺少有效尺寸: {self.width}x{self.height}")
             if not self.linesize:
-                self.linesize = int(self.width * (self.pixel_format or PixelFormat.BGRA).bytes_per_pixel)
+                self.linesize = int(
+                    self.width * (self.pixel_format or PixelFormat.BGRA).bytes_per_pixel
+                )
 
     @property
     def is_video(self) -> bool:
@@ -129,28 +131,44 @@ class Frame:
     @classmethod
     def from_av(cls, image, *, native=False, pts=None):
         from fractions import Fraction
+
         timestamp = round((image.pts or 0) * (image.time_base or Fraction(1, 90000)) * 90000)
         if native and image.format.name in {"nv12", "yuv420p", "yuvj420p", "bgra"}:
-            return cls(data=memoryview(image.planes[0]), width=image.width, height=image.height,
-                       pixel_format=PixelFormat("yuv420p" if image.format.name == "yuvj420p"
-                                                else image.format.name), linesize=image.planes[0].line_size,
-                       pts=timestamp if pts is None else pts, owner=image,
-                       colorspace=int(image.colorspace), color_range=int(image.color_range))
+            return cls(
+                data=memoryview(image.planes[0]),
+                width=image.width,
+                height=image.height,
+                pixel_format=PixelFormat(
+                    "yuv420p" if image.format.name == "yuvj420p" else image.format.name
+                ),
+                linesize=image.planes[0].line_size,
+                pts=timestamp if pts is None else pts,
+                owner=image,
+                colorspace=int(image.colorspace),
+                color_range=int(image.color_range),
+            )
         pixels = image.to_ndarray(format="bgra")
-        return cls(data=memoryview(pixels).cast("B"), width=image.width, height=image.height,
-                   pts=timestamp if pts is None else pts, owner=pixels)
+        return cls(
+            data=memoryview(pixels).cast("B"),
+            width=image.width,
+            height=image.height,
+            pts=timestamp if pts is None else pts,
+            owner=pixels,
+        )
 
     def to_av(self):
+        from fractions import Fraction
+
         import av
         import numpy as np
-        from fractions import Fraction
+
         if self.domain != FrameDomain.CPU:
-            raise ValueError('GPU frames require explicit readback')
+            raise ValueError("GPU frames require explicit readback")
         if isinstance(self.owner, av.VideoFrame):
             image = self.owner
         else:
             pixels = np.frombuffer(self.data, dtype=np.uint8).reshape(self.height, self.linesize)
-            pixels = pixels[:, :self.width * 4].reshape(self.height, self.width, 4)
+            pixels = pixels[:, : self.width * 4].reshape(self.height, self.width, 4)
             image = av.VideoFrame.from_numpy_buffer(pixels, format="bgra")
         image.pts = self.rescaled_pts(Timebase.mpegts())
         image.time_base = Fraction(1, 90000)

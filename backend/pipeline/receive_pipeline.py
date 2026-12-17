@@ -10,9 +10,9 @@
 
 from __future__ import annotations
 
-import time
 import queue
 import threading
+import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -96,7 +96,8 @@ class ReceivePipeline:
         with self._stop_lock:
             if self.abort_source is not None and self._abort_thread is None:
                 self._abort_thread = threading.Thread(
-                    target=self.abort_source, name="receive-stop", daemon=True)
+                    target=self.abort_source, name="receive-stop", daemon=True
+                )
                 self._abort_thread.start()
         decoder = self._decoder
         if decoder is not None and hasattr(decoder, "abort"):
@@ -128,7 +129,9 @@ class ReceivePipeline:
                     while True:
                         try:
                             self._packets.get_nowait()
-                            self.stats.extra["packets_dropped"] = self.stats.extra.get("packets_dropped", 0) + 1
+                            self.stats.extra["packets_dropped"] = (
+                                self.stats.extra.get("packets_dropped", 0) + 1
+                            )
                         except queue.Empty:
                             break
                     recovering = True
@@ -136,7 +139,9 @@ class ReceivePipeline:
                 if recovering:
                     restored = recovery.recover(packet)
                     if restored is None:
-                        self.stats.extra["packets_dropped"] = self.stats.extra.get("packets_dropped", 0) + 1
+                        self.stats.extra["packets_dropped"] = (
+                            self.stats.extra.get("packets_dropped", 0) + 1
+                        )
                         continue
                     packet = restored
                     recovering = False
@@ -205,12 +210,17 @@ class ReceivePipeline:
                             decoder.close()
                             decoder = None
                             self._decoder = None
-                    self.stats.extra["decoder_resets"] = self.stats.extra.get("decoder_resets", 0) + 1
+                    self.stats.extra["decoder_resets"] = (
+                        self.stats.extra.get("decoder_resets", 0) + 1
+                    )
 
                 if decoder is None:
                     pending.append(packet)
-                    if (len(pending) > 240 or sum(len(p.data) for p in pending) > 32 * 1024 * 1024
-                            or time.perf_counter() - started_at > 10):
+                    if (
+                        len(pending) > 240
+                        or sum(len(p.data) for p in pending) > 32 * 1024 * 1024
+                        or time.perf_counter() - started_at > 10
+                    ):
                         raise DecodeError("等待视频初始化参数超时")
                     decoder = self._open_decoder(pending)
                     self._decoder = decoder
@@ -283,9 +293,7 @@ class ReceivePipeline:
             raise DecodeError("视频格式与协商结果不一致")
         stream = base.copy_with(width=width, height=height)
         self.stream = stream
-        logger.info(
-            "解码参数就绪: codec=%s 分辨率=%dx%d", stream.codec.value, width, height
-        )
+        logger.info("解码参数就绪: codec=%s 分辨率=%dx%d", stream.codec.value, width, height)
 
         decoder = self.decoder_factory(stream, self.encode_config)
         if hasattr(decoder, "native_output") and self.encode_config.realtime:
@@ -306,13 +314,19 @@ class ReceivePipeline:
             decoder.close()
             raise
         from backend.media.video.codec.base import SwitchableDecoder
+
         return SwitchableDecoder(decoder) if self.encode_config.realtime else decoder
 
     def _decode(self, decoder: BaseDecoder, packet: Packet) -> None:
         dimensions = detect_video_dimensions(packet.data, packet.codec)
         stream = getattr(decoder, "stream", self.stream)
-        if self.encode_config.realtime and dimensions and dimensions != (stream.width, stream.height):
+        if (
+            self.encode_config.realtime
+            and dimensions
+            and dimensions != (stream.width, stream.height)
+        ):
             from dataclasses import replace
+
             stream = stream.copy_with(width=dimensions[0], height=dimensions[1])
             if decoder._pending.empty():
                 config = replace(self.encode_config, width=dimensions[0], height=dimensions[1])

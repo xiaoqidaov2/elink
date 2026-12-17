@@ -20,11 +20,11 @@ def _is_frame_sync(buffer: bytearray, index: int) -> bool:
 
 
 def _find_sync(buffer: bytearray, start: int) -> int:
-    index = buffer.find(b"\xFF", start)
+    index = buffer.find(b"\xff", start)
     while index >= 0:
         if _is_frame_sync(buffer, index):
             return index
-        index = buffer.find(b"\xFF", index + 1)
+        index = buffer.find(b"\xff", index + 1)
     return -1
 
 

@@ -29,9 +29,7 @@ class AudioMixer:
         if not frames:
             raise MixerError("混音需要至少一路输入")
         if len(frames) > self.max_inputs:
-            raise MixerError(
-                f"输入路数超过上限 {self.max_inputs}", detail=str(len(frames))
-            )
+            raise MixerError(f"输入路数超过上限 {self.max_inputs}", detail=str(len(frames)))
 
         base = frames[0]
         for frame in frames[1:]:

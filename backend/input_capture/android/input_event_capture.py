@@ -15,6 +15,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 
+from backend.capture_process import stop_capture_process
 from backend.control_channel import protocol
 from backend.errors.base import ElinkError, ErrorCode
 from backend.errors.permission import PermissionDeniedError
@@ -23,9 +24,19 @@ from backend.logging.logger import get_logger
 logger = get_logger(__name__)
 
 KEY_CODE_MAP = {
-    "KEY_A": 29, "KEY_B": 30, "KEY_C": 31, "KEY_D": 32, "KEY_E": 33,
-    "KEY_ENTER": 66, "KEY_ESC": 111, "KEY_SPACE": 62, "KEY_TAB": 61,
-    "KEY_BACK": 4, "KEY_HOME": 3, "KEY_VOLUMEUP": 115, "KEY_VOLUMEDOWN": 114,
+    "KEY_A": 29,
+    "KEY_B": 30,
+    "KEY_C": 31,
+    "KEY_D": 32,
+    "KEY_E": 33,
+    "KEY_ENTER": 66,
+    "KEY_ESC": 111,
+    "KEY_SPACE": 62,
+    "KEY_TAB": 61,
+    "KEY_BACK": 4,
+    "KEY_HOME": 3,
+    "KEY_VOLUMEUP": 115,
+    "KEY_VOLUMEDOWN": 114,
 }
 
 BTN_MAP = {
@@ -52,9 +63,7 @@ class InputEventCapture:
     def open(self) -> None:
         binary = shutil.which("getevent")
         if not binary:
-            raise PermissionDeniedError(
-                "找不到 getevent（需要 root shell 或 adb shell 环境）"
-            )
+            raise PermissionDeniedError("找不到 getevent（需要 root shell 或 adb shell 环境）")
         try:
             self._proc = subprocess.Popen(
                 [binary, "-lt"],
@@ -71,11 +80,7 @@ class InputEventCapture:
         proc = self._proc
         if proc is None:
             return
-        try:
-            proc.terminate()
-            proc.wait(timeout=3)
-        except (subprocess.TimeoutExpired, OSError):
-            proc.kill()
+        stop_capture_process(proc)
         self._proc = None
 
     def read(self) -> list[protocol.InputEvent]:
@@ -108,9 +113,7 @@ class InputEventCapture:
                 self._y = value
             else:
                 return None
-            return protocol.InputEvent(
-                event_type=protocol.EventType.TOUCH, x=self._x, y=self._y
-            )
+            return protocol.InputEvent(event_type=protocol.EventType.TOUCH, x=self._x, y=self._y)
 
         if "EV_KEY" in line:
             tokens = line.split()

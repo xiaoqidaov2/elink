@@ -82,9 +82,7 @@ def crc32_mpeg(data: bytes) -> int:
 
 def _build_section(table_id: int, body: bytes) -> bytes:
     section_length = len(body) + 4
-    head = bytes(
-        [table_id, 0xB0 | ((section_length >> 8) & 0x0F), section_length & 0xFF]
-    )
+    head = bytes([table_id, 0xB0 | ((section_length >> 8) & 0x0F), section_length & 0xFF])
     data = head + body
     return data + struct.pack(">I", crc32_mpeg(data))
 
@@ -94,7 +92,7 @@ def build_pat(
 ) -> bytes:
     body = (
         struct.pack(">H", transport_stream_id)
-        + b"\xC1\x00\x00"
+        + b"\xc1\x00\x00"
         + struct.pack(">HH", program_number, 0xE000 | pmt_pid)
     )
     return _build_section(0x00, body)
@@ -105,15 +103,19 @@ def build_pmt(
 ) -> bytes:
     body = (
         struct.pack(">H", program_number)
-        + b"\xC1\x00\x00"
+        + b"\xc1\x00\x00"
         + struct.pack(">H", 0xE000 | pcr_pid)
         + struct.pack(">H", 0xF000)
     )
     for entry in elementary:
         stream_type, pid = entry[:2]
         info = entry[2] if len(entry) > 2 else descriptors
-        body += (bytes([stream_type]) + struct.pack(">H", 0xE000 | pid)
-                 + struct.pack(">H", 0xF000 | len(info)) + info)
+        body += (
+            bytes([stream_type])
+            + struct.pack(">H", 0xE000 | pid)
+            + struct.pack(">H", 0xF000 | len(info))
+            + info
+        )
     return _build_section(0x02, body)
 
 
@@ -238,7 +240,11 @@ class MpegTsMuxer(Muxer):
     def _descriptors(self) -> bytes:
         stream = self.streams[0]
         payload = b"ELNK" + struct.pack(">HHf", stream.width, stream.height, stream.framerate)
-        return (b"\x05\x04AV01" if stream.codec is CodecId.AV1 else b"") + bytes([0x80, len(payload)]) + payload
+        return (
+            (b"\x05\x04AV01" if stream.codec is CodecId.AV1 else b"")
+            + bytes([0x80, len(payload)])
+            + payload
+        )
 
     def _build_pes(self, payload: bytes, pts: int, dts: int, stream_id=VIDEO_STREAM_ID) -> bytes:
         if dts != pts:
@@ -304,9 +310,7 @@ class MpegTsMuxer(Muxer):
                     af_len = min_af
                     take = 183 - af_len
                 adaptation = (
-                    bytes([af_len, af_flags])
-                    + af_opts
-                    + b"\xFF" * (af_len - 1 - len(af_opts))
+                    bytes([af_len, af_flags]) + af_opts + b"\xff" * (af_len - 1 - len(af_opts))
                 )
                 packet = header + bytes([0x30 | cc]) + adaptation + payload[offset : offset + take]
             else:
@@ -451,14 +455,14 @@ class MpegTsDemuxer(Demuxer):
             stream_type = section[pos]
             pid = ((section[pos + 1] & 0x1F) << 8) | section[pos + 2]
             es_info_len = ((section[pos + 3] & 0x0F) << 8) | section[pos + 4]
-            info = section[pos + 5:pos + 5 + es_info_len]
+            info = section[pos + 5 : pos + 5 + es_info_len]
             width = height = 0
             fps = 0.0
             av1 = False
             at = 0
             while at + 2 <= len(info):
-                tag, size = info[at:at + 2]
-                value = info[at + 2:at + 2 + size]
+                tag, size = info[at : at + 2]
+                value = info[at + 2 : at + 2 + size]
                 if len(value) != size:
                     raise MpegTsError("无效流描述")
                 if tag == 5 and value == b"AV01":
@@ -478,8 +482,14 @@ class MpegTsDemuxer(Demuxer):
 
             self._elementary[pid] = stream_type
             if codec == CodecId.AAC:
-                stream = StreamInfo(stream_id=len(self._streams), media_type=MediaType.AUDIO,
-                                    codec=codec, sample_rate=48000, channels=2, timebase=TS_TIMEBASE)
+                stream = StreamInfo(
+                    stream_id=len(self._streams),
+                    media_type=MediaType.AUDIO,
+                    codec=codec,
+                    sample_rate=48000,
+                    channels=2,
+                    timebase=TS_TIMEBASE,
+                )
                 self._streams.append(stream)
                 self._pid_stream[pid] = stream.stream_id
                 continue
@@ -491,13 +501,13 @@ class MpegTsDemuxer(Demuxer):
                         media_type=MediaType.VIDEO,
                         codec=codec,
                         timebase=TS_TIMEBASE,
-                        width=width, height=height, framerate=fps,
+                        width=width,
+                        height=height,
+                        framerate=fps,
                     )
                 )
                 self._pid_stream[pid] = self._streams[-1].stream_id
-                logger.debug(
-                    "解封装发现视频流: pid=0x%04X codec=%s", pid, codec.value
-                )
+                logger.debug("解封装发现视频流: pid=0x%04X codec=%s", pid, codec.value)
 
     def _handle_pes(self, pid: int, payload: bytes, pusi: bool) -> None:
         if pusi:

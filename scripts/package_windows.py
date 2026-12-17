@@ -31,7 +31,9 @@ APP_NAME = "Elink"
 
 ISCC_CANDIDATES = [
     Path(os.environ["ELINK_ISCC"]) if os.environ.get("ELINK_ISCC") else None,
-    Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Inno Setup 6" / "ISCC.exe",
+    Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+    / "Inno Setup 6"
+    / "ISCC.exe",
     Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Inno Setup 6" / "ISCC.exe",
 ]
 ISCC_CANDIDATES = [path for path in ISCC_CANDIDATES if path is not None]
@@ -80,7 +82,10 @@ def run_self_test(executable: Path, timeout: float = 180.0) -> dict:
     report = json.loads(report_path.read_text(encoding="utf-8"))
     if not report.get("ok"):
         raise RuntimeError(f"产物自检未通过: {report.get('error', report)}")
-    if not report.get("frozen") or Path(report.get("ffmpeg", {}).get("path", "")).resolve() != bundled_ffmpeg.resolve():
+    if (
+        not report.get("frozen")
+        or Path(report.get("ffmpeg", {}).get("path", "")).resolve() != bundled_ffmpeg.resolve()
+    ):
         raise RuntimeError("Self-test did not use the bundled application and ffmpeg")
     if not report.get("ffmpeg", {}).get("has_libx264"):
         raise RuntimeError("Bundled ffmpeg is missing libx264")
@@ -125,7 +130,9 @@ def make_installer(folder: Path, version: str, out_dir: Path) -> Path | None:
         found = shutil.which("iscc") or shutil.which("ISCC")
         iscc = Path(found) if found else None
     if iscc is None:
-        raise RuntimeError("Inno Setup (ISCC.exe) is required; use --no-installer for a portable-only build")
+        raise RuntimeError(
+            "Inno Setup (ISCC.exe) is required; use --no-installer for a portable-only build"
+        )
 
     script = ROOT / "packaging" / "windows" / "elink.iss"
     args = [
@@ -144,7 +151,9 @@ def make_installer(folder: Path, version: str, out_dir: Path) -> Path | None:
     return target
 
 
-def package(dist_dir: Path | None = None, *, installer: bool = True, run_tests: bool = True) -> dict:
+def package(
+    dist_dir: Path | None = None, *, installer: bool = True, run_tests: bool = True
+) -> dict:
     if os.name != "nt":
         raise RuntimeError("该脚本只在 Windows 上使用；Linux 见 scripts/package_linux.py")
 
@@ -158,8 +167,11 @@ def package(dist_dir: Path | None = None, *, installer: bool = True, run_tests: 
 
     executable = __import__("scripts.build", fromlist=["build"]).build(dist)
     report = run_self_test(executable)
-    if report.get('version') != __version__ or report.get('registry', {}).get('module_import') != 'ok':
-        raise RuntimeError('Frozen Windows version or backend mismatch')
+    if (
+        report.get("version") != __version__
+        or report.get("registry", {}).get("module_import") != "ok"
+    ):
+        raise RuntimeError("Frozen Windows version or backend mismatch")
 
     out_dir = dist / __version__
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -177,9 +189,9 @@ def package(dist_dir: Path | None = None, *, installer: bool = True, run_tests: 
     verification = {
         "app": APP_NAME,
         "platform": "windows-x64",
-        "commit": os.getenv('GITHUB_SHA'),
-        "run_id": os.getenv('GITHUB_RUN_ID'),
-        "run_attempt": os.getenv('GITHUB_RUN_ATTEMPT'),
+        "commit": os.getenv("GITHUB_SHA"),
+        "run_id": os.getenv("GITHUB_RUN_ID"),
+        "run_attempt": os.getenv("GITHUB_RUN_ATTEMPT"),
         "version": __version__,
         "built_at": built_at.isoformat(),
         "format": "portable-folder" if setup is None else "portable-folder+inno-setup",

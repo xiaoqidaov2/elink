@@ -1,18 +1,28 @@
 """Independent remote desktop window and local session controls."""
 
 from __future__ import annotations
-from backend.platform import detect
 
 from PySide6.QtCore import QEvent, QPoint, QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QActionGroup, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QFormLayout, QFrame,
-    QHBoxLayout, QMenu, QSizePolicy, QSlider, QToolButton,
-    QVBoxLayout, QWidget, QWidgetAction,
+    QComboBox,
+    QDialog,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QMenu,
+    QSizePolicy,
+    QSlider,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+    QWidgetAction,
 )
 
 from backend.input_capture.mouse import MOUSE_MODES
 from backend.media.video.codec.probe import codec_label, compatible_choices
+from backend.platform import detect
+
 from .. import icons
 from .preview import PreviewWidget
 from .widgets import NoticeBar, StatusPill, label
@@ -44,15 +54,19 @@ class StreamMenu(QMenu):
         return False
 
     def mouseReleaseEvent(self, event):
-        if (event.button() == Qt.MouseButton.LeftButton
-                and self._activate_choice(self.actionAt(event.position().toPoint()))):
+        if event.button() == Qt.MouseButton.LeftButton and self._activate_choice(
+            self.actionAt(event.position().toPoint())
+        ):
             event.accept()
             return
         super().mouseReleaseEvent(event)
 
     def keyPressEvent(self, event):
-        if (event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space)
-                and self._activate_choice(self.activeAction())):
+        if event.key() in (
+            Qt.Key.Key_Return,
+            Qt.Key.Key_Enter,
+            Qt.Key.Key_Space,
+        ) and self._activate_choice(self.activeAction()):
             event.accept()
             return
         super().keyPressEvent(event)
@@ -113,8 +127,10 @@ def codec_implementations(connection, codec):
     if remote is not None and local is not None:
         try:
             choices = compatible_choices(remote, local, {"codec": codec})
-            return {role: sorted({choice[role] for choice in choices})
-                    for role in ("encoder", "decoder")}
+            return {
+                role: sorted({choice[role] for choice in choices})
+                for role in ("encoder", "decoder")
+            }
         except ValueError:
             pass
     return {"encoder": [], "decoder": []}
@@ -135,8 +151,10 @@ class PictureDialog(QDialog):
         self.fps = QComboBox()
         for rate in FRAME_RATES:
             self.fps.addItem(f"{rate} FPS", rate)
-        nearest = min(range(self.fps.count()),
-                      key=lambda index: abs(self.fps.itemData(index) - picture["fps"]))
+        nearest = min(
+            range(self.fps.count()),
+            key=lambda index: abs(self.fps.itemData(index) - picture["fps"]),
+        )
         self.fps.setCurrentIndex(nearest)
         bitrate, self.bitrate, self.bitrate_value = bitrate_control(self)
         self.bitrate.setValue(round(picture["bitrate_kbps"] / 1000))
@@ -153,7 +171,11 @@ class PictureDialog(QDialog):
         if connection is not None and connection._codec_enabled:
             form.addRow("视频格式", self.codec)
             form.addRow("", self.codec_status)
-            options = connection._preferences if connection.phase == "selection" else connection._applied_options
+            options = (
+                connection._preferences
+                if connection.phase == "selection"
+                else connection._applied_options
+            )
             index = self.codec.findData(options["codec"])
             if index >= 0:
                 self.codec.setCurrentIndex(index)
@@ -204,16 +226,24 @@ class PictureDialog(QDialog):
                 combo.setEnabled(active)
             names, _ = available_codecs(self.connection, codec=codec)
             available = codec in names
-            self.apply_button.setEnabled(active and (available or not self.connection._codec_enabled))
+            self.apply_button.setEnabled(
+                active and (available or not self.connection._codec_enabled)
+            )
             self.codec.setEnabled(active)
 
     def picture(self) -> dict:
         width, height = map(int, self.resolution.currentText().split("×"))
-        result = {"width": width, "height": height, "fps": self.fps.currentData(),
-                  "bitrate_kbps": self.bitrate.value() * 1000}
+        result = {
+            "width": width,
+            "height": height,
+            "fps": self.fps.currentData(),
+            "bitrate_kbps": self.bitrate.value() * 1000,
+        }
         if self.connection is not None and self.connection._codec_enabled:
             result["codec"] = self.codec.currentData()
-            result.update({key: combo.currentData() for key, combo in self.codec_implementations.items()})
+            result.update(
+                {key: combo.currentData() for key, combo in self.codec_implementations.items()}
+            )
         return result
 
 
@@ -292,8 +322,11 @@ class StreamWindow(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(None)
         self.setWindowTitle("Elink · 远程桌面")
-        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
-                            | Qt.WindowType.WindowMinMaxButtonsHint)
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowMinMaxButtonsHint
+        )
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setObjectName("streamWindow")
         self.setMinimumSize(640, 400)
@@ -316,7 +349,9 @@ class StreamWindow(QWidget):
         self.picture_menu = self.panel.submenu("画面设置", icons.icon("settings"))
         self.picture_button = self.picture_menu.menuAction()
         self.resolution_menu, self.resolution_choices = self._picture_choices("分辨率")
-        _, self.fps_choices = self._picture_choices("帧率", ((f"{rate} FPS", rate) for rate in FRAME_RATES))
+        _, self.fps_choices = self._picture_choices(
+            "帧率", ((f"{rate} FPS", rate) for rate in FRAME_RATES)
+        )
         self.bitrate_menu = self.picture_menu.submenu("码率（Mbps）")
         bitrate, self.bitrate, self.bitrate_value = bitrate_control(self.bitrate_menu)
         self.bitrate.setTracking(False)
@@ -335,20 +370,28 @@ class StreamWindow(QWidget):
             self.codec_impl_menus[role] = menu
             group = self.codec_impl_groups[role] = QActionGroup(menu)
             group.triggered.connect(self._submit_picture)
-        self.capture_menu, self.capture_choices = self._picture_choices("桌面采集方式（被控端）", (
-            ("自动", "auto"), ("D3D11", "d3d11"), ("DXCam", "dxcam"), ("DXGI", "dxgi"),
-            ("Windows Graphics Capture（WGC）", "wgc")))
+        self.capture_menu, self.capture_choices = self._picture_choices(
+            "桌面采集方式（被控端）",
+            (
+                ("自动", "auto"),
+                ("D3D11", "d3d11"),
+                ("DXCam", "dxcam"),
+                ("DXGI", "dxgi"),
+                ("Windows Graphics Capture（WGC）", "wgc"),
+            ),
+        )
         self.capture_menu.addSeparator()
         self.capture_status = self.capture_menu.addAction("")
         self.capture_status.setEnabled(False)
-        self.capture_failure = self.capture_menu.addAction('')
+        self.capture_failure = self.capture_menu.addAction("")
         self.capture_failure.setEnabled(False)
         self.capture_choices.triggered.connect(self._submit_capture)
         self.refresh_capture(None)
         modes = DISPLAY_MODES if detect().is_windows else (DISPLAY_MODES[-1],)
         _, self.display_choices = self._picture_choices("显示方式", modes)
         self.display_choices.triggered.connect(
-            lambda action: self.preview.set_display_mode(action.data()))
+            lambda action: self.preview.set_display_mode(action.data())
+        )
         self.picture_menu.aboutToShow.connect(self.picture_requested.emit)
         for group in (self.resolution_choices, self.fps_choices):
             group.triggered.connect(self._submit_picture)
@@ -362,7 +405,8 @@ class StreamWindow(QWidget):
             self.mouse_mode.addItem(text, mode)
         form.addRow("鼠标", self.mouse_mode)
         self.mouse_mode.currentIndexChanged.connect(
-            lambda _: self.preference_changed.emit("mouse_mode", self.mouse_mode.currentData()))
+            lambda _: self.preference_changed.emit("mouse_mode", self.mouse_mode.currentData())
+        )
         controls.addLayout(form)
         sensitivity = QHBoxLayout()
         self.sensitivity = QSlider(Qt.Orientation.Horizontal)
@@ -372,9 +416,11 @@ class StreamWindow(QWidget):
         self.sensitivity_value = label("0.0")
         self.sensitivity_value.setMinimumWidth(32)
         self.sensitivity.valueChanged.connect(
-            lambda value: self.sensitivity_value.setText(f"{value / 10:.1f}"))
+            lambda value: self.sensitivity_value.setText(f"{value / 10:.1f}")
+        )
         self.sensitivity.valueChanged.connect(
-            lambda value: self.preference_changed.emit("mouse_sensitivity", value / 10))
+            lambda value: self.preference_changed.emit("mouse_sensitivity", value / 10)
+        )
         sensitivity.addWidget(label("灵敏度"))
         sensitivity.addWidget(self.sensitivity, 1)
         sensitivity.addWidget(self.sensitivity_value)
@@ -398,24 +444,43 @@ class StreamWindow(QWidget):
         self.stats_button.setProperty("keepSettingsOpen", True)
         self.stats_button.toggled.connect(self.stats_toggled.emit)
         self.panel.addSeparator()
-        self.panel.addAction(icons.icon("maximize"), "全屏").triggered.connect(self.toggle_fullscreen)
+        self.panel.addAction(icons.icon("maximize"), "全屏").triggered.connect(
+            self.toggle_fullscreen
+        )
         self.panel.addAction(icons.icon("power"), "断开连接").triggered.connect(self.close)
-        self._session_actions = [self.picture_button, self.mouse_menu.menuAction(), self.volume_menu.menuAction()]
+        self._session_actions = [
+            self.picture_button,
+            self.mouse_menu.menuAction(),
+            self.volume_menu.menuAction(),
+        ]
         for action in self._session_actions:
             action.setEnabled(False)
         self._handles = []
-        left, right, top, bottom = Qt.Edge.LeftEdge, Qt.Edge.RightEdge, Qt.Edge.TopEdge, Qt.Edge.BottomEdge
+        left, right, top, bottom = (
+            Qt.Edge.LeftEdge,
+            Qt.Edge.RightEdge,
+            Qt.Edge.TopEdge,
+            Qt.Edge.BottomEdge,
+        )
         for edges, cursor in (
-            (left, Qt.CursorShape.SizeHorCursor), (right, Qt.CursorShape.SizeHorCursor),
-            (top, Qt.CursorShape.SizeVerCursor), (bottom, Qt.CursorShape.SizeVerCursor),
-            (left | top, Qt.CursorShape.SizeFDiagCursor), (right | bottom, Qt.CursorShape.SizeFDiagCursor),
-            (right | top, Qt.CursorShape.SizeBDiagCursor), (left | bottom, Qt.CursorShape.SizeBDiagCursor),
+            (left, Qt.CursorShape.SizeHorCursor),
+            (right, Qt.CursorShape.SizeHorCursor),
+            (top, Qt.CursorShape.SizeVerCursor),
+            (bottom, Qt.CursorShape.SizeVerCursor),
+            (left | top, Qt.CursorShape.SizeFDiagCursor),
+            (right | bottom, Qt.CursorShape.SizeFDiagCursor),
+            (right | top, Qt.CursorShape.SizeBDiagCursor),
+            (left | bottom, Qt.CursorShape.SizeBDiagCursor),
         ):
             self._handles.append(ResizeHandle(self, edges, cursor))
         self._shortcuts = []
-        for keys, callback in (("F8", self.toggle_controls), ("F10", self.stats_button.toggle),
-                               ("F11", self.toggle_fullscreen), ("Ctrl+Alt+Shift+Q", self.close),
-                               ("Ctrl+Alt+Shift+Z", self.release_input)):
+        for keys, callback in (
+            ("F8", self.toggle_controls),
+            ("F10", self.stats_button.toggle),
+            ("F11", self.toggle_fullscreen),
+            ("Ctrl+Alt+Shift+Q", self.close),
+            ("Ctrl+Alt+Shift+Z", self.release_input),
+        ):
             shortcut = QShortcut(QKeySequence(keys), self)
             shortcut.activated.connect(callback)
             self._shortcuts.append(shortcut)
@@ -451,50 +516,58 @@ class StreamWindow(QWidget):
         if resolutions != [action.data() for action in self.resolution_choices.actions()]:
             self.resolution_menu.clear()
             for w, h in resolutions:
-                self._add_picture_choice(self.resolution_menu, self.resolution_choices, f"{w} × {h}", (w, h))
+                self._add_picture_choice(
+                    self.resolution_menu, self.resolution_choices, f"{w} × {h}", (w, h)
+                )
         fps = min(FRAME_RATES, key=lambda rate: abs(rate - picture["fps"]))
         options = connection._applied_options if options is None else options
         codec = options["codec"]
         if codec == "auto":
             codec = (connection._selection or {}).get("codec", "h264")
-        for group, value in ((self.resolution_choices, resolution), (self.fps_choices, fps),
-                             (self.codec_choices, codec), (self.display_choices, self.preview.display_mode)):
+        for group, value in (
+            (self.resolution_choices, resolution),
+            (self.fps_choices, fps),
+            (self.codec_choices, codec),
+            (self.display_choices, self.preview.display_mode),
+        ):
             next(action for action in group.actions() if action.data() == value).setChecked(True)
         self._connection = connection
         self.refresh_capture(connection)
-        preferred = {
-            key: options.get(key, "auto")
-            for key in ("encoder", "decoder")
-        }
+        preferred = {key: options.get(key, "auto") for key in ("encoder", "decoder")}
         with QSignalBlocker(self.bitrate):
             self.bitrate.setValue(round(picture["bitrate_kbps"] / 1000))
         self.bitrate_value.setText(str(self.bitrate.value()))
         self.refresh_picture_codecs(connection, preferred)
 
     def refresh_capture(self, connection):
-        choices = getattr(connection, 'capture_choices', ())
-        error = getattr(connection, 'capture_error', '')
+        choices = getattr(connection, "capture_choices", ())
+        error = getattr(connection, "capture_error", "")
         self.capture_failure.setVisible(bool(error))
         if error:
-            self.capture_failure.setText('切换失败：' + ' '.join(error.split())[:44])
+            self.capture_failure.setText("切换失败：" + " ".join(error.split())[:44])
         self.capture_menu.menuAction().setEnabled(bool(choices))
         for action in self.capture_choices.actions():
             action.setVisible(action.data() in choices)
             action.setEnabled(action.data() in choices)
             action.setChecked(bool(choices) and action.data() == connection.capture_policy)
         if not choices:
-            self.capture_status.setText('被控端未提供采集选项')
+            self.capture_status.setText("被控端未提供采集选项")
             return
         actual = connection.capture_actual
-        name = {'dxcam': 'DXCam', 'x11grab': 'X11 (FFmpeg)', 'pipewire': 'Wayland (PipeWire)'}.get(actual, actual.upper())
-        self.capture_status.setText(('切换中 · ' if connection.capture_pending else '')
-                                    + '当前使用：' + (name or '等待画面'))
+        name = {"dxcam": "DXCam", "x11grab": "X11 (FFmpeg)", "pipewire": "Wayland (PipeWire)"}.get(
+            actual, actual.upper()
+        )
+        self.capture_status.setText(
+            ("切换中 · " if connection.capture_pending else "")
+            + "当前使用："
+            + (name or "等待画面")
+        )
 
     def _submit_capture(self, action):
         value = action.data()
         self.refresh_capture(self._connection)
         if self._picture_ready and value != self._connection.requested_capture:
-            self.picture_submitted.emit({'capture_backend': value})
+            self.picture_submitted.emit({"capture_backend": value})
 
     def refresh_picture_codecs(self, connection, preferred=None):
         show_codecs = connection._codec_enabled or getattr(connection, "phase", "") == "connecting"
@@ -515,7 +588,9 @@ class StreamWindow(QWidget):
                 if values != [action.data() for action in group.actions()]:
                     menu.clear()
                     for name in values:
-                        self._add_picture_choice(menu, group, "自动" if name == "auto" else codec_label(name), name)
+                        self._add_picture_choice(
+                            menu, group, "自动" if name == "auto" else codec_label(name), name
+                        )
                 for action in group.actions():
                     action.setChecked(action.data() == value)
                 menu.menuAction().setEnabled(codec in names)
@@ -535,8 +610,12 @@ class StreamWindow(QWidget):
         if resolution is None or not self._picture_ready:
             return
         width, height = resolution.data()
-        picture = {"width": width, "height": height, "fps": self.fps_choices.checkedAction().data(),
-                   "bitrate_kbps": self.bitrate.value() * 1000}
+        picture = {
+            "width": width,
+            "height": height,
+            "fps": self.fps_choices.checkedAction().data(),
+            "bitrate_kbps": self.bitrate.value() * 1000,
+        }
         codec = self.codec_choices.checkedAction()
         if self.codec_menu.menuAction().isVisible() and codec is not None:
             _, preferred = self._connection.picture_preferences
@@ -565,7 +644,7 @@ class StreamWindow(QWidget):
         widgets = [self.mouse_mode, self.sensitivity, self.volume]
         for widget in widgets:
             widget.blockSignals(True)
-        self._control_enabled = settings.control_enabled and 'controller' in detect().desktop_roles
+        self._control_enabled = settings.control_enabled and "controller" in detect().desktop_roles
         self.mouse_mode.setCurrentIndex(max(0, self.mouse_mode.findData(settings.mouse_mode)))
         self.preview.set_mouse_mode(self.mouse_mode.currentData())
         self.sensitivity.setValue(round(settings.mouse_sensitivity * 10))
@@ -580,13 +659,17 @@ class StreamWindow(QWidget):
     def set_session_active(self, active: bool, *, settings_ready: bool | None = None) -> None:
         self._active = active
         self._picture_ready = active if settings_ready is None else settings_ready
-        mouse = active and 'controller' in detect().desktop_roles
+        mouse = active and "controller" in detect().desktop_roles
         self.mouse_menu.menuAction().setEnabled(mouse)
         self.mouse_mode.parentWidget().setEnabled(mouse)
         self.volume_menu.menuAction().setEnabled(active and detect().is_windows)
         self.picture_button.setEnabled(self._picture_ready)
-        for group in (self.resolution_choices, self.fps_choices, self.codec_choices,
-                      *self.codec_impl_groups.values()):
+        for group in (
+            self.resolution_choices,
+            self.fps_choices,
+            self.codec_choices,
+            *self.codec_impl_groups.values(),
+        ):
             group.setEnabled(self._picture_ready)
         self.bitrate.setEnabled(self._picture_ready)
         if not active and not self._picture_ready:
@@ -598,7 +681,9 @@ class StreamWindow(QWidget):
         self._sync_input()
 
     def _sync_input(self) -> None:
-        self.preview.set_control_enabled(self._active and self._input_available and self._control_enabled)
+        self.preview.set_control_enabled(
+            self._active and self._input_available and self._control_enabled
+        )
 
     def set_frame(self, frame) -> None:
         self.preview.set_frame(frame)
@@ -629,11 +714,15 @@ class StreamWindow(QWidget):
         if self.panel.isVisible():
             self.panel.close()
         else:
-            anchor = self.toolbar.controls.mapToGlobal(QPoint(self.toolbar.controls.width(), TITLE_HEIGHT))
+            anchor = self.toolbar.controls.mapToGlobal(
+                QPoint(self.toolbar.controls.width(), TITLE_HEIGHT)
+            )
             screen = self.screen().availableGeometry()
-            direction = (Qt.LayoutDirection.RightToLeft
-                         if anchor.x() - screen.left() > screen.right() - anchor.x()
-                         else Qt.LayoutDirection.LeftToRight)
+            direction = (
+                Qt.LayoutDirection.RightToLeft
+                if anchor.x() - screen.left() > screen.right() - anchor.x()
+                else Qt.LayoutDirection.LeftToRight
+            )
             self.panel.setLayoutDirection(direction)
             self.panel.popup(anchor - QPoint(self.panel.sizeHint().width(), 0))
 
@@ -664,21 +753,33 @@ class StreamWindow(QWidget):
         show_title = not self.isFullScreen() or not self.preview.captured
         self.toolbar.setVisible(show_title)
         self.toolbar.setGeometry(0, 0, self.width(), TITLE_HEIGHT)
-        self.toolbar.maximize.setIcon(icons.icon("square" if self.isMaximized() or self.isFullScreen() else "maximize"))
-        self.toolbar.maximize.setToolTip("还原" if self.isMaximized() or self.isFullScreen() else "最大化")
+        self.toolbar.maximize.setIcon(
+            icons.icon("square" if self.isMaximized() or self.isFullScreen() else "maximize")
+        )
+        self.toolbar.maximize.setToolTip(
+            "还原" if self.isMaximized() or self.isFullScreen() else "最大化"
+        )
         top = TITLE_HEIGHT if show_title else 0
         video_top = 0 if self.isFullScreen() else TITLE_HEIGHT
         self.preview.setGeometry(0, video_top, self.width(), max(0, self.height() - video_top))
         self.preview.stats_top = TITLE_HEIGHT if self.isFullScreen() and show_title else 0
         self.preview.stats_right = 0
         self.preview.update()
-        self.notice.setGeometry(16, top + 8, max(0, self.width() - 32), self.notice.sizeHint().height())
+        self.notice.setGeometry(
+            16, top + 8, max(0, self.width() - 32), self.notice.sizeHint().height()
+        )
         self.notice.raise_()
         w, h, edge = self.width(), self.height(), 5
-        rects = [(0, edge, edge, h - edge * 2), (w - edge, edge, edge, h - edge * 2),
-                 (edge, 0, w - edge * 2, edge), (edge, h - edge, w - edge * 2, edge),
-                 (0, 0, edge, edge), (w - edge, h - edge, edge, edge),
-                 (w - edge, 0, edge, edge), (0, h - edge, edge, edge)]
+        rects = [
+            (0, edge, edge, h - edge * 2),
+            (w - edge, edge, edge, h - edge * 2),
+            (edge, 0, w - edge * 2, edge),
+            (edge, h - edge, w - edge * 2, edge),
+            (0, 0, edge, edge),
+            (w - edge, h - edge, edge, edge),
+            (w - edge, 0, edge, edge),
+            (0, h - edge, edge, edge),
+        ]
         for handle, rect in zip(self._handles, rects):
             handle.setVisible(not self.isFullScreen() and not self.isMaximized())
             handle.setGeometry(*rect)

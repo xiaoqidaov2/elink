@@ -7,11 +7,11 @@
 
 from __future__ import annotations
 
+import base64
 import functools
+import shutil
 import subprocess
 import sys
-import base64
-import shutil
 import threading
 import time
 from dataclasses import dataclass, field
@@ -26,11 +26,17 @@ def resolve_ffmpeg_path(ffmpeg_path: str = "ffmpeg") -> str:
     """Resolve packaged Windows and unactivated Linux virtual environment installs."""
     if getattr(sys, "frozen", False) and sys.platform == "win32":
         return str(Path(sys.executable).parent / "ffmpeg" / "ffmpeg.exe")
-    if (sys.platform == "linux" and ffmpeg_path == "ffmpeg" and not getattr(sys, "frozen", False)
-            and sys.prefix != sys.base_prefix and not shutil.which(ffmpeg_path)):
+    if (
+        sys.platform == "linux"
+        and ffmpeg_path == "ffmpeg"
+        and not getattr(sys, "frozen", False)
+        and sys.prefix != sys.base_prefix
+        and not shutil.which(ffmpeg_path)
+    ):
         # Launching .venv/bin/python directly does not put sibling tools on PATH.
         return shutil.which(ffmpeg_path, path=str(Path(sys.prefix) / "bin")) or ffmpeg_path
     return ffmpeg_path
+
 
 @dataclass
 class ProbeResult:
@@ -104,8 +110,11 @@ def probe_ffmpeg(ffmpeg_path: str = "ffmpeg") -> ProbeResult:
         encoders, _ = _list_codecs(ffmpeg_path, "-encoders")
         decoders, _ = _list_codecs(ffmpeg_path, "-decoders")
         accelerators = subprocess.run(
-            [ffmpeg_path, "-hide_banner", "-hwaccels"], capture_output=True, text=True,
-            timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            [ffmpeg_path, "-hide_banner", "-hwaccels"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ).stdout.split()
     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
         logger.error("ffmpeg 探测失败: %s", exc)
@@ -167,23 +176,21 @@ VIDEO_DECODERS: dict[str, str] = {
 }
 
 
-def available_encoders(
-    codec: str | None = None, ffmpeg_path: str = "ffmpeg"
-) -> list[str]:
+def available_encoders(codec: str | None = None, ffmpeg_path: str = "ffmpeg") -> list[str]:
     """本机可用的视频编码后端；``codec`` 为空则返回全部。"""
     snapshot = probe_video_codecs(ffmpeg_path)
     return [
-        name for name, item in snapshot["encoders"].items()
+        name
+        for name, item in snapshot["encoders"].items()
         if (codec is None or item["codec"] == codec) and item["state"] == "available"
     ]
 
 
-def available_decoders(
-    codec: str | None = None, ffmpeg_path: str = "ffmpeg"
-) -> list[str]:
+def available_decoders(codec: str | None = None, ffmpeg_path: str = "ffmpeg") -> list[str]:
     snapshot = probe_video_codecs(ffmpeg_path)
     return [
-        name for name, item in snapshot["decoders"].items()
+        name
+        for name, item in snapshot["decoders"].items()
         if (codec is None or item["codec"] == codec) and item["state"] == "available"
     ]
 
@@ -216,7 +223,9 @@ class RecoveryPoint:
 
     def observe(self, packet):
         from backend.media.packet import split_annexb
+
         from .framing import sized_av1_obus
+
         codec = packet.codec.value
         if codec != self.codec:
             self.codec, self.parameters = codec, {}
@@ -233,7 +242,9 @@ class RecoveryPoint:
 
     def recover(self, packet):
         from dataclasses import replace
+
         from backend.media.packet import is_keyframe, split_annexb
+
         required = {"h264": (7, 8), "hevc": (32, 33, 34), "av1": (1,)}[self.codec]
         if not all(kind in self.parameters for kind in required):
             return None
@@ -263,15 +274,23 @@ def amf_encoder_route(ffmpeg_path, name, on_demand_keyframes):
 
 def _device_signature():
     if sys.platform != "win32":
-        return tuple((str(p), p.stat().st_mtime_ns) for p in sorted(Path("/sys/class/drm").glob("card*")))
+        return tuple(
+            (str(p), p.stat().st_mtime_ns) for p in sorted(Path("/sys/class/drm").glob("card*"))
+        )
     import ctypes
-    from ctypes import wintypes
     import winreg
+    from ctypes import wintypes
 
     class DisplayDevice(ctypes.Structure):
-        _fields_ = [("cb", wintypes.DWORD), ("name", wintypes.WCHAR * 32),
-                    ("description", wintypes.WCHAR * 128), ("flags", wintypes.DWORD),
-                    ("identity", wintypes.WCHAR * 128), ("key", wintypes.WCHAR * 128)]
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("name", wintypes.WCHAR * 32),
+            ("description", wintypes.WCHAR * 128),
+            ("flags", wintypes.DWORD),
+            ("identity", wintypes.WCHAR * 128),
+            ("key", wintypes.WCHAR * 128),
+        ]
+
     result = []
     for index in range(32):
         device = DisplayDevice()
@@ -290,11 +309,22 @@ def _device_signature():
 
 
 def codec_label(name: str) -> str:
-    vendor = next((label for suffix, label in (
-        ("nvenc", "NVIDIA"), ("cuvid", "NVIDIA"), ("amf", "AMD"),
-        ("qsv", "Intel"), ("vaapi", "VAAPI"), ("mediacodec", "MediaCodec"),
-        ("pyav", "PyAV 软件")
-    ) if name.endswith("_" + suffix)), "软件")
+    vendor = next(
+        (
+            label
+            for suffix, label in (
+                ("nvenc", "NVIDIA"),
+                ("cuvid", "NVIDIA"),
+                ("amf", "AMD"),
+                ("qsv", "Intel"),
+                ("vaapi", "VAAPI"),
+                ("mediacodec", "MediaCodec"),
+                ("pyav", "PyAV 软件"),
+            )
+            if name.endswith("_" + suffix)
+        ),
+        "软件",
+    )
     return f"{vendor} · {name}"
 
 
@@ -302,7 +332,7 @@ CODEC_DEVICE_KEYS = ("encoder_device", "decoder_device")
 
 
 def decoder_name(name):
-    return name.removesuffix('_pyav') if name in ('h264_pyav', 'hevc_pyav') else name
+    return name.removesuffix("_pyav") if name in ("h264_pyav", "hevc_pyav") else name
 
 
 def codec_options(values: dict) -> dict:
@@ -319,7 +349,11 @@ def codec_options(values: dict) -> dict:
         if not isinstance(result[key], str) or result[key] not in allowed:
             raise ValueError(f"无效编解码选项：{key}")
     for key, mapping in (("encoder", VIDEO_ENCODERS), ("decoder", VIDEO_DECODERS)):
-        if result["codec"] != "auto" and result[key] != "auto" and mapping[result[key]] != result["codec"]:
+        if (
+            result["codec"] != "auto"
+            and result[key] != "auto"
+            and mapping[result[key]] != result["codec"]
+        ):
             raise ValueError("编解码器与视频格式不匹配")
     for key in CODEC_DEVICE_KEYS:
         device = values.get(key, "auto")
@@ -336,15 +370,25 @@ def checked_capabilities(value: dict) -> dict:
     result = {}
     for kind, mapping in (("encoders", VIDEO_ENCODERS), ("decoders", VIDEO_DECODERS)):
         items = value.get(kind, {})
-        if not isinstance(items, dict) or len(items) > len(mapping) + (5 if kind == "decoders" else 0):
+        if not isinstance(items, dict) or len(items) > len(mapping) + (
+            5 if kind == "decoders" else 0
+        ):
             raise ValueError("能力信息过长")
         result[kind] = {}
         for name, item in items.items():
-            if kind == "decoders" and name in {"h264_pyav_d3d11va", "hevc_pyav_d3d11va", "av1_pyav_d3d11va"}:
+            if kind == "decoders" and name in {
+                "h264_pyav_d3d11va",
+                "hevc_pyav_d3d11va",
+                "av1_pyav_d3d11va",
+            }:
                 continue
             if kind == "decoders":
                 name = decoder_name(name)
-            if name not in mapping or not isinstance(item, dict) or item.get("codec") != mapping[name]:
+            if (
+                name not in mapping
+                or not isinstance(item, dict)
+                or item.get("codec") != mapping[name]
+            ):
                 raise ValueError("能力后端无效")
             if item.get("state") == "available":
                 result[kind][name] = {"codec": mapping[name], "state": "available"}
@@ -352,18 +396,26 @@ def checked_capabilities(value: dict) -> dict:
 
 
 def public_capabilities(snapshot: dict) -> dict:
-    return checked_capabilities({
-        kind: {name: {"codec": item["codec"], "state": "available"}
-               for name, item in snapshot.get(kind, {}).items() if item["state"] == "available"}
-        for kind in ("encoders", "decoders")
-    })
+    return checked_capabilities(
+        {
+            kind: {
+                name: {"codec": item["codec"], "state": "available"}
+                for name, item in snapshot.get(kind, {}).items()
+                if item["state"] == "available"
+            }
+            for kind in ("encoders", "decoders")
+        }
+    )
 
 
 def available_implementations(capabilities: dict | None, kind: str, codec: str) -> list[str]:
     if capabilities is None:
         return []
-    return sorted(name for name, item in capabilities.get(kind, {}).items()
-                  if item["codec"] == codec and item.get("state") == "available")
+    return sorted(
+        name
+        for name, item in capabilities.get(kind, {}).items()
+        if item["codec"] == codec and item.get("state") == "available"
+    )
 
 
 def _decoder_uses_gpu(name: str) -> bool:
@@ -373,8 +425,8 @@ def _decoder_uses_gpu(name: str) -> bool:
 def compatible_choices(remote: dict, local: dict, preference: dict) -> list[dict]:
     options = codec_options(preference)
     encoders, decoders = remote.get("encoders", {}), local.get("decoders", {})
-    if 'hevc_pyav' in decoders:
-        decoders = checked_capabilities({'decoders': decoders})['decoders']
+    if "hevc_pyav" in decoders:
+        decoders = checked_capabilities({"decoders": decoders})["decoders"]
     encoder_device, decoder_device = (options.get(key, "auto") for key in CODEC_DEVICE_KEYS)
     result = []
     for codec in ("h264", "hevc", "av1"):
@@ -388,8 +440,9 @@ def compatible_choices(remote: dict, local: dict, preference: dict) -> list[dict
                 continue
             if encoder_device not in ("auto", "cpu" if encoder.startswith("lib") else "gpu"):
                 continue
-            for decoder in sorted(decoders, key=lambda n: (
-                    not _decoder_uses_gpu(n), n in {"hevc", "av1"})):
+            for decoder in sorted(
+                decoders, key=lambda n: (not _decoder_uses_gpu(n), n in {"hevc", "av1"})
+            ):
                 dec = decoders[decoder]
                 if decoder_device not in ("auto", "gpu" if _decoder_uses_gpu(decoder) else "cpu"):
                     continue
@@ -403,12 +456,15 @@ def compatible_choices(remote: dict, local: dict, preference: dict) -> list[dict
 def _sample_packets(codec):
     from backend.media.packet import Packet, split_annexb
     from backend.media.stream import CodecId
-    from .framing import HevcSplitter
+
     from .base import AccessUnitSplitter
+    from .framing import HevcSplitter
+
     data = base64.b64decode(PROBE_SAMPLES[codec])
     if codec == "av1":
         units, current = [], bytearray()
         from .framing import sized_av1_obus
+
         for kind, _, raw in sized_av1_obus(data):
             if kind == 2 and current:
                 units.append(bytes(current))
@@ -424,14 +480,25 @@ def _sample_packets(codec):
         tail = splitter.take()
         if tail:
             units.append(tail)
-    return [Packet(data=data, codec=CodecId(codec), pts=index * 3000)
-            for index, data in enumerate(units)]
+    return [
+        Packet(data=data, codec=CodecId(codec), pts=index * 3000)
+        for index, data in enumerate(units)
+    ]
 
 
-def verify_backend(adapter, *, width=320, height=240, cancel=None, timeout=8.0,
-                   on_demand_keyframes=False, cross_period=True) -> str | None:
+def verify_backend(
+    adapter,
+    *,
+    width=320,
+    height=240,
+    cancel=None,
+    timeout=8.0,
+    on_demand_keyframes=False,
+    cross_period=True,
+) -> str | None:
     """Exercise the actual adapter with a watchdog, including output validation."""
     from backend.media.frame import Frame
+
     errors, done, expired = [], threading.Event(), threading.Event()
 
     def check_cancel():
@@ -443,10 +510,15 @@ def verify_backend(adapter, *, width=320, height=240, cancel=None, timeout=8.0,
             adapter.open()
             check_cancel()
             if hasattr(adapter, "encode"):
-                if (on_demand_keyframes and adapter._proc is not None
-                        and not getattr(adapter, "supports_on_demand_keyframes", False)):
+                if (
+                    on_demand_keyframes
+                    and adapter._proc is not None
+                    and not getattr(adapter, "supports_on_demand_keyframes", False)
+                ):
                     raise RuntimeError("该编码后端不支持会话内请求关键帧")
-                step = round(90000 / (adapter.stream.framerate or 30)) if on_demand_keyframes else 3000
+                step = (
+                    round(90000 / (adapter.stream.framerate or 30)) if on_demand_keyframes else 3000
+                )
                 request = round(180000 / step) + 2 if on_demand_keyframes and cross_period else 8
                 count = request + 4
                 packets = []
@@ -456,7 +528,9 @@ def verify_backend(adapter, *, width=320, height=240, cancel=None, timeout=8.0,
                     if on_demand_keyframes:
                         adapter.force_keyframe = index == request
                     pixels = bytes([index % 2 * 192, 32, 200, 255]) * (width * height)
-                    output = adapter.encode(Frame(data=pixels, width=width, height=height, pts=index * step))
+                    output = adapter.encode(
+                        Frame(data=pixels, width=width, height=height, pts=index * step)
+                    )
                     if on_demand_keyframes and (len(output) != 1 or output[0].pts != index * step):
                         raise RuntimeError("编码器未立即输出当前帧")
                     packets.extend(output)
@@ -478,8 +552,13 @@ def verify_backend(adapter, *, width=320, height=240, cancel=None, timeout=8.0,
                     frames.extend(adapter.decode(packet))
                 frames.extend(adapter.flush())
                 if len(frames) != 3 or any(
-                    f.width != 320 or f.height != 240 or len(f.data) != 320 * 240 * 4
-                    or f.data[2] < 200 or f.data[0] > 40 or f.data[1] > 40 for f in frames
+                    f.width != 320
+                    or f.height != 240
+                    or len(f.data) != 320 * 240 * 4
+                    or f.data[2] < 200
+                    or f.data[0] > 40
+                    or f.data[1] > 40
+                    for f in frames
                 ):
                     raise RuntimeError("解码未输出正确画面")
             proc = adapter._proc
@@ -546,8 +625,10 @@ def _probe_amf(entry, stream, config, adapters, ffmpeg, cancel):
 
     reasons = []
     for index, name, *_ in adapters:
-        for implementation, exposed in (("pyav", entry.name in av.codecs_available),
-                                        ("ffmpeg", ffmpeg.has_encoder(entry.name))):
+        for implementation, exposed in (
+            ("pyav", entry.name in av.codecs_available),
+            ("ffmpeg", ffmpeg.has_encoder(entry.name)),
+        ):
             if cancel is not None and cancel.is_set():
                 return None, "探测已取消"
             if not exposed:
@@ -556,12 +637,20 @@ def _probe_amf(entry, stream, config, adapters, ffmpeg, cancel):
             route = index, implementation
             try:
                 encoder = entry.factory(stream, config, route=route)
-                reason = verify_backend(encoder, cancel=cancel, on_demand_keyframes=config.on_demand_keyframes)
+                reason = verify_backend(
+                    encoder, cancel=cancel, on_demand_keyframes=config.on_demand_keyframes
+                )
             except Exception as exc:
                 reason = str(exc)
             if not reason:
-                logger.info("AMF 编码验证通过: %s / %s / DXGI %d %s; 先前尝试: %s",
-                            entry.name, implementation, index, name, " | ".join(reasons) or "无")
+                logger.info(
+                    "AMF 编码验证通过: %s / %s / DXGI %d %s; 先前尝试: %s",
+                    entry.name,
+                    implementation,
+                    index,
+                    name,
+                    " | ".join(reasons) or "无",
+                )
                 return route, ""
             reasons.append(f"DXGI {index} {name} ({implementation}): {reason}")
     reason = " | ".join(reasons) or "未发现 AMD 硬件适配器"
@@ -569,23 +658,32 @@ def _probe_amf(entry, stream, config, adapters, ffmpeg, cancel):
     return None, reason
 
 
-def probe_video_codecs(ffmpeg_path="ffmpeg", *, refresh=False, cancel=None, progress=None,
-                       on_demand_keyframes=False):
+def probe_video_codecs(
+    ffmpeg_path="ffmpeg", *, refresh=False, cancel=None, progress=None, on_demand_keyframes=False
+):
     from backend.config.schema import VideoEncodeConfig
     from backend.media.stream import CodecId, StreamInfo
     from backend.registry.codec_registry import build_default_registry
+
     path = resolve_ffmpeg_path(ffmpeg_path)
     resolved = Path(shutil.which(path) or path)
     stat = resolved.stat() if resolved.is_file() else None
     adapters, adapter_error = (), ""
     if sys.platform == "win32":
         from backend.media.video.capture.windows.dxgi_capture import amd_adapters
+
         try:
             adapters = amd_adapters()
         except Exception as exc:
             adapter_error = str(exc)
-    key = (str(resolved.resolve()), stat.st_size if stat else 0,
-           stat.st_mtime_ns if stat else 0, _device_signature(), adapters, on_demand_keyframes)
+    key = (
+        str(resolved.resolve()),
+        stat.st_size if stat else 0,
+        stat.st_mtime_ns if stat else 0,
+        _device_signature(),
+        adapters,
+        on_demand_keyframes,
+    )
     with _probe_lock:
         if not refresh and key in _video_cache:
             return _video_cache[key]
@@ -607,9 +705,15 @@ def probe_video_codecs(ffmpeg_path="ffmpeg", *, refresh=False, cancel=None, prog
                 )
                 reason = "当前平台或 FFmpeg 不提供此后端"
                 if platform_ok:
-                    cfg = VideoEncodeConfig(codec=codec, encoder=entry.name, decoder=entry.name,
-                                            ffmpeg_path=path, preset="ultrafast", realtime=True,
-                                            on_demand_keyframes=on_demand_keyframes)
+                    cfg = VideoEncodeConfig(
+                        codec=codec,
+                        encoder=entry.name,
+                        decoder=entry.name,
+                        ffmpeg_path=path,
+                        preset="ultrafast",
+                        realtime=True,
+                        on_demand_keyframes=on_demand_keyframes,
+                    )
                     stream = StreamInfo(codec=CodecId(codec), width=320, height=240, framerate=30)
                     if kind == "encoders" and entry.name.endswith("_amf"):
                         route, reason = _probe_amf(entry, stream, cfg, adapters, ffmpeg, cancel)
@@ -619,20 +723,26 @@ def probe_video_codecs(ffmpeg_path="ffmpeg", *, refresh=False, cancel=None, prog
                             routes[entry.name] = route
                     elif entry.is_available():
                         adapter = entry.factory(stream, cfg)
-                        reason = verify_backend(adapter, cancel=cancel, on_demand_keyframes=on_demand_keyframes)
+                        reason = verify_backend(
+                            adapter, cancel=cancel, on_demand_keyframes=on_demand_keyframes
+                        )
                         if not reason and hasattr(adapter, "decode_ms"):
                             # Exclude the cold-start call and EOS flush from the steady-state comparison.
                             decode = list(adapter.decode_ms)[1:-1]
                             convert = list(adapter.convert_ms)[1:]
                             if decode and convert:
-                                item["latency_ms"] = sum(decode) / len(decode) + sum(convert) / len(convert)
+                                item["latency_ms"] = sum(decode) / len(decode) + sum(convert) / len(
+                                    convert
+                                )
                 item.update(state="unavailable" if reason else "available", reason=reason or "")
                 if progress:
                     progress(snapshot)
-        snapshot["decoders"] = dict(sorted(
-            snapshot["decoders"].items(),
-            key=lambda pair: (pair[1]["codec"], pair[1].get("latency_ms", float("inf"))),
-        ))
+        snapshot["decoders"] = dict(
+            sorted(
+                snapshot["decoders"].items(),
+                key=lambda pair: (pair[1]["codec"], pair[1].get("latency_ms", float("inf"))),
+            )
+        )
         if cancel is not None and cancel.is_set():
             return snapshot
         _amf_routes[path, on_demand_keyframes] = routes

@@ -14,36 +14,38 @@ from __future__ import annotations
 
 import os
 import sys
-import time
 import threading
+import time
 from collections import deque
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
     QButtonGroup,
+    QCheckBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
     QMainWindow,
     QMenu,
+    QMessageBox,
     QPushButton,
     QSizeGrip,
     QStackedWidget,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
-    QMessageBox,
 )
 
-from .. import __version__, icons, settings as user_settings, startup
 from backend.platform import detect
-from ..discovery import DiscoveryService
+
+from .. import __version__, icons, startup
+from .. import settings as user_settings
 from ..connection import DesktopConnection, saved_picture
+from ..discovery import DiscoveryService
 from ..error_report import remember, save_error
 from ..service import HostSettings, SessionService, SessionStats, ViewerSettings
 from ..theme import ACCENT, MUTED
@@ -118,7 +120,9 @@ class MainWindow(QMainWindow):
         self._host_settings = host_settings
         self._viewer_settings = viewer_settings
         self._stats_overlay_enabled = viewer_settings.stats_visible
-        self.connection = DesktopConnection(self.service, self.discovery.identity, host_settings, self)
+        self.connection = DesktopConnection(
+            self.service, self.discovery.identity, host_settings, self
+        )
 
         central = QFrame(self)
         central.setObjectName("windowRoot")
@@ -145,9 +149,9 @@ class MainWindow(QMainWindow):
         self._show_page("devices")
 
         self.log("界面已就绪", "info")
-        failure_log = os.environ.pop('ELINK_UPDATE_FAILURE', '')
+        failure_log = os.environ.pop("ELINK_UPDATE_FAILURE", "")
         if failure_log:
-            self.notice_bar.show_message(f'更新未完成，请重试。日志：{failure_log}', 'error')
+            self.notice_bar.show_message(f"更新未完成，请重试。日志：{failure_log}", "error")
         if auto_refresh:
             self._refresh_devices()
 
@@ -236,11 +240,11 @@ class MainWindow(QMainWindow):
             display_count=len(displays), control_port=self._host_settings.control_port
         )
         self.host_page = HostPage(displays)
-        if 'host' not in detect().desktop_roles:
+        if "host" not in detect().desktop_roles:
             self.host_page.setEnabled(False)
             self.overview_page.start_button.setEnabled(False)
             if detect().platform.value == "linux":
-                reason = '共享桌面需要 X11 的 x11grab 和 XTest，或 Wayland 的系统屏幕共享服务、libportal 与 GStreamer PipeWire。'
+                reason = "共享桌面需要 X11 的 x11grab 和 XTest，或 Wayland 的系统屏幕共享服务、libportal 与 GStreamer PipeWire。"
                 self.host_page.setToolTip(reason)
                 self.overview_page.start_button.setToolTip(reason)
         if not detect().is_windows:
@@ -277,7 +281,7 @@ class MainWindow(QMainWindow):
         row.addWidget(self.status_label)
         row.addStretch(1)
         self.control_label = label("控制通道未连接", "caption")
-        self.stop_sharing = QPushButton('结束共享')
+        self.stop_sharing = QPushButton("结束共享")
         self.stop_sharing.hide()
         self.stop_sharing.clicked.connect(self._disconnect_session)
         row.addWidget(self.stop_sharing)
@@ -295,7 +299,8 @@ class MainWindow(QMainWindow):
     def _wire(self) -> None:
         self.nav_group.idClicked.connect(
             lambda index: self._show_device_list()
-            if index == PAGE_INDEX["devices"] else self._on_nav(index)
+            if index == PAGE_INDEX["devices"]
+            else self._on_nav(index)
         )
         self.title_bar.minimize_clicked.connect(self.showMinimized)
         self.title_bar.maximize_clicked.connect(self._toggle_maximize)
@@ -309,18 +314,27 @@ class MainWindow(QMainWindow):
         self.overview_page.snapshot_requested.connect(self._snapshot_current)
         self.overview_page.preset_selected.connect(self._apply_overview_preset)
 
-        self.host_page.start_requested.connect(lambda settings: self._start_host(settings, navigate=True))
+        self.host_page.start_requested.connect(
+            lambda settings: self._start_host(settings, navigate=True)
+        )
         self.host_page.stop_requested.connect(self.service.stop)
         self.host_page.allow_inject.toggled.connect(self._host_input_changed)
         self.host_page.back_requested.connect(lambda: self._show_page("overview"))
-        self.host_page.clipboard_toggled.connect(lambda enabled: self._toggle_clipboard("host", enabled))
+        self.host_page.clipboard_toggled.connect(
+            lambda enabled: self._toggle_clipboard("host", enabled)
+        )
         self.host_page.report_requested.connect(lambda: self._export_report("host"))
         self.devices_page.connect_peer.connect(self._connect_peer)
         self.devices_page.peer_selected.connect(self.discovery.cancel_other_refresh)
         self.devices_page.device_name_changed.connect(self._rename_local_device)
-        self.connection.error.connect(lambda message: self.log(
-            message, "error", fault_id=self.connection.fault_id,
-            source=self.connection._fault_source))
+        self.connection.error.connect(
+            lambda message: self.log(
+                message,
+                "error",
+                fault_id=self.connection.fault_id,
+                source=self.connection._fault_source,
+            )
+        )
         self.connection.changed.connect(self._connection_changed)
         self._share_prompt = None
         self.connection.approval_requested.connect(self._approve_share)
@@ -345,7 +359,8 @@ class MainWindow(QMainWindow):
         settings.previews_changed.connect(self._change_previews)
         settings.gamepad_backend.blockSignals(True)
         settings.gamepad_backend.setCurrentIndex(
-            max(0, settings.gamepad_backend.findData(self._host_settings.gamepad_backend)))
+            max(0, settings.gamepad_backend.findData(self._host_settings.gamepad_backend))
+        )
         settings.gamepad_backend.blockSignals(False)
         settings.open_data_requested.connect(lambda: self._open_dir(self.root))
         settings.open_logs_requested.connect(lambda: self._open_dir(self.root / "logs"))
@@ -358,8 +373,9 @@ class MainWindow(QMainWindow):
         self.service.cursor_changed.connect(self._on_cursor)
         self.service.input_recovery.connect(self._on_input_recovery)
         self.service.state_changed.connect(self._on_state)
-        self.service.log.connect(lambda message, level: self.log(
-            message, level, fault_id=self.service.failure_id))
+        self.service.log.connect(
+            lambda message, level: self.log(message, level, fault_id=self.service.failure_id)
+        )
         self.service.stats_changed.connect(self._on_stats)
         self.service.devices_changed.connect(self._on_devices)
         self.service.control_changed.connect(self._on_control)
@@ -371,13 +387,15 @@ class MainWindow(QMainWindow):
         self._show_page("devices")
 
     def _start_host(self, settings: HostSettings, *, navigate: bool = False) -> None:
-        if 'host' not in detect().desktop_roles or self.connection.phase != 'idle':
+        if "host" not in detect().desktop_roles or self.connection.phase != "idle":
             return
         if self.service.running:
             self._show_page("host")
             return
-        if detect().portal_mode != 'none':
-            self.notice_bar.show_message('Wayland 桌面共享需由对端发起连接，再在本机选择屏幕。', 'info')
+        if detect().portal_mode != "none":
+            self.notice_bar.show_message(
+                "Wayland 桌面共享需由对端发起连接，再在本机选择屏幕。", "info"
+            )
             return
         settings = replace(settings, capture_backend=self._host_settings.capture_backend)
         self._host_settings = settings
@@ -396,7 +414,10 @@ class MainWindow(QMainWindow):
         target, _filter = QFileDialog.getSaveFileName(
             self._stream_window or self,
             "导出性能报告",
-            str(user_settings.captures_dir() / f"elink-{mode}-report-{time.strftime('%Y%m%d-%H%M%S')}.json"),
+            str(
+                user_settings.captures_dir()
+                / f"elink-{mode}-report-{time.strftime('%Y%m%d-%H%M%S')}.json"
+            ),
             "JSON (*.json)",
         )
         if not target:
@@ -419,7 +440,7 @@ class MainWindow(QMainWindow):
             self.log("剪贴板同步已" + ("开启" if enabled else "关闭"), "info")
 
     def _toggle_control(self, enabled: bool) -> None:
-        if self._loading_settings or 'controller' not in detect().desktop_roles:
+        if self._loading_settings or "controller" not in detect().desktop_roles:
             return
         if self.connection.role == "viewer" and self.connection.busy:
             if not enabled:
@@ -451,16 +472,23 @@ class MainWindow(QMainWindow):
             self.host_page.set_state("idle", "")
         self.overview_page.set_state(state, detail)
 
-        tone = {"running": "ok", "idle": "idle", "stopping": "busy", "error": "error"}.get(state, "idle")
-        text = {"running": "运行中", "idle": "空闲", "stopping": "停止中", "error": "出错"}.get(state, state)
+        tone = {"running": "ok", "idle": "idle", "stopping": "busy", "error": "error"}.get(
+            state, "idle"
+        )
+        text = {"running": "运行中", "idle": "空闲", "stopping": "停止中", "error": "出错"}.get(
+            state, state
+        )
         self.status_dot.set_tone(tone)
         self.status_label.setText(f"{text}{' · ' + detail if detail else ''}")
         self.title_bar.status_hint.setText(text)
 
         if self._stream_window is not None:
-            stream_tone = {"running": "ok", "idle": "idle", "stopping": "busy", "error": "error"}.get(
-                state, "idle"
-            )
+            stream_tone = {
+                "running": "ok",
+                "idle": "idle",
+                "stopping": "busy",
+                "error": "error",
+            }.get(state, "idle")
             self._stream_window.set_status(text, stream_tone)
         if state == "idle" and self.connection.phase in {"idle", "stopping"}:
             if self.service.mode == "":
@@ -468,8 +496,11 @@ class MainWindow(QMainWindow):
             self._on_control("控制通道未连接")
             self._close_stream_window()
         if state == "error":
-            self.log(detail or "未知错误", "error",
-                     fault_id=self.service.failure_id or self.connection.fault_id)
+            self.log(
+                detail or "未知错误",
+                "error",
+                fault_id=self.service.failure_id or self.connection.fault_id,
+            )
         self._sync_discovery_hosting(state)
 
     def _on_stats(self, stats: SessionStats) -> None:
@@ -498,20 +529,41 @@ class MainWindow(QMainWindow):
         decoder = extra.get("decoder", "--") if fresh else "--"
         codec = {"h264": "H.264", "hevc": "H.265", "av1": "AV1"}.get(extra.get("codec"), "--")
         decode_label = extra.get("decode_label", "解码")
-        loss = ([f"丢包 {extra['packet_loss_percent']:.2f}%"]
-                if fresh and extra.get("packet_loss_percent") is not None else [])
-        return [f"{fps} FPS", f"{bitrate} Mbps", f"RTT {rtt} ms", f"{decode_label} {decode} ms",
-                *loss, codec, f"编码 {encoder}", f"解码 {decoder}"]
+        loss = (
+            [f"丢包 {extra['packet_loss_percent']:.2f}%"]
+            if fresh and extra.get("packet_loss_percent") is not None
+            else []
+        )
+        return [
+            f"{fps} FPS",
+            f"{bitrate} Mbps",
+            f"RTT {rtt} ms",
+            f"{decode_label} {decode} ms",
+            *loss,
+            codec,
+            f"编码 {encoder}",
+            f"解码 {decoder}",
+        ]
 
     def _on_input_recovery(self, channel, message):
         preview = self._stream_window.preview if self._stream_window else None
-        allowed = (preview is not None and preview.captured and preview.control_enabled
-                   and preview.isVisible() and preview.window().isActiveWindow()
-                   and not QApplication.activeModalWidget() and not QApplication.activePopupWidget())
+        allowed = (
+            preview is not None
+            and preview.captured
+            and preview.control_enabled
+            and preview.isVisible()
+            and preview.window().isActiveWindow()
+            and not QApplication.activeModalWidget()
+            and not QApplication.activePopupWidget()
+        )
         self.service.recover_input(channel, message, allowed)
-        if (channel is self.service._control and preview and preview.captured
-                and not self.service._input_captured):
-            preview.release_input(reason='接管条件已失效')
+        if (
+            channel is self.service._control
+            and preview
+            and preview.captured
+            and not self.service._input_captured
+        ):
+            preview.release_input(reason="接管条件已失效")
 
     def _on_cursor(self, state) -> None:
         if self._stream_window is not None:
@@ -640,7 +692,7 @@ class MainWindow(QMainWindow):
         )
 
     def _connect_peer(self, peer: dict, control_enabled: bool = True) -> None:
-        if ('controller' if control_enabled else 'viewer') not in detect().desktop_roles:
+        if ("controller" if control_enabled else "viewer") not in detect().desktop_roles:
             return
         if self.connection.busy:
             self.notice_bar.show_message("已有一条会话在运行，请先停止后再连接。", "warn")
@@ -649,10 +701,14 @@ class MainWindow(QMainWindow):
         if peer is None:
             self.notice_bar.show_message("设备已离线，请等待重新发现。", "warn")
             return
-        if peer.get('confirmation'):
-            self.notice_bar.show_message('尚未确认设备状态，请稍后刷新。', 'warn')
+        if peer.get("confirmation"):
+            self.notice_bar.show_message("尚未确认设备状态，请稍后刷新。", "warn")
             return
-        if not peer.get('session_port') or peer.get('busy') or 'host' not in peer.get('roles', ['host']):
+        if (
+            not peer.get("session_port")
+            or peer.get("busy")
+            or "host" not in peer.get("roles", ["host"])
+        ):
             self.notice_bar.show_message("对方连接监听未就绪或正在使用中。", "warn")
             return
         self._viewer_from_devices = True
@@ -674,47 +730,58 @@ class MainWindow(QMainWindow):
         self._host_settings.allow_inject = enabled
         self.connection.host.allow_inject = enabled
         conn = self.connection
-        if not enabled and conn.role == 'host' and conn._control:
-            if conn.phase == 'active':
+        if not enabled and conn.role == "host" and conn._control:
+            if conn.phase == "active":
                 conn._control = conn._control_granted = False
                 self.service.set_host_control(False)
-                conn._send('mode', control=False)
+                conn._send("mode", control=False)
                 conn.changed.emit()
-            elif conn.phase not in ('idle', 'connecting', 'authorizing', 'stopping'):
+            elif conn.phase not in ("idle", "connecting", "authorizing", "stopping"):
                 conn.disconnect()
         self._persist_ui()
 
     def _forget_access(self):
-        if QMessageBox.question(self, '清除桌面授权', '清除本机保存的所有桌面授权和身份核对记录？\n'
-                                '当前自动共享将结束，下次来访需重新确认。',
-                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+        if (
+            QMessageBox.question(
+                self,
+                "清除桌面授权",
+                "清除本机保存的所有桌面授权和身份核对记录？\n"
+                "当前自动共享将结束，下次来访需重新确认。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
             return
         try:
             self.connection.forget_access()
         except OSError:
-            self.notice_bar.show_message('清除授权失败，请检查本机数据目录权限。', 'error')
+            self.notice_bar.show_message("清除授权失败，请检查本机数据目录权限。", "error")
             return
-        self.notice_bar.show_message('已清除本机保存的桌面授权。', 'info')
+        self.notice_bar.show_message("已清除本机保存的桌面授权。", "info")
 
     def _approve_share(self, token, control):
         peer = self.connection.socket.peerAddress().toString()
         control = control and self.host_page.allow_inject.isChecked()
-        action = '观看并控制' if control else '观看'
-        hint = '还需在系统窗口中选择屏幕。' if detect().portal_mode != 'none' else ''
+        action = "观看并控制" if control else "观看"
+        hint = "还需在系统窗口中选择屏幕。" if detect().portal_mode != "none" else ""
         code = self.connection.verification_code
-        prompt = QMessageBox(QMessageBox.Icon.Question, 'Elink · 桌面共享',
-                             f'{peer} 请求{action}本机桌面。\n{hint}请在 25 秒内完成授权。', parent=self)
-        remember = QCheckBox('记住这次授权，今后按所选权限自动允许') if code else None
+        prompt = QMessageBox(
+            QMessageBox.Icon.Question,
+            "Elink · 桌面共享",
+            f"{peer} 请求{action}本机桌面。\n{hint}请在 25 秒内完成授权。",
+            parent=self,
+        )
+        remember = QCheckBox("记住这次授权，今后按所选权限自动允许") if code else None
         if remember is not None:
-            prompt.setInformativeText(f'请与主控端核对：{code}。不一致时请拒绝。')
+            prompt.setInformativeText(f"请与主控端核对：{code}。不一致时请拒绝。")
             prompt.setCheckBox(remember)
         else:
-            prompt.setInformativeText('普通连接，仅本次有效。')
+            prompt.setInformativeText("普通连接，仅本次有效。")
         self._share_prompt = prompt
-        deny = prompt.addButton('拒绝', QMessageBox.ButtonRole.RejectRole)
-        watch = prompt.addButton('仅观看', QMessageBox.ButtonRole.AcceptRole)
-        allow = prompt.addButton('允许控制', QMessageBox.ButtonRole.AcceptRole) if control else None
+        deny = prompt.addButton("拒绝", QMessageBox.ButtonRole.RejectRole)
+        watch = prompt.addButton("仅观看", QMessageBox.ButtonRole.AcceptRole)
+        allow = prompt.addButton("允许控制", QMessageBox.ButtonRole.AcceptRole) if control else None
         prompt.setDefaultButton(deny)
         prompt.setEscapeButton(deny)
 
@@ -722,8 +789,14 @@ class MainWindow(QMainWindow):
             button = prompt.clickedButton()
             if self._share_prompt is prompt:
                 self._share_prompt = None
-                choice = 'view' if button is watch else 'control' if allow and button is allow else 'deny'
-                if choice != 'deny' and remember is not None and remember.isChecked():
+                choice = (
+                    "view"
+                    if button is watch
+                    else "control"
+                    if allow and button is allow
+                    else "deny"
+                )
+                if choice != "deny" and remember is not None and remember.isChecked():
                     self.connection.answer_share(token, choice, remember=True)
                 else:
                     self.connection.answer_share(token, choice)
@@ -736,43 +809,62 @@ class MainWindow(QMainWindow):
     def _connection_changed(self) -> None:
         self._refresh_capture()
         phase = self.connection.phase
-        if self._share_prompt and phase != 'authorizing':
+        if self._share_prompt and phase != "authorizing":
             prompt, self._share_prompt = self._share_prompt, None
             prompt.reject()
-        sharing = self.connection.role == 'host' and phase not in (
-            'idle', 'connecting', 'probing', 'authorizing', 'stopping')
+        sharing = self.connection.role == "host" and phase not in (
+            "idle",
+            "connecting",
+            "probing",
+            "authorizing",
+            "stopping",
+        )
         self.stop_sharing.setVisible(sharing)
-        self.stop_sharing.setText('取消共享' if phase == 'portal' else '结束共享')
-        if sharing and phase == 'portal':
-            self.notice_bar.show_message('等待系统授权和共享画面，请在系统窗口中选择屏幕。', 'info')
-        if sharing and phase == 'active':
+        self.stop_sharing.setText("取消共享" if phase == "portal" else "结束共享")
+        if sharing and phase == "portal":
+            self.notice_bar.show_message("等待系统授权和共享画面，请在系统窗口中选择屏幕。", "info")
+        if sharing and phase == "active":
             self.host_page.allow_inject.setEnabled(True)
-            peer = self.connection.socket.peerAddress().toString() if self.connection.socket else ''
-            mode = '控制' if self.connection._control else '观看'
-            self.stop_sharing.setText(f'{peer} · {mode} · 结束共享')
-            self.notice_bar.show_message(f'正在共享桌面 · {peer} · ' + ('允许控制' if self.connection._control else '仅观看'), 'info')
+            peer = self.connection.socket.peerAddress().toString() if self.connection.socket else ""
+            mode = "控制" if self.connection._control else "观看"
+            self.stop_sharing.setText(f"{peer} · {mode} · 结束共享")
+            self.notice_bar.show_message(
+                f"正在共享桌面 · {peer} · "
+                + ("允许控制" if self.connection._control else "仅观看"),
+                "info",
+            )
         self._on_peers(self.discovery.peers())
         if self._stream_window:
             self._stream_window.set_session_active(
-                phase == "active" or self.connection._live is not None or self.connection._live_committing,
-                settings_ready=phase not in {"idle", "stopping"})
-            status = '调整中' if phase in {'updating', 'validating', 'negotiating'} else '连接中'
-            if phase == 'connecting' and self.connection.verification_code:
-                status = '核对码 ' + self.connection.verification_code
-            if phase == 'active':
-                status = '已连接' if self.connection._control or detect().is_windows else '观看中'
-            self._stream_window.set_status(status, 'ok' if phase == 'active' else 'busy')
+                phase == "active"
+                or self.connection._live is not None
+                or self.connection._live_committing,
+                settings_ready=phase not in {"idle", "stopping"},
+            )
+            status = "调整中" if phase in {"updating", "validating", "negotiating"} else "连接中"
+            if phase == "connecting" and self.connection.verification_code:
+                status = "核对码 " + self.connection.verification_code
+            if phase == "active":
+                status = "已连接" if self.connection._control or detect().is_windows else "观看中"
+            self._stream_window.set_status(status, "ok" if phase == "active" else "busy")
             if phase in {"stopping", "idle"}:
                 self._close_stream_window()
         if phase in {"connecting", "preparing", "receiving", "updating"}:
-            self.notice_bar.show_message("正在调整画面…" if phase == "updating" else "正在建立桌面连接…", "info")
-        elif (phase in {"stopping", "idle"} and not self.connection.fault_id
-              and (phase == "stopping" or self.notice_bar._message in {"桌面已连接", "正在断开连接…"})):
-            self.notice_bar.show_message("正在断开连接…" if phase == "stopping" else "桌面已断开", "info")
+            self.notice_bar.show_message(
+                "正在调整画面…" if phase == "updating" else "正在建立桌面连接…", "info"
+            )
+        elif (
+            phase in {"stopping", "idle"}
+            and not self.connection.fault_id
+            and (phase == "stopping" or self.notice_bar._message in {"桌面已连接", "正在断开连接…"})
+        ):
+            self.notice_bar.show_message(
+                "正在断开连接…" if phase == "stopping" else "桌面已断开", "info"
+            )
         self._sync_discovery_hosting()
 
     def _session_connected(self, settings: ViewerSettings) -> None:
-        self._viewer_settings = replace(settings)
+        self._viewer_settings.control_enabled = settings.control_enabled
         self._active_mode = "viewer"
         self._open_stream_window()
         self._stream_window.apply_settings(self._viewer_settings)
@@ -801,8 +893,9 @@ class MainWindow(QMainWindow):
             self._stream_window.apply_settings(self._viewer_settings)
         self.service.set_control_enabled(enabled, self._viewer_settings)
         self.service.set_clipboard_enabled(enabled and self._viewer_settings.clipboard_enabled)
-        self.service.set_gamepad_enabled(enabled and self._viewer_settings.gamepad_enabled,
-                                         self._viewer_settings)
+        self.service.set_gamepad_enabled(
+            enabled and self._viewer_settings.gamepad_enabled, self._viewer_settings
+        )
         self._persist_ui()
 
     def _on_input_available(self, available: bool) -> None:
@@ -812,8 +905,13 @@ class MainWindow(QMainWindow):
     def _viewer_preference(self, name: str, value) -> None:
         if self._stream_window is not None:
             self._stream_window.release_input()
-        if name not in {"mouse_mode", "mouse_sensitivity", "clipboard_enabled", "gamepad_enabled",
-                        "volume"}:
+        if name not in {
+            "mouse_mode",
+            "mouse_sensitivity",
+            "clipboard_enabled",
+            "gamepad_enabled",
+            "volume",
+        }:
             return
         setattr(self._viewer_settings, name, value)
         setattr(self.connection._viewer, name, value)
@@ -826,14 +924,17 @@ class MainWindow(QMainWindow):
         if name == "clipboard_enabled":
             self.service.set_clipboard_enabled(value and self._viewer_settings.control_enabled)
         elif name == "gamepad_enabled":
-            self.service.set_gamepad_enabled(value and self._viewer_settings.control_enabled,
-                                            self._viewer_settings)
+            self.service.set_gamepad_enabled(
+                value and self._viewer_settings.control_enabled, self._viewer_settings
+            )
         if self._stream_window is not None:
             self._stream_window.apply_settings(self._viewer_settings)
             self._stream_window.set_session_active(
-                self.connection.phase == "active" or self.connection._live is not None
+                self.connection.phase == "active"
+                or self.connection._live is not None
                 or self.connection._live_committing,
-                settings_ready=self.connection.phase not in {"idle", "stopping"})
+                settings_ready=self.connection.phase not in {"idle", "stopping"},
+            )
         if name == "mouse_mode":
             if self._stream_window is not None:
                 self._stream_window.preview.request_mouse_mode()
@@ -841,35 +942,32 @@ class MainWindow(QMainWindow):
         self._persist_ui()
 
     def _save_picture_preference(self) -> None:
-        viewer = self.connection._viewer
-        self._viewer_settings = replace(self._viewer_settings,
-                                        capture_preferences=viewer.capture_preferences,
-                                        codec_preferences=viewer.codec_preferences,
-                                        picture_preferences=viewer.picture_preferences)
+        self._viewer_settings = self.connection.merge_device_preferences(self._viewer_settings)
         if not user_settings.save(self._host_settings, self._viewer_settings, self.ui_settings):
             self.notice_bar.show_message("画面设置保存失败", "error")
 
     def _picture_applied(self, picture: dict) -> None:
         if self.connection._peer:
-            self._viewer_settings = replace(self.connection._viewer)
-            peer_id = str(self.connection._peer["id"])
-            if peer_id not in self._viewer_settings.picture_preferences:
-                user_settings.remember_device_picture(self._viewer_settings, peer_id, self.connection._viewer)
+            if self.connection.remember_initial_picture(self._viewer_settings):
                 self._persist_ui()
         else:
-            self._viewer_settings = replace(self._viewer_settings)
-            for name, value in picture.items():
-                setattr(self._viewer_settings, f"stream_{name}", value)
+            self._viewer_settings = replace(
+                self._viewer_settings, **user_settings.stream_fields(picture)
+            )
             self._persist_ui()
         self.notice_bar.show_message("桌面已连接", "info")
 
     def _edit_stream_picture(self) -> None:
-        if (self._stream_window is not None and self.connection.role == "viewer"
-                and self.connection.phase not in {"idle", "stopping"}):
+        if (
+            self._stream_window is not None
+            and self.connection.role == "viewer"
+            and self.connection.phase not in {"idle", "stopping"}
+        ):
             self._release_viewer_input()
             picture, options = self.connection.picture_preferences
-            self._stream_window.load_picture(picture or saved_picture(self._viewer_settings),
-                                             self.connection, options)
+            self._stream_window.load_picture(
+                picture or saved_picture(self._viewer_settings), self.connection, options
+            )
 
     def _refresh_stream_picture_codecs(self) -> None:
         if self._stream_window is not None:
@@ -884,8 +982,10 @@ class MainWindow(QMainWindow):
         if self._picture_dialog is not None:
             return
         self._release_viewer_input()
-        dialog = PictureDialog(saved_picture(self._viewer_settings), self,
-                               connection=self.connection)
+        picture, _ = self.connection.picture_preferences
+        dialog = PictureDialog(
+            picture or saved_picture(self._viewer_settings), self, connection=self.connection
+        )
         self._picture_dialog = dialog
         dialog.finished.connect(lambda result: self._picture_finished(dialog, result))
         dialog.open()
@@ -919,6 +1019,7 @@ class MainWindow(QMainWindow):
         if not detect().is_windows:
             return
         from ..privileges import is_elevated, restart_elevated
+
         if enabled and not is_elevated():
             try:
                 restart_elevated(self.root)
@@ -950,12 +1051,14 @@ class MainWindow(QMainWindow):
         if self._update_worker is not None and self._update_worker.is_alive():
             return
         self._update_stage = stage
+
         def run():
             try:
                 result, error = action(), ""
             except Exception as exc:
                 result, error = None, str(exc)
             self.update_result.emit(result, error)
+
         self._update_worker = threading.Thread(target=run, name="application-update", daemon=True)
         self._update_worker.start()
 
@@ -963,6 +1066,7 @@ class MainWindow(QMainWindow):
         if not detect().is_windows:
             return
         from .. import updates
+
         if self._update_worker is not None or self._exit_requested:
             return
         self.settings_page.set_update_busy("正在检测更新…", busy=True)
@@ -970,15 +1074,16 @@ class MainWindow(QMainWindow):
         self._run_update_task("check", lambda: updates.check_release(previews))
 
     def _download_progress(self, received, total):
-        if self._update_stage != 'download' or self._exit_requested:
+        if self._update_stage != "download" or self._exit_requested:
             return
         if not total:
-            self.settings_page.set_update_busy('正在校验更新…', busy=True)
+            self.settings_page.set_update_busy("正在校验更新…", busy=True)
         else:
             self.settings_page.update_progress.setValue(round(received / total * 100))
 
     def _update_finished(self, result, error):
         from .. import updates
+
         self._update_worker = None
         if self._exit_requested:
             return
@@ -991,37 +1096,52 @@ class MainWindow(QMainWindow):
                 return
             target = updates.installation_dir()
             if target is None:
-                self.settings_page.set_update_busy(f"发现 {result['version']}，源码或未识别的程序目录不支持自动更新。")
+                self.settings_page.set_update_busy(
+                    f"发现 {result['version']}，源码或未识别的程序目录不支持自动更新。"
+                )
                 return
             self._update_release = result
             self._update_target = target
             self.settings_page.set_update_busy(f"发现新版本 {result['version']}", busy=True)
-            prompt = QMessageBox(QMessageBox.Icon.Question, 'Elink 更新',
-                                 f"发现 {result['version']}，更新将结束当前会话并重启 Elink。", parent=self)
-            update = prompt.addButton('更新', QMessageBox.ButtonRole.AcceptRole)
-            prompt.addButton('取消', QMessageBox.ButtonRole.RejectRole)
+            prompt = QMessageBox(
+                QMessageBox.Icon.Question,
+                "Elink 更新",
+                f"发现 {result['version']}，更新将结束当前会话并重启 Elink。",
+                parent=self,
+            )
+            update = prompt.addButton("更新", QMessageBox.ButtonRole.AcceptRole)
+            prompt.addButton("取消", QMessageBox.ButtonRole.RejectRole)
             prompt.exec()
             if prompt.clickedButton() is not update or self._exit_requested:
-                self.settings_page.set_update_busy('已取消更新。')
+                self.settings_page.set_update_busy("已取消更新。")
                 return
             self._update_cancel.clear()
             self.settings_page.set_update_busy("正在下载更新…", downloading=True)
             self.settings_page.update_progress.setValue(0)
-            self._run_update_task("download", lambda: updates.prepare_update(
-                result, target, self._update_cancel, self.update_progress.emit))
+            self._run_update_task(
+                "download",
+                lambda: updates.prepare_update(
+                    result, target, self._update_cancel, self.update_progress.emit
+                ),
+            )
         elif self._update_stage == "download":
             self._update_workspace = result
-            self.settings_page.set_update_busy('正在准备安装，完成后将自动重启…', busy=True)
-            self._run_update_task('handoff', lambda: updates.launch_helper(
-                result, self._update_target, self.root, self._update_release))
+            self.settings_page.set_update_busy("正在准备安装，完成后将自动重启…", busy=True)
+            self._run_update_task(
+                "handoff",
+                lambda: updates.launch_helper(
+                    result, self._update_target, self.root, self._update_release
+                ),
+            )
         else:
             self._update_helper = result
             try:
                 (self._update_workspace / "armed").write_text("ready", encoding="ascii")
             except OSError as exc:
-                self.settings_page.set_update_busy(f'启动更新失败：{exc}')
+                self.settings_page.set_update_busy(f"启动更新失败：{exc}")
                 return
             self.request_exit()
+
     def _apply_ui_settings(self) -> None:
         tray_available = QSystemTrayIcon.isSystemTrayAvailable()
         if not tray_available:
@@ -1037,7 +1157,7 @@ class MainWindow(QMainWindow):
         )
         self.settings_page.set_ui(self.ui_settings)
         self._setup_tray(self.ui_settings.close_to_tray)
-        if 'host' in detect().desktop_roles:
+        if "host" in detect().desktop_roles:
             self.connection.start()
         self.discovery.start()
         self.devices_page.set_discovery_state(self.discovery.running)
@@ -1178,12 +1298,15 @@ class MainWindow(QMainWindow):
             self.showMaximized()
 
     # ---- 工具 ----
-    def log(self, message: str, level: str = "info", *, fault_id: str = "",
-            source: str = "local") -> None:
+    def log(
+        self, message: str, level: str = "info", *, fault_id: str = "", source: str = "local"
+    ) -> None:
         self._recent_logs.append((time.strftime("%H:%M:%S"), level, message))
         remember(f"{level}: {message}")
         if level == "error":
-            save_error(message, fault_id=fault_id, source=source, context=self.service.error_context)
+            save_error(
+                message, fault_id=fault_id, source=source, context=self.service.error_context
+            )
         if level in {"warn", "error"}:
             self.notice_bar.show_message(message, level)
             if self._stream_window is not None:
@@ -1240,7 +1363,9 @@ class MainWindow(QMainWindow):
 
     def _refresh_host_encoders(self):
         host = self._host_settings
-        self.host_page.set_encoder_options(self.service.codec_capabilities, host.encoder, host.codec)
+        self.host_page.set_encoder_options(
+            self.service.codec_capabilities, host.encoder, host.codec
+        )
 
     # ---- 窗口生命周期 ----
     def showEvent(self, event) -> None:  # noqa: N802 - Qt 命名

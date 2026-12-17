@@ -10,9 +10,9 @@ import time
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
+    QCursor,
     QFont,
     QImage,
-    QCursor,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -22,10 +22,10 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QApplication, QFrame, QSizePolicy, QVBoxLayout, QWidget
 
 from backend.control_channel.protocol import EventType, InputEvent
-from backend.platform import detect
 from backend.input_capture.mouse import MouseSensitivity, mouse_mode, relative_mouse
-from backend.media.frame import Frame
 from backend.logging.logger import get_logger
+from backend.media.frame import Frame
+from backend.platform import detect
 
 logger = get_logger(__name__)
 
@@ -69,6 +69,7 @@ class PreviewWidget(QWidget):
         self._raw_mouse = self._confinement = None
         if detect().is_windows:
             from backend.input_capture.windows.raw_mouse import CursorConfinement, RawMouseInput
+
             self._raw_mouse = RawMouseInput()
             self._confinement = CursorConfinement()
         self._input_timer = QTimer(self)
@@ -90,7 +91,7 @@ class PreviewWidget(QWidget):
         self._native_frame = None
         self._surface = self._overlay = None
         self._gpu_failed = False
-        self.display_mode = 'auto' if detect().is_windows else 'cpu'
+        self.display_mode = "auto" if detect().is_windows else "cpu"
         self.actual_display_mode = None
         self._drawn_frame = None
         self.last_paint = None
@@ -109,8 +110,11 @@ class PreviewWidget(QWidget):
         if self._native_frame is not None and self._native_frame is not self._drawn_frame:
             self._drawn_frame = self._native_frame
             now = time.perf_counter()
-            self.last_paint = (self._drawn_frame.pts, (now - started) * 1000,
-                               (now - self._submitted_at) * 1000)
+            self.last_paint = (
+                self._drawn_frame.pts,
+                (now - started) * 1000,
+                (now - self._submitted_at) * 1000,
+            )
             self.presented.emit()
             self.frame_presented.emit(self._drawn_frame)
 
@@ -120,12 +124,17 @@ class PreviewWidget(QWidget):
         if frame is not self._native_frame:
             self._submitted_at = time.perf_counter()
         self._native_frame = frame
-        if (frame.owner is not None and frame.pixel_format.value in {"nv12", "yuv420p"}
-                and self.display_mode != "cpu"
-                and QApplication.platformName() not in {"offscreen", "minimal"} and not self._gpu_failed):
+        if (
+            frame.owner is not None
+            and frame.pixel_format.value in {"nv12", "yuv420p"}
+            and self.display_mode != "cpu"
+            and QApplication.platformName() not in {"offscreen", "minimal"}
+            and not self._gpu_failed
+        ):
             try:
                 if self._surface is None:
-                    from .video_surface import YuvSurface, VideoOverlay
+                    from .video_surface import VideoOverlay, YuvSurface
+
                     self._surface, self._overlay = YuvSurface(self), VideoOverlay(self)
                     self._surface.failed.connect(self._gpu_fallback)
                     QTimer.singleShot(1000, self._check_gpu_context)
@@ -164,7 +173,11 @@ class PreviewWidget(QWidget):
             self._surface.hide()
             self._overlay.hide()
         frame = frame.bgra()
-        payload = frame.data if isinstance(frame.data, (bytes, bytearray, memoryview)) else bytes(frame.data)
+        payload = (
+            frame.data
+            if isinstance(frame.data, (bytes, bytearray, memoryview))
+            else bytes(frame.data)
+        )
         image = QImage(
             payload,
             frame.width,
@@ -261,7 +274,7 @@ class PreviewWidget(QWidget):
         self._send_input, self._set_input_focus = send, focus
 
     def set_control_enabled(self, enabled: bool) -> None:
-        enabled = enabled and 'controller' in detect().desktop_roles
+        enabled = enabled and "controller" in detect().desktop_roles
         self.control_enabled = enabled
         if not enabled:
             self.release_input()
@@ -281,11 +294,18 @@ class PreviewWidget(QWidget):
             self._sync_pointer()
 
     def _native_pointer(self):
-        return (self.mouse_mode == 'local' and self._mouse_confirmed and not self._relative
-                and self._cursor_boundary is None and self._sensitivity.factor == 1)
+        return (
+            self.mouse_mode == "local"
+            and self._mouse_confirmed
+            and not self._relative
+            and self._cursor_boundary is None
+            and self._sensitivity.factor == 1
+        )
 
     def _sync_pointer(self):
-        self.setCursor(Qt.CursorShape.ArrowCursor if self._native_pointer() else Qt.CursorShape.BlankCursor)
+        self.setCursor(
+            Qt.CursorShape.ArrowCursor if self._native_pointer() else Qt.CursorShape.BlankCursor
+        )
 
     def request_mouse_mode(self) -> None:
         self.release_input()
@@ -303,7 +323,9 @@ class PreviewWidget(QWidget):
             if isinstance(boundary, int) and boundary > self._frame_pts:
                 self._cursor_boundary = boundary
         self._mouse_confirmed = True
-        relative = self._raw_mouse is not None and relative_mouse(self.mouse_mode, self._cursor_visible)
+        relative = self._raw_mouse is not None and relative_mouse(
+            self.mouse_mode, self._cursor_visible
+        )
         if relative != self._relative:
             captured = self.captured
             self.release_input()
@@ -314,8 +336,11 @@ class PreviewWidget(QWidget):
 
     def video_contains(self, position) -> bool:
         rect = self._target_rect()
-        return (not rect.isEmpty() and rect.x() <= position.x() < rect.x() + rect.width()
-                and rect.y() <= position.y() < rect.y() + rect.height())
+        return (
+            not rect.isEmpty()
+            and rect.x() <= position.x() < rect.x() + rect.width()
+            and rect.y() <= position.y() < rect.y() + rect.height()
+        )
 
     def normalized_position(self, position) -> tuple[int, int] | None:
         rect = self._target_rect()
@@ -323,14 +348,23 @@ class PreviewWidget(QWidget):
             return None
         x = max(0.0, min(rect.width() - 1, position.x() - rect.x()))
         y = max(0.0, min(rect.height() - 1, position.y() - rect.y()))
-        return round(x * 65535 / max(1, rect.width() - 1)), round(y * 65535 / max(1, rect.height() - 1))
+        return round(x * 65535 / max(1, rect.width() - 1)), round(
+            y * 65535 / max(1, rect.height() - 1)
+        )
 
     def capture_input(self) -> bool:
         if self.captured:
             return True
-        if (self._cursor_boundary is not None or not self._mouse_confirmed or not self.control_enabled or not self.has_frame or not self.window().isActiveWindow()
-                or QApplication.activeModalWidget() or QApplication.activePopupWidget()
-                or self._set_input_focus is None):
+        if (
+            self._cursor_boundary is not None
+            or not self._mouse_confirmed
+            or not self.control_enabled
+            or not self.has_frame
+            or not self.window().isActiveWindow()
+            or QApplication.activeModalWidget()
+            or QApplication.activePopupWidget()
+            or self._set_input_focus is None
+        ):
             return False
         self.setFocus()
         if not self._set_input_focus(True):
@@ -344,6 +378,7 @@ class PreviewWidget(QWidget):
         try:
             if self._raw_mouse is not None and QApplication.platformName() == "windows":
                 from backend.input_capture.windows.send_input_hook import SendInputHookCapture
+
                 hook = SendInputHookCapture(keyboard_only=True, active=lambda: self.captured)
                 try:
                     hook.open()
@@ -363,7 +398,7 @@ class PreviewWidget(QWidget):
         self.capture_changed.emit(True)
         return True
 
-    def release_input(self, *, reason='主动释放', resume=False) -> None:
+    def release_input(self, *, reason="主动释放", resume=False) -> None:
         was_captured = self.captured
         self._hover_resume = resume and (was_captured or self._hover_resume)
         self.captured = False
@@ -382,7 +417,7 @@ class PreviewWidget(QWidget):
         self._software_position = self._warp_position = None
         self.update()
         if was_captured:
-            logger.info('预览释放输入: %s', reason)
+            logger.info("预览释放输入: %s", reason)
             if self._set_input_focus is not None:
                 self._set_input_focus(False)
             self.capture_changed.emit(False)
@@ -399,24 +434,40 @@ class PreviewWidget(QWidget):
 
     def _absolute_motion(self, position) -> None:
         position = QPointF(position)
-        if self._warp_position is not None and (position - self._warp_position).manhattanLength() < 1.5:
+        if (
+            self._warp_position is not None
+            and (position - self._warp_position).manhattanLength() < 1.5
+        ):
             self._warp_position = None
             return
         if self._absolute_last is not None:
-            position = self._absolute_position + (position - self._absolute_last) * self._sensitivity.factor
+            position = (
+                self._absolute_position
+                + (position - self._absolute_last) * self._sensitivity.factor
+            )
         rect = self._target_rect()
-        position = QPointF(max(rect.left(), min(rect.right(), position.x())),
-                          max(rect.top(), min(rect.bottom(), position.y())))
+        position = QPointF(
+            max(rect.left(), min(rect.right(), position.x())),
+            max(rect.top(), min(rect.bottom(), position.y())),
+        )
         self._absolute_position = position
-        self._absolute_last = QPointF(position.toPoint()) if self._sensitivity.factor != 1 else position
+        self._absolute_last = (
+            QPointF(position.toPoint()) if self._sensitivity.factor != 1 else position
+        )
         self._software_position = position
         if self._sensitivity.factor != 1 and QApplication.platformName() == "windows":
             self._warp_position = QPointF(position.toPoint())
             QCursor.setPos(self.mapToGlobal(position.toPoint()))
         point = self.normalized_position(position)
         if point is not None:
-            self._send(InputEvent(EventType.MOUSE_MOVE, x=point[0], y=point[1],
-                                  extra={"coordinates": "normalized"}))
+            self._send(
+                InputEvent(
+                    EventType.MOUSE_MOVE,
+                    x=point[0],
+                    y=point[1],
+                    extra={"coordinates": "normalized"},
+                )
+            )
         if not self._native_pointer():
             self.update()
 
@@ -425,7 +476,7 @@ class PreviewWidget(QWidget):
         if self.captured and not self._relative:
             self._absolute_motion(event.position())
             if not self.video_contains(event.position()):
-                self.release_input(reason='进入黑边', resume=True)
+                self.release_input(reason="进入黑边", resume=True)
         event.accept()
 
     def mousePressEvent(self, event) -> None:
@@ -439,13 +490,22 @@ class PreviewWidget(QWidget):
         event.accept()
 
     def _mouse_button(self, event, pressed: bool) -> None:
-        button = {Qt.MouseButton.LeftButton: 1, Qt.MouseButton.RightButton: 2,
-                  Qt.MouseButton.MiddleButton: 3}.get(event.button())
+        button = {
+            Qt.MouseButton.LeftButton: 1,
+            Qt.MouseButton.RightButton: 2,
+            Qt.MouseButton.MiddleButton: 3,
+        }.get(event.button())
         if button is not None:
             if not self._relative:
                 self._absolute_motion(event.position())
-            self._send(InputEvent(EventType.MOUSE_BUTTON, button=button, pressed=pressed,
-                                  extra={"positioned": True}))
+            self._send(
+                InputEvent(
+                    EventType.MOUSE_BUTTON,
+                    button=button,
+                    pressed=pressed,
+                    extra={"positioned": True},
+                )
+            )
 
     def wheelEvent(self, event) -> None:
         if self.captured and self.video_contains(event.position()):
@@ -461,31 +521,51 @@ class PreviewWidget(QWidget):
             # The wire input contract carries Windows-compatible virtual keys.
             # X11 keysyms returned by Qt exceed one byte for navigation/function keys.
             if not 0 < vk <= 255:
-                vk = {Qt.Key.Key_Tab: 0x09, Qt.Key.Key_Backtab: 0x09,
-                      Qt.Key.Key_Return: 0x0D, Qt.Key.Key_Enter: 0x0D,
-                      Qt.Key.Key_Escape: 0x1B, Qt.Key.Key_Backspace: 0x08,
-                      Qt.Key.Key_Shift: 0x10, Qt.Key.Key_Control: 0x11,
-                      Qt.Key.Key_Alt: 0x12, Qt.Key.Key_Meta: 0x5B,
-                      Qt.Key.Key_Left: 0x25, Qt.Key.Key_Up: 0x26,
-                      Qt.Key.Key_Right: 0x27, Qt.Key.Key_Down: 0x28,
-                      Qt.Key.Key_Home: 0x24, Qt.Key.Key_End: 0x23,
-                      Qt.Key.Key_PageUp: 0x21, Qt.Key.Key_PageDown: 0x22,
-                      Qt.Key.Key_Insert: 0x2D, Qt.Key.Key_Delete: 0x2E,
-                      **{getattr(Qt.Key, f'Key_F{i}'): 0x6F + i for i in range(1, 13)}}.get(
-                          event.key(), int(event.key()) if 0 <= int(event.key()) <= 255 else 0)
+                vk = {
+                    Qt.Key.Key_Tab: 0x09,
+                    Qt.Key.Key_Backtab: 0x09,
+                    Qt.Key.Key_Return: 0x0D,
+                    Qt.Key.Key_Enter: 0x0D,
+                    Qt.Key.Key_Escape: 0x1B,
+                    Qt.Key.Key_Backspace: 0x08,
+                    Qt.Key.Key_Shift: 0x10,
+                    Qt.Key.Key_Control: 0x11,
+                    Qt.Key.Key_Alt: 0x12,
+                    Qt.Key.Key_Meta: 0x5B,
+                    Qt.Key.Key_Left: 0x25,
+                    Qt.Key.Key_Up: 0x26,
+                    Qt.Key.Key_Right: 0x27,
+                    Qt.Key.Key_Down: 0x28,
+                    Qt.Key.Key_Home: 0x24,
+                    Qt.Key.Key_End: 0x23,
+                    Qt.Key.Key_PageUp: 0x21,
+                    Qt.Key.Key_PageDown: 0x22,
+                    Qt.Key.Key_Insert: 0x2D,
+                    Qt.Key.Key_Delete: 0x2E,
+                    **{getattr(Qt.Key, f"Key_F{i}"): 0x6F + i for i in range(1, 13)},
+                }.get(event.key(), int(event.key()) if 0 <= int(event.key()) <= 255 else 0)
             # Navigation VKs can equal ASCII punctuation, e.g. VK_DELETE and '.'.
             if not windows and 0 < event.key() < 128:
-                symbols = (';:', '=+', ',<', '-_', '.>', '/?', '`~', '[{', '\\|', ']}', "'\"")
-                for code, pair in zip((186, 187, 188, 189, 190, 191, 192, 219, 220, 221, 222), symbols):
+                symbols = (";:", "=+", ",<", "-_", ".>", "/?", "`~", "[{", "\\|", "]}", "'\"")
+                for code, pair in zip(
+                    (186, 187, 188, 189, 190, 191, 192, 219, 220, 221, 222), symbols
+                ):
                     if event.key() in map(ord, pair):
                         vk = code
                         break
-                if chr(event.key()) in ')!@#$%^&*(':
-                    vk = 0x30 + ')!@#$%^&*('.index(chr(event.key()))
+                if chr(event.key()) in ")!@#$%^&*(":
+                    vk = 0x30 + ")!@#$%^&*(".index(chr(event.key()))
             scan = int(event.nativeScanCode() or 0) if windows else 0
             if 0 < vk <= 255 and vk not in (0x77, 0x79, 0x7A):
-                self._send(InputEvent(EventType.KEY, key_code=vk, scan_code=scan & 255,
-                                      pressed=pressed, extra={"extended": bool(scan & 0x100)}))
+                self._send(
+                    InputEvent(
+                        EventType.KEY,
+                        key_code=vk,
+                        scan_code=scan & 255,
+                        pressed=pressed,
+                        extra={"extended": bool(scan & 0x100)},
+                    )
+                )
         event.accept()
 
     def keyPressEvent(self, event) -> None:
@@ -497,15 +577,18 @@ class PreviewWidget(QWidget):
     def event(self, event) -> bool:
         if getattr(self, "captured", False):
             if event.type() in (QEvent.Type.FocusOut, QEvent.Type.WindowDeactivate):
-                self.release_input(reason='失焦', resume=True)
-            elif event.type() in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) and event.key() == Qt.Key.Key_Tab:
+                self.release_input(reason="失焦", resume=True)
+            elif (
+                event.type() in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease)
+                and event.key() == Qt.Key.Key_Tab
+            ):
                 self._key(event, event.type() == QEvent.Type.KeyPress)
                 return True
         return super().event(event)
 
     def leaveEvent(self, event) -> None:
         if not self._relative:
-            self.release_input(reason='离开预览', resume=True)
+            self.release_input(reason="离开预览", resume=True)
         super().leaveEvent(event)
 
     def enterEvent(self, event):
@@ -514,11 +597,15 @@ class PreviewWidget(QWidget):
         super().enterEvent(event)
 
     def resume_hover_input(self, position):
-        if (not self._hover_resume or self.captured or not self.control_enabled
-                or not self.window().isActiveWindow()
-                or QApplication.activeModalWidget() is not None
-                or QApplication.activePopupWidget() is not None
-                or not self.video_contains(position)):
+        if (
+            not self._hover_resume
+            or self.captured
+            or not self.control_enabled
+            or not self.window().isActiveWindow()
+            or QApplication.activeModalWidget() is not None
+            or QApplication.activePopupWidget() is not None
+            or not self.video_contains(position)
+        ):
             return
         hit = QApplication.widgetAt(self.mapToGlobal(position.toPoint()))
         if hit in (self._surface, self._overlay):
@@ -530,8 +617,9 @@ class PreviewWidget(QWidget):
     def _confine_cursor(self) -> None:
         if self._confinement is None:
             return
-        self._confinement.confine(int(self.winId()), self._target_rect().getRect(),
-                                 (self.width(), self.height()))
+        self._confinement.confine(
+            int(self.winId()), self._target_rect().getRect(), (self.width(), self.height())
+        )
 
     def resizeEvent(self, event) -> None:
         if self._surface:
@@ -550,9 +638,14 @@ class PreviewWidget(QWidget):
             delta = self._raw_mouse.delta(message)
             if delta:
                 delta = self._sensitivity.relative(*delta)
-                self._send(InputEvent(EventType.MOUSE_MOVE,
-                                      x=delta[0], y=delta[1],
-                                      extra={"coordinates": "relative"}))
+                self._send(
+                    InputEvent(
+                        EventType.MOUSE_MOVE,
+                        x=delta[0],
+                        y=delta[1],
+                        extra={"coordinates": "relative"},
+                    )
+                )
         return super().nativeEvent(event_type, message)
 
     # ---- 绘制 ----
@@ -592,8 +685,11 @@ class PreviewWidget(QWidget):
         painter.setClipPath(path)
         key = (self._frames, target.size().width(), target.size().height())
         if key != self._scaled_key:
-            self._scaled = self._image.scaled(target.size(), Qt.AspectRatioMode.IgnoreAspectRatio,
-                                              Qt.TransformationMode.SmoothTransformation)
+            self._scaled = self._image.scaled(
+                target.size(),
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
             self._scaled_key = key
         painter.drawImage(target.topLeft(), self._scaled)
         painter.restore()
@@ -603,8 +699,13 @@ class PreviewWidget(QWidget):
         self._paint_overlays(painter, target)
 
     def _paint_overlays(self, painter, target):
-        if (self.captured and self.mouse_mode == 'local' and not self._native_pointer()
-                and not self._relative and self._software_position is not None):
+        if (
+            self.captured
+            and self.mouse_mode == "local"
+            and not self._native_pointer()
+            and not self._relative
+            and self._software_position is not None
+        ):
             pointer = QPainterPath()
             point = self._software_position
             pointer.moveTo(point)
@@ -625,11 +726,19 @@ class PreviewWidget(QWidget):
 
     def _stats_parts(self) -> list[str]:
         height = self._source_size.height()
-        return [f"{height}p", *self._stats_lines] if not self._show_frame_info and height > 0 else self._stats_lines
+        return (
+            [f"{height}p", *self._stats_lines]
+            if not self._show_frame_info and height > 0
+            else self._stats_lines
+        )
 
     def _paint_stats(self, painter: QPainter, target: QRect) -> None:
-        target = target.adjusted(0, max(0, getattr(self, "stats_top", 0) - target.top()),
-                                 -getattr(self, "stats_right", 0), 0)
+        target = target.adjusted(
+            0,
+            max(0, getattr(self, "stats_top", 0) - target.top()),
+            -getattr(self, "stats_right", 0),
+            0,
+        )
         font = QFont("Cascadia Mono")
         font.setPointSizeF(9)
         painter.setFont(font)
@@ -646,12 +755,19 @@ class PreviewWidget(QWidget):
         if not parts:
             return
         text = " | ".join(parts)
-        box = QRect(target.left() + 4, target.top() + 4,
-                    metrics.horizontalAdvance(text) + 16, metrics.height() + 12)
+        box = QRect(
+            target.left() + 4,
+            target.top() + 4,
+            metrics.horizontalAdvance(text) + 16,
+            metrics.height() + 12,
+        )
         painter.fillRect(box, QColor(0, 0, 0, 105))
         painter.setPen(QColor("#FFFFFF"))
-        painter.drawText(box.adjusted(8, 0, -8, 0),
-                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+        painter.drawText(
+            box.adjusted(8, 0, -8, 0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            text,
+        )
 
     def _paint_placeholder(self, painter: QPainter) -> None:
         rect = QRectF(self.rect())
@@ -696,14 +812,22 @@ class PreviewWidget(QWidget):
         painter.setFont(font)
         painter.setPen(QPen(QColor("#D6E1F0")))
         title_rect = QRectF(rect.left(), box.bottom() + 30, rect.width(), 26)
-        painter.drawText(title_rect, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter, PLACEHOLDER_TITLE)
+        painter.drawText(
+            title_rect,
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+            PLACEHOLDER_TITLE,
+        )
 
         font.setPointSizeF(9)
         font.setBold(False)
         painter.setFont(font)
         painter.setPen(QPen(QColor("#7387A3")))
         hint_rect = QRectF(rect.left(), box.bottom() + 56, rect.width(), 22)
-        painter.drawText(hint_rect, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter, PLACEHOLDER_HINT)
+        painter.drawText(
+            hint_rect,
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+            PLACEHOLDER_HINT,
+        )
 
     def _paint_badges(self, painter: QPainter, target: QRect, *, with_info: bool = True) -> None:
         font = QFont("Microsoft YaHei UI")

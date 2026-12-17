@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from backend.media.frame import Frame, PixelFormat
+from backend.media.frame import Frame
 from backend.media.video.filter.pixel_format import BaseVideoFilter
 
 
@@ -49,10 +49,14 @@ class Scaler(BaseVideoFilter):
         source_stride = frame.width * 4
         if not self.bilinear:
             pixels = np.frombuffer(source, dtype=np.uint8).reshape(frame.height, frame.width, 4)
-            xs = np.minimum((np.arange(target_width) * (frame.width / target_width)).astype(int),
-                            frame.width - 1)
-            ys = np.minimum((np.arange(target_height) * (frame.height / target_height)).astype(int),
-                            frame.height - 1)
+            xs = np.minimum(
+                (np.arange(target_width) * (frame.width / target_width)).astype(int),
+                frame.width - 1,
+            )
+            ys = np.minimum(
+                (np.arange(target_height) * (frame.height / target_height)).astype(int),
+                frame.height - 1,
+            )
             out = pixels[ys[:, None], xs].tobytes()
         else:
             out = bytearray(target_width * target_height * 4)

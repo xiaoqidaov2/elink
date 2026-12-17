@@ -38,9 +38,7 @@ class SurfaceRenderer:
         if autoclass is None:
             raise RenderError("Android 渲染需要 pyjnius（pip install pyjnius）")
         if surface is None:
-            raise RenderError(
-                "缺少 Surface：请把 SurfaceView.getHolder().getSurface() 传进来"
-            )
+            raise RenderError("缺少 Surface：请把 SurfaceView.getHolder().getSurface() 传进来")
         self.surface = surface
         self._bitmap = None
         self._width = 0
@@ -52,9 +50,7 @@ class SurfaceRenderer:
 
     def render(self, frame: Frame) -> bool:
         if frame.pixel_format is not PixelFormat.RGBA:
-            raise RenderError(
-                f"Surface 渲染需要 RGBA，收到 {frame.pixel_format}"
-            )
+            raise RenderError(f"Surface 渲染需要 RGBA，收到 {frame.pixel_format}")
 
         bitmap_class = autoclass("android.graphics.Bitmap")
         canvas_class = autoclass("android.graphics.Canvas")

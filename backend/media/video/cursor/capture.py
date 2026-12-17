@@ -22,11 +22,16 @@ logger = get_logger(__name__)
 
 class _BitmapInfoHeader(ctypes.Structure):
     _fields_ = [
-        ("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG),
-        ("biHeight", wintypes.LONG), ("biPlanes", wintypes.WORD),
-        ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
-        ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
-        ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
         ("biClrImportant", wintypes.DWORD),
     ]
 
@@ -41,8 +46,12 @@ if hasattr(ctypes, "WinDLL"):
     gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
     gdi32.CreateCompatibleDC.restype = wintypes.HDC
     gdi32.CreateDIBSection.argtypes = [
-        wintypes.HDC, ctypes.POINTER(_BitmapInfo), wintypes.UINT,
-        ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD,
+        wintypes.HDC,
+        ctypes.POINTER(_BitmapInfo),
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_void_p),
+        wintypes.HANDLE,
+        wintypes.DWORD,
     ]
     gdi32.CreateDIBSection.restype = wintypes.HBITMAP
     gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HANDLE]
@@ -111,10 +120,15 @@ class CursorCapture:
             ]
 
         class BITMAP(ctypes.Structure):
-            _fields_ = [("type", wintypes.LONG), ("width", wintypes.LONG),
-                        ("height", wintypes.LONG), ("stride", wintypes.LONG),
-                        ("planes", wintypes.WORD), ("bits", wintypes.WORD),
-                        ("data", ctypes.c_void_p)]
+            _fields_ = [
+                ("type", wintypes.LONG),
+                ("width", wintypes.LONG),
+                ("height", wintypes.LONG),
+                ("stride", wintypes.LONG),
+                ("planes", wintypes.WORD),
+                ("bits", wintypes.WORD),
+                ("data", ctypes.c_void_p),
+            ]
 
         user32.GetCursorInfo.argtypes = [ctypes.POINTER(CURSORINFO)]
         user32.GetCursorInfo.restype = wintypes.BOOL
@@ -122,9 +136,17 @@ class CursorCapture:
         user32.GetIconInfo.restype = wintypes.BOOL
         user32.GetPhysicalCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
         user32.GetPhysicalCursorPos.restype = wintypes.BOOL
-        user32.DrawIconEx.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int,
-                                     wintypes.HANDLE, ctypes.c_int, ctypes.c_int,
-                                     wintypes.UINT, wintypes.HBRUSH, wintypes.UINT]
+        user32.DrawIconEx.argtypes = [
+            wintypes.HDC,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+            wintypes.HBRUSH,
+            wintypes.UINT,
+        ]
         user32.DrawIconEx.restype = wintypes.BOOL
         gdi32.GetObjectW.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p]
         gdi32.GetObjectW.restype = ctypes.c_int
@@ -149,8 +171,9 @@ class CursorCapture:
             dc = dib = previous = None
             try:
                 bitmap = BITMAP()
-                if not gdi32.GetObjectW(icon.hbmColor or icon.hbmMask,
-                                       ctypes.sizeof(bitmap), ctypes.byref(bitmap)):
+                if not gdi32.GetObjectW(
+                    icon.hbmColor or icon.hbmMask, ctypes.sizeof(bitmap), ctypes.byref(bitmap)
+                ):
                     return CursorState(x=x, y=y)
                 width, height = bitmap.width, bitmap.height // (1 if icon.hbmColor else 2)
                 if not (0 < width <= 1024 and 0 < height <= 1024):
@@ -158,11 +181,16 @@ class CursorCapture:
                 dc = gdi32.CreateCompatibleDC(None)
                 header = _BitmapInfo()
                 header.bmiHeader = _BitmapInfoHeader(
-                    biSize=ctypes.sizeof(_BitmapInfoHeader), biWidth=width,
-                    biHeight=-height, biPlanes=1, biBitCount=32)
+                    biSize=ctypes.sizeof(_BitmapInfoHeader),
+                    biWidth=width,
+                    biHeight=-height,
+                    biPlanes=1,
+                    biBitCount=32,
+                )
                 bits = ctypes.c_void_p()
-                dib = gdi32.CreateDIBSection(dc, ctypes.byref(header), 0,
-                                           ctypes.byref(bits), None, 0)
+                dib = gdi32.CreateDIBSection(
+                    dc, ctypes.byref(header), 0, ctypes.byref(bits), None, 0
+                )
                 if not dc or not dib or not bits:
                     raise CursorError("光标位图创建失败")
                 previous = gdi32.SelectObject(dc, dib)

@@ -5,7 +5,7 @@ import socket
 import threading
 from dataclasses import replace
 
-from .protocol import InputEvent, EventType, encode_json, FrameDecoder, decode_json
+from .protocol import EventType, FrameDecoder, InputEvent, decode_json, encode_json
 
 
 class MotionSender:
@@ -46,8 +46,11 @@ class GamepadOrder:
         if not isinstance(event, InputEvent) or event.event_type != EventType.GAMEPAD:
             return True
         sequence, index = event.extra.get("state_seq"), event.extra.get("index", 0)
-        if (type(sequence) is not int or type(index) is not int
-                or sequence <= self.received.get(index, 0)):
+        if (
+            type(sequence) is not int
+            or type(index) is not int
+            or sequence <= self.received.get(index, 0)
+        ):
             return False
         self.received[index] = sequence
         return True
@@ -66,7 +69,7 @@ class UdpMotionChannel:
     def open(self):
         sock = self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.bind((self.host, self.port) if self.server else ("0.0.0.0", 0))
-        sock.settimeout(.2)
+        sock.settimeout(0.2)
         self.worker = threading.Thread(target=self._read, name="udp-motion", daemon=True)
         self.worker.start()
 
@@ -83,15 +86,19 @@ class UdpMotionChannel:
                 if self.peer and address[0] != self.peer:
                     continue
                 if len(data) < 32 or not hmac.compare_digest(
-                    data[:32], hmac.digest(self.key, data[32:], "sha256")):
+                    data[:32], hmac.digest(self.key, data[32:], "sha256")
+                ):
                     continue
                 decoder = FrameDecoder()
                 frames = decoder.push(data[32:])
                 if len(frames) != 1:
                     continue
                 event = decode_json(frames[0][1])
-                if (isinstance(event, InputEvent) and self.order.accept(event)
-                        and event.event_type in (EventType.MOUSE_MOVE, EventType.GAMEPAD)):
+                if (
+                    isinstance(event, InputEvent)
+                    and self.order.accept(event)
+                    and event.event_type in (EventType.MOUSE_MOVE, EventType.GAMEPAD)
+                ):
                     self.receive(event)
             except socket.timeout:
                 continue

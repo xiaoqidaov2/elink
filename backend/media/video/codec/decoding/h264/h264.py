@@ -4,16 +4,15 @@ from __future__ import annotations
 
 from backend.logging.logger import get_logger
 from backend.media.packet import split_annexb
-from backend.media.stream import CodecId
 from backend.media.video.codec.base import unescape_nal
-from backend.media.video.codec.inprocess import InprocessDecoder as H264Decoder
+from backend.media.video.codec.inprocess import InprocessDecoder
+
+H264Decoder = InprocessDecoder
 
 logger = get_logger(__name__)
 
 #: 这些 profile 的 SPS 里多出 chroma_format_idc / scaling_list 等字段
-_HIGH_PROFILE_IDS = frozenset(
-    {100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135}
-)
+_HIGH_PROFILE_IDS = frozenset({100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135})
 _CHROMA_SUB = {0: (1, 1), 1: (2, 2), 2: (2, 1), 3: (1, 1)}
 
 

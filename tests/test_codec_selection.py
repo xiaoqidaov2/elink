@@ -1,13 +1,10 @@
 """Runtime codec validation and format-independent media contracts."""
 
-import base64
 import io
-import socket
 import struct
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,44 +13,60 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend.config.schema import VideoEncodeConfig
+from backend.errors.codec import CodecNotFoundError
 from backend.media.container.mpegts import MpegTsDemuxer, MpegTsMuxer
 from backend.media.frame import Frame
 from backend.media.packet import Packet
 from backend.media.stream import CodecId, StreamInfo
 from backend.media.video.codec.framing import VideoFramer
 from backend.media.video.codec.probe import (
-    PROBE_SAMPLES, _sample_packets, checked_capabilities, codec_options,
-    available_implementations, compatible_choices, probe_video_codecs, public_capabilities, verify_backend,
+    PROBE_SAMPLES,
     RecoveryPoint,
+    _sample_packets,
+    available_implementations,
+    checked_capabilities,
+    codec_options,
+    compatible_choices,
+    probe_video_codecs,
+    public_capabilities,
+    verify_backend,
 )
-from backend.registry.codec_registry import CodecRegistry, build_default_registry
-from backend.errors.codec import CodecNotFoundError
 from backend.pipeline.receive_pipeline import ReceivePipeline
-from backend.media.video.codec.base import write_all
+from backend.registry.codec_registry import CodecRegistry, build_default_registry
 
 
 class TextureEncoderTests(unittest.TestCase):
     def test_bridge_requires_matching_codec_and_library(self):
         from backend.media.video.codec import d3d11_encoder as bridge
-        with patch.object(bridge.sys, 'platform', 'win32'), patch.object(bridge, 'library_path') as library:
+
+        with (
+            patch.object(bridge.sys, "platform", "win32"),
+            patch.object(bridge, "library_path") as library,
+        ):
             library.return_value.is_file.return_value = False
-            config = VideoEncodeConfig(encoder='h264_nvenc')
+            config = VideoEncodeConfig(encoder="h264_nvenc")
             self.assertFalse(bridge.available(config))
             library.return_value.is_file.return_value = True
             self.assertTrue(bridge.available(config))
-            for encoder in ('h264_qsv', 'h264_amf', 'libx264'):
+            for encoder in ("h264_qsv", "h264_amf", "libx264"):
                 config.encoder = encoder
                 self.assertFalse(bridge.available(config))
 
     def test_failed_import_requests_readback_once_and_forces_refresh(self):
         from backend.media.frame import FrameDomain
         from backend.media.video.codec.inprocess import InprocessEncoder
+
         owner = SimpleNamespace(lock=threading.Lock(), failed=threading.Event(), retired=False)
-        frame = Frame(b'', width=16, height=16, domain=FrameDomain.D3D11, owner=owner)
+        frame = Frame(b"", width=16, height=16, domain=FrameDomain.D3D11, owner=owner)
         with self.assertRaises(ValueError):
             frame.to_av()
-        encoder = InprocessEncoder(StreamInfo(width=16, height=16), VideoEncodeConfig(encoder='h264_nvenc'))
-        with patch('backend.media.video.codec.d3d11_encoder.TextureEncoder', side_effect=OSError('device lost')) as create:
+        encoder = InprocessEncoder(
+            StreamInfo(width=16, height=16), VideoEncodeConfig(encoder="h264_nvenc")
+        )
+        with patch(
+            "backend.media.video.codec.d3d11_encoder.TextureEncoder",
+            side_effect=OSError("device lost"),
+        ) as create:
             self.assertFalse(encoder.encode(frame))
             self.assertTrue(owner.failed.is_set())
             self.assertTrue(encoder.force_keyframe)
@@ -66,8 +79,10 @@ class TextureEncoderTests(unittest.TestCase):
 
 
 def caps(kind, names):
-    return {"encoders": names if kind == "encoders" else {},
-            "decoders": names if kind == "decoders" else {}}
+    return {
+        "encoders": names if kind == "encoders" else {},
+        "decoders": names if kind == "decoders" else {},
+    }
 
 
 def available(codec):
@@ -76,26 +91,29 @@ def available(codec):
 
 class SelectionTests(unittest.TestCase):
     def test_legacy_and_current_hevc_are_one_software_decoder(self):
-        for names in (['hevc_pyav'], ['hevc'], ['hevc_pyav', 'hevc']):
-            local = caps('decoders', {name: available('hevc') for name in names})
-            self.assertEqual(checked_capabilities(local)['decoders'], {'hevc': available('hevc')})
-            choices = compatible_choices(caps('encoders', {'libx265': available('hevc')}), local,
-                                         {'decoder': 'hevc_pyav'})
-            self.assertEqual([c['decoder'] for c in choices], ['hevc'])
+        for names in (["hevc_pyav"], ["hevc"], ["hevc_pyav", "hevc"]):
+            local = caps("decoders", {name: available("hevc") for name in names})
+            self.assertEqual(checked_capabilities(local)["decoders"], {"hevc": available("hevc")})
+            choices = compatible_choices(
+                caps("encoders", {"libx265": available("hevc")}), local, {"decoder": "hevc_pyav"}
+            )
+            self.assertEqual([c["decoder"] for c in choices], ["hevc"])
         registry = build_default_registry()
-        names = [e.name for codec, e in registry.candidates('decoders') if codec == 'hevc']
-        self.assertEqual(names.count('hevc'), 1)
-        self.assertNotIn('hevc_pyav', names)
+        names = [e.name for codec, e in registry.candidates("decoders") if codec == "hevc"]
+        self.assertEqual(names.count("hevc"), 1)
+        self.assertNotIn("hevc_pyav", names)
         stream = StreamInfo(codec=CodecId.H265, width=320, height=240)
-        decoder = registry.create_decoder('hevc', 'hevc_pyav', stream, VideoEncodeConfig())
-        self.assertEqual(decoder.name, 'hevc')
+        decoder = registry.create_decoder("hevc", "hevc_pyav", stream, VideoEncodeConfig())
+        self.assertEqual(decoder.name, "hevc")
         self.assertIsNone(verify_backend(decoder))
-        with patch('av.CodecContext') as context:
-            context.create.side_effect = ValueError('hevc unavailable')
+        with patch("av.CodecContext") as context:
+            context.create.side_effect = ValueError("hevc unavailable")
             fallback = build_default_registry()
-        entries = [e for codec, e in fallback.candidates('decoders') if e.name == 'hevc']
+        entries = [e for codec, e in fallback.candidates("decoders") if e.name == "hevc"]
         self.assertEqual(len(entries), 1)
-        self.assertEqual(type(entries[0].factory(stream, VideoEncodeConfig())).__name__, 'HevcDecoder')
+        self.assertEqual(
+            type(entries[0].factory(stream, VideoEncodeConfig())).__name__, "HevcDecoder"
+        )
 
     def test_amf_probe_publishes_only_the_route_that_encodes(self):
         from backend.media.video.codec.probe import ProbeResult, _probe_amf
@@ -112,14 +130,17 @@ class SelectionTests(unittest.TestCase):
             self.assertTrue(kwargs["on_demand_keyframes"])
             return None if route == (2, "ffmpeg") else "encoder initialization failed"
 
-        with patch("av.codecs_available", {"h264_amf"}), patch(
-            "backend.media.video.codec.probe.verify_backend", side_effect=verify
+        with (
+            patch("av.codecs_available", {"h264_amf"}),
+            patch("backend.media.video.codec.probe.verify_backend", side_effect=verify),
         ):
-            self.assertEqual(_probe_amf(entry, stream, config, adapters, ffmpeg, None),
-                             ((2, "ffmpeg"), ""))
+            self.assertEqual(
+                _probe_amf(entry, stream, config, adapters, ffmpeg, None), ((2, "ffmpeg"), "")
+            )
         self.assertEqual(tested, [(1, "pyav"), (1, "ffmpeg"), (2, "pyav"), (2, "ffmpeg")])
-        with patch("backend.media.video.codec.probe.probe_ffmpeg", return_value=ffmpeg), patch(
-            "backend.media.video.codec.probe.amf_encoder_route", return_value=(2, "ffmpeg")
+        with (
+            patch("backend.media.video.codec.probe.probe_ffmpeg", return_value=ffmpeg),
+            patch("backend.media.video.codec.probe.amf_encoder_route", return_value=(2, "ffmpeg")),
         ):
             registry = build_default_registry("ffmpeg")
             encoder = registry.create_encoder("h264", "h264_amf", stream, config)
@@ -129,6 +150,7 @@ class SelectionTests(unittest.TestCase):
 
     def test_ffmpeg_framed_fallback_outputs_current_frame_and_recovers_on_request(self):
         import shutil
+
         from backend.media.video.codec.base import FfmpegAmfEncoder
 
         ffmpeg = shutil.which("ffmpeg")
@@ -143,21 +165,42 @@ class SelectionTests(unittest.TestCase):
                 return []
 
             def video_args(self):
-                return ["-c:v", "libx264", "-tune", "zerolatency", "-bf", "0",
-                        "-g", str(2**31 - 1), "-flush_packets", "1", "-write_index", "0"]
+                return [
+                    "-c:v",
+                    "libx264",
+                    "-tune",
+                    "zerolatency",
+                    "-bf",
+                    "0",
+                    "-g",
+                    str(2**31 - 1),
+                    "-flush_packets",
+                    "1",
+                    "-write_index",
+                    "0",
+                ]
 
         stream = StreamInfo(codec=CodecId.H264, width=320, height=240, framerate=30)
-        encoder = TestEncoder(stream, VideoEncodeConfig(ffmpeg_path=ffmpeg, on_demand_keyframes=True), 0)
+        encoder = TestEncoder(
+            stream, VideoEncodeConfig(ffmpeg_path=ffmpeg, on_demand_keyframes=True), 0
+        )
         with patch.object(encoder, "supports_on_demand_keyframes", True, create=True):
             self.assertIsNone(verify_backend(encoder, on_demand_keyframes=True, cross_period=False))
 
     def test_runtime_implementations_filter_format_kind_and_probe_status(self):
         snapshot = {
-            "encoders": {"libx264": available("h264"), "libx265": available("hevc"),
-                         "libsvtav1": available("av1"),
-                         "h264_nvenc": {"codec": "h264", "state": "unavailable"}},
-            "decoders": {"h264": available("h264"), "hevc": available("hevc"),
-                         "av1": available("av1"), "av1_cuvid": {"codec": "av1", "state": "pending"}},
+            "encoders": {
+                "libx264": available("h264"),
+                "libx265": available("hevc"),
+                "libsvtav1": available("av1"),
+                "h264_nvenc": {"codec": "h264", "state": "unavailable"},
+            },
+            "decoders": {
+                "h264": available("h264"),
+                "hevc": available("hevc"),
+                "av1": available("av1"),
+                "av1_cuvid": {"codec": "av1", "state": "pending"},
+            },
         }
         for codec, encoder in (("h264", "libx264"), ("hevc", "libx265"), ("av1", "libsvtav1")):
             with self.subTest(codec=codec):
@@ -166,6 +209,7 @@ class SelectionTests(unittest.TestCase):
 
     def test_software_encoders_produce_only_requested_recovery_points(self):
         import av
+
         from backend.media.video.codec.inprocess import InprocessEncoder
 
         for codec, name in (("h264", "libx264"), ("hevc", "libx265"), ("av1", "libsvtav1")):
@@ -174,19 +218,22 @@ class SelectionTests(unittest.TestCase):
                     self.skipTest(f"{name} unavailable")
                 stream = StreamInfo(codec=CodecId(codec), width=320, height=240, framerate=30)
                 config = VideoEncodeConfig(codec=codec, encoder=name, on_demand_keyframes=True)
-                self.assertIsNone(verify_backend(InprocessEncoder(stream, config),
-                                                 on_demand_keyframes=True))
+                self.assertIsNone(
+                    verify_backend(InprocessEncoder(stream, config), on_demand_keyframes=True)
+                )
 
     def test_inprocess_names_are_valid_and_describe_actual_backend(self):
         from backend.media.video.codec.probe import codec_label
+
         for codec in PROBE_SAMPLES:
             name = codec + "_pyav"
-            expected = codec if codec in ('h264', 'hevc') else name
+            expected = codec if codec in ("h264", "hevc") else name
             self.assertEqual(codec_options({"codec": codec, "decoder": name})["decoder"], expected)
             self.assertNotIn("NVIDIA", codec_label(name))
 
     def test_inprocess_software_decodes_all_formats_with_separate_timing(self):
         from backend.media.video.codec.inprocess import InprocessDecoder
+
         for codec in PROBE_SAMPLES:
             stream = StreamInfo(codec=CodecId(codec), width=320, height=240)
             adapter = InprocessDecoder(stream, VideoEncodeConfig(realtime=True))
@@ -197,18 +244,21 @@ class SelectionTests(unittest.TestCase):
 
     def test_recovery_reuses_context_and_keeps_frame_buffers_alive(self):
         from backend.media.video.codec.inprocess import InprocessDecoder
+
         for codec in PROBE_SAMPLES:
-            decoder = InprocessDecoder(StreamInfo(codec=CodecId(codec), width=320, height=240),
-                                       VideoEncodeConfig(realtime=True))
+            decoder = InprocessDecoder(
+                StreamInfo(codec=CodecId(codec), width=320, height=240),
+                VideoEncodeConfig(realtime=True),
+            )
             decoder.open()
             try:
                 context = decoder._context
                 packet = _sample_packets(codec)[0]
-                original, = decoder.decode(packet)
+                (original,) = decoder.decode(packet)
                 pixels = bytes(original.data)
                 decoder.reset(packet)
                 self.assertIs(decoder._context, context)
-                restored, = decoder.decode(packet)
+                (restored,) = decoder.decode(packet)
                 self.assertEqual(bytes(restored.data), pixels)
             finally:
                 decoder.close()
@@ -217,6 +267,7 @@ class SelectionTests(unittest.TestCase):
     def test_recovery_reuses_parameters_and_preserves_pts_for_all_formats(self):
         from backend.media.packet import split_annexb
         from backend.media.video.codec.framing import sized_av1_obus
+
         for codec in PROBE_SAMPLES:
             first, delta, _ = _sample_packets(codec)
             recovery = RecoveryPoint()
@@ -228,8 +279,11 @@ class SelectionTests(unittest.TestCase):
                 data = b"".join(raw for kind, _, raw in sized_av1_obus(first.data) if kind != 1)
             else:
                 excluded = (32, 33, 34) if codec == "hevc" else (7, 8)
-                data = b"".join(b"\0\0\0\1" + nal for nal in split_annexb(first.data)
-                                if ((nal[0] >> 1) & 63 if codec == "hevc" else nal[0] & 31) not in excluded)
+                data = b"".join(
+                    b"\0\0\0\1" + nal
+                    for nal in split_annexb(first.data)
+                    if ((nal[0] >> 1) & 63 if codec == "hevc" else nal[0] & 31) not in excluded
+                )
             key = Packet(data=data, codec=CodecId(codec), pts=9000)
             recovery.observe(key)
             restored = recovery.recover(key)
@@ -237,8 +291,11 @@ class SelectionTests(unittest.TestCase):
             self.assertEqual(restored.pts, 9000)
             self.assertTrue(restored.keyframe)
             from backend.media.video.codec.inprocess import InprocessDecoder
-            decoder = InprocessDecoder(StreamInfo(codec=CodecId(codec), width=320, height=240),
-                                       VideoEncodeConfig(realtime=True))
+
+            decoder = InprocessDecoder(
+                StreamInfo(codec=CodecId(codec), width=320, height=240),
+                VideoEncodeConfig(realtime=True),
+            )
             decoder.open()
             try:
                 self.assertEqual(len(decoder.decode(restored)), 1, codec)
@@ -252,14 +309,27 @@ class SelectionTests(unittest.TestCase):
         return recovery.recover(packet)
 
     def test_cross_vendor_negotiation_and_explicit_format(self):
-        remote = caps("encoders", {"h264_nvenc": available("h264"), "libx265": available("hevc"),
-                                  "hevc_nvenc": {"codec": "hevc", "state": "unavailable",
-                                                 "reason": "missing recovery point"}})
+        remote = caps(
+            "encoders",
+            {
+                "h264_nvenc": available("h264"),
+                "libx265": available("hevc"),
+                "hevc_nvenc": {
+                    "codec": "hevc",
+                    "state": "unavailable",
+                    "reason": "missing recovery point",
+                },
+            },
+        )
         remote = public_capabilities(remote)
         local = caps("decoders", {"h264_qsv": available("h264"), "hevc": available("hevc")})
-        self.assertEqual(compatible_choices(remote, local, {})[0],
-                         {"codec": "h264", "encoder": "h264_nvenc", "decoder": "h264_qsv"})
-        self.assertEqual(compatible_choices(remote, local, {"codec": "hevc"})[0]["encoder"], "libx265")
+        self.assertEqual(
+            compatible_choices(remote, local, {})[0],
+            {"codec": "h264", "encoder": "h264_nvenc", "decoder": "h264_qsv"},
+        )
+        self.assertEqual(
+            compatible_choices(remote, local, {"codec": "hevc"})[0]["encoder"], "libx265"
+        )
         with self.assertRaises(ValueError):
             compatible_choices(remote, local, {"encoder": "h264_amf"})
 
@@ -268,21 +338,49 @@ class SelectionTests(unittest.TestCase):
             with self.subTest(codec=codec):
                 gpu_encoder = f"{codec}_nvenc"
                 gpu_decoder = f"{codec}_cuvid"
-                remote = caps("encoders", {gpu_encoder: available(codec), software: available(codec)})
+                remote = caps(
+                    "encoders", {gpu_encoder: available(codec), software: available(codec)}
+                )
                 local = caps("decoders", {gpu_decoder: available(codec), codec: available(codec)})
-                self.assertEqual(compatible_choices(remote, local, {
-                    "codec": codec, "encoder_device": "cpu", "decoder_device": "gpu",
-                }), [{"codec": codec, "encoder": software, "decoder": gpu_decoder}])
-                self.assertEqual(compatible_choices(remote, local, {
-                    "codec": codec, "encoder_device": "gpu", "decoder_device": "cpu",
-                }), [{"codec": codec, "encoder": gpu_encoder, "decoder": codec}])
+                self.assertEqual(
+                    compatible_choices(
+                        remote,
+                        local,
+                        {
+                            "codec": codec,
+                            "encoder_device": "cpu",
+                            "decoder_device": "gpu",
+                        },
+                    ),
+                    [{"codec": codec, "encoder": software, "decoder": gpu_decoder}],
+                )
+                self.assertEqual(
+                    compatible_choices(
+                        remote,
+                        local,
+                        {
+                            "codec": codec,
+                            "encoder_device": "gpu",
+                            "decoder_device": "cpu",
+                        },
+                    ),
+                    [{"codec": codec, "encoder": gpu_encoder, "decoder": codec}],
+                )
                 with self.assertRaises(ValueError):
-                    compatible_choices(remote, caps("decoders", {codec: available(codec)}),
-                                       {"codec": codec, "decoder_device": "gpu"})
+                    compatible_choices(
+                        remote,
+                        caps("decoders", {codec: available(codec)}),
+                        {"codec": codec, "decoder_device": "gpu"},
+                    )
 
     def test_invalid_options_and_untrusted_capabilities(self):
-        for options in ({"codec": "vp9"}, {"encoder": "-i evil"}, {"decoder": []},
-                        {"codec": "hevc", "encoder": "libx264"}, {"encoder_device": "other"}):
+        for options in (
+            {"codec": "vp9"},
+            {"encoder": "-i evil"},
+            {"decoder": []},
+            {"codec": "hevc", "encoder": "libx264"},
+            {"encoder_device": "other"},
+        ):
             with self.assertRaises(ValueError):
                 codec_options(options)
         with self.assertRaises(ValueError):
@@ -291,8 +389,13 @@ class SelectionTests(unittest.TestCase):
             checked_capabilities(caps("encoders", {"arbitrary": available("h264")}))
 
     def test_unavailable_entries_are_not_advertised(self):
-        snapshot = caps("encoders", {"libx264": available("h264"), "h264_nvenc": {
-            "codec": "h264", "state": "unavailable", "reason": "driver missing"}})
+        snapshot = caps(
+            "encoders",
+            {
+                "libx264": available("h264"),
+                "h264_nvenc": {"codec": "h264", "state": "unavailable", "reason": "driver missing"},
+            },
+        )
         self.assertEqual(list(public_capabilities(snapshot)["encoders"]), ["libx264"])
 
     def test_registry_explicit_selection_never_silently_falls_back(self):
@@ -303,24 +406,32 @@ class SelectionTests(unittest.TestCase):
 
     def test_watchdog_kills_cancelled_probe_and_closes_adapter(self):
         opened, killed = threading.Event(), threading.Event()
+
         class Process:
             def kill(self):
                 killed.set()
+
         class Adapter:
             codec = "h264"
             _proc = Process()
             closed = False
+
             def open(self):
                 opened.set()
                 killed.wait(1)
+
             def _stderr_text(self):
                 return ""
+
             def decode(self, _):
                 return []
+
             def flush(self):
                 return []
+
             def close(self):
                 self.closed = True
+
         adapter = Adapter()
         self.assertIn("超时", verify_backend(adapter, timeout=0.05))
         self.assertTrue(killed.is_set())
@@ -328,12 +439,20 @@ class SelectionTests(unittest.TestCase):
 
     def test_cache_invalidates_for_driver_change_and_manual_refresh(self):
         from backend.media.video.codec import probe
+
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "ffmpeg"
             path.touch()
             probe._video_cache.clear()
-            with patch("backend.registry.codec_registry.build_default_registry", return_value=CodecRegistry()) as build, patch(
-                "backend.media.video.codec.probe._device_signature", side_effect=[("a",), ("a",), ("b",), ("b",)]
+            with (
+                patch(
+                    "backend.registry.codec_registry.build_default_registry",
+                    return_value=CodecRegistry(),
+                ) as build,
+                patch(
+                    "backend.media.video.codec.probe._device_signature",
+                    side_effect=[("a",), ("a",), ("b",), ("b",)],
+                ),
             ):
                 first = probe_video_codecs(str(path))
                 self.assertIs(first, probe_video_codecs(str(path)))
@@ -355,16 +474,16 @@ class FramingTests(unittest.TestCase):
         for codec in PROBE_SAMPLES:
             packets = _sample_packets(codec)
             if codec == "av1":
-                data = (struct.pack("<4sHH4sHHIIII", b"DKIF", 0, 32, b"AV01",
-                                    320, 240, 30, 1, 3, 0)
-                        + b"".join(struct.pack("<IQ", p.size, i) + p.data for i, p in enumerate(packets)))
+                data = struct.pack(
+                    "<4sHH4sHHIIII", b"DKIF", 0, 32, b"AV01", 320, 240, 30, 1, 3, 0
+                ) + b"".join(struct.pack("<IQ", p.size, i) + p.data for i, p in enumerate(packets))
             else:
                 data = b"".join(p.data for p in packets)
             for step in (1, 3, 13, len(data)):
                 framer = VideoFramer(codec)
                 output = []
                 for offset in range(0, len(data), step):
-                    output.extend(framer.push(data[offset:offset + step]))
+                    output.extend(framer.push(data[offset : offset + step]))
                 output.extend(framer.flush())
                 self.assertEqual(output, [p.data for p in packets], (codec, step))
 
@@ -392,28 +511,36 @@ class FramingTests(unittest.TestCase):
             restored = []
             while (packet := demuxer.read()) is not None:
                 restored.append(packet)
-            self.assertEqual([(p.data, p.pts, p.codec, p.keyframe) for p in restored],
-                             [(p.data, p.pts, p.codec, p.keyframe) for p in packets])
+            self.assertEqual(
+                [(p.data, p.pts, p.codec, p.keyframe) for p in restored],
+                [(p.data, p.pts, p.codec, p.keyframe) for p in packets],
+            )
             actual = demuxer.streams[0]
             self.assertEqual((actual.width, actual.height, actual.framerate), (320, 240, 120))
 
     def test_receive_pipeline_uses_av1_description_without_sps(self):
         stream = StreamInfo(codec=CodecId.AV1, width=320, height=240, framerate=120)
+
         class Demux:
             streams = [stream]
+
         class Decoder:
             name = "av1"
+
             def open(self):
                 self.opened = True
+
         decoder = Decoder()
-        pipeline = ReceivePipeline(Demux(), lambda *_: decoder, None,
-                                   VideoEncodeConfig(codec="av1"))
+        pipeline = ReceivePipeline(
+            Demux(), lambda *_: decoder, None, VideoEncodeConfig(codec="av1")
+        )
         self.assertIs(pipeline._open_decoder(_sample_packets("av1")), decoder)
         self.assertTrue(decoder.opened)
 
     def test_file_receive_selects_decoder_using_the_actual_stream_format(self):
         from backend.bootstrap import build_receive_resources
         from backend.config.schema import AppConfig
+
         snapshot = caps("decoders", {"av1": available("av1")})
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "sample.ts"
@@ -426,7 +553,9 @@ class FramingTests(unittest.TestCase):
                 runtime = build_receive_resources(config, registry)
                 try:
                     stream = StreamInfo(codec=CodecId.AV1, width=320, height=240)
-                    self.assertIs(runtime.get("pipeline").decoder_factory(stream, config.encode), stream)
+                    self.assertIs(
+                        runtime.get("pipeline").decoder_factory(stream, config.encode), stream
+                    )
                 finally:
                     runtime.close()
 
@@ -436,8 +565,14 @@ class RuntimeTests(unittest.TestCase):
     def setUpClass(cls):
         cls.capabilities = probe_video_codecs()
         cls.registry = build_default_registry()
-        print("Runtime verified:", {kind: [n for n, v in items.items() if v["state"] == "available"]
-                                    for kind, items in cls.capabilities.items()}, flush=True)
+        print(
+            "Runtime verified:",
+            {
+                kind: [n for n, v in items.items() if v["state"] == "available"]
+                for kind, items in cls.capabilities.items()
+            },
+            flush=True,
+        )
 
     def test_real_decoder_samples_independent_of_local_encoders(self):
         for codec in PROBE_SAMPLES:
@@ -447,10 +582,16 @@ class RuntimeTests(unittest.TestCase):
 
     def test_automatic_choices_prioritize_measured_inprocess_latency(self):
         for codec in PROBE_SAMPLES:
-            measured = {name: item["latency_ms"] for name, item in self.capabilities["decoders"].items()
-                        if item["codec"] == codec and item["state"] == "available" and "latency_ms" in item}
-            choices = [name for name, item in self.capabilities["decoders"].items()
-                       if item["codec"] == codec and item["state"] == "available"]
+            measured = {
+                name: item["latency_ms"]
+                for name, item in self.capabilities["decoders"].items()
+                if item["codec"] == codec and item["state"] == "available" and "latency_ms" in item
+            }
+            choices = [
+                name
+                for name, item in self.capabilities["decoders"].items()
+                if item["codec"] == codec and item["state"] == "available"
+            ]
             self.assertTrue(measured, codec)
             self.assertEqual(choices[0], min(measured, key=measured.get))
 
@@ -460,14 +601,24 @@ class RuntimeTests(unittest.TestCase):
                 continue
             codec = item["codec"]
             stream = StreamInfo(codec=CodecId(codec), width=320, height=240, framerate=120)
-            config = VideoEncodeConfig(codec=codec, encoder=name, preset="ultrafast", realtime=False, gop=4)
+            config = VideoEncodeConfig(
+                codec=codec, encoder=name, preset="ultrafast", realtime=False, gop=4
+            )
             encoder = self.registry.create_encoder(codec, name, stream, config)
             packets = []
             encoder.open()
             try:
                 for index in range(12):
-                    packets.extend(encoder.encode(Frame(data=bytes([index * 8, 32, 200, 255]) * (320 * 240),
-                                                       width=320, height=240, pts=index * 750)))
+                    packets.extend(
+                        encoder.encode(
+                            Frame(
+                                data=bytes([index * 8, 32, 200, 255]) * (320 * 240),
+                                width=320,
+                                height=240,
+                                pts=index * 750,
+                            )
+                        )
+                    )
                 packets.extend(encoder.flush())
             finally:
                 encoder.close()
@@ -492,11 +643,14 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(len(frames), 12, name)
             self.assertEqual([f.pts for f in frames], [index * 750 for index in range(12)], name)
 
+
 class LiveSelectionTests(unittest.TestCase):
     def test_same_format_encoder_switch_keeps_monotonic_pts(self):
         from dataclasses import replace
-        from backend.media.video.codec.inprocess import InprocessEncoder
+
         from backend.config.schema import VideoEncodeConfig
+        from backend.media.video.codec.inprocess import InprocessEncoder
+
         stream = StreamInfo(width=320, height=240, framerate=30)
         config = VideoEncodeConfig(encoder="libx264", realtime=True)
         encoder = InprocessEncoder(stream, config)
@@ -504,8 +658,9 @@ class LiveSelectionTests(unittest.TestCase):
         try:
             frame = Frame(data=bytes((0, 0, 255, 255)) * (320 * 240), width=320, height=240)
             before = encoder.encode(frame)[0]
-            future = encoder.request_update(stream.copy_with(framerate=120),
-                                            replace(config, bitrate_kbps=8000))
+            future = encoder.request_update(
+                stream.copy_with(framerate=120), replace(config, bitrate_kbps=8000)
+            )
             after = encoder.encode(frame.with_data(frame.data, pts=3000))[0]
             self.assertIsNone(future.result())
             self.assertTrue(after.keyframe)

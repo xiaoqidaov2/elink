@@ -62,10 +62,7 @@ class PlatformRegistry:
     def names(self, capability: Capability) -> list[str]:
         platform = detect().platform
         with self._lock:
-            return [
-                item.name
-                for item in self._candidates(capability, platform)
-            ]
+            return [item.name for item in self._candidates(capability, platform)]
 
     def create(
         self,
@@ -109,9 +106,7 @@ class PlatformRegistry:
             detail="; ".join(errors),
         )
 
-    def _candidates(
-        self, capability: Capability, platform: Platform
-    ) -> list[Implementation]:
+    def _candidates(self, capability: Capability, platform: Platform) -> list[Implementation]:
         with self._lock:
             items = self._items.get(capability, [])
             return [item for item in items if item.matches(platform)]

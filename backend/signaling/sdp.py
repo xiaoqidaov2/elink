@@ -244,7 +244,9 @@ class SdpSession:
         return None
 
     def describe(self) -> str:
-        parts = [f"{section.kind}:{','.join(section.codec_names()) or 'raw'}" for section in self.media]
+        parts = [
+            f"{section.kind}:{','.join(section.codec_names()) or 'raw'}" for section in self.media
+        ]
         ufrag, _pwd = self.ice_credentials
         return f"SDP[{'; '.join(parts)}] ice_ufrag={ufrag or '-'}"
 
@@ -295,9 +297,7 @@ def build_offer(
     ice_ufrag = ice_ufrag or secrets.token_urlsafe(6)[:8]
     ice_pwd = ice_pwd or secrets.token_urlsafe(18)[:24]
 
-    for mid, (kind, codecs) in enumerate(
-        (("video", video_codecs), ("audio", audio_codecs))
-    ):
+    for mid, (kind, codecs) in enumerate((("video", video_codecs), ("audio", audio_codecs))):
         section = SdpMedia(kind=kind, formats=list(codecs))
         section.set_attribute("mid", str(mid))
         section.set_attribute("rtcp-mux")

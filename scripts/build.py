@@ -31,34 +31,70 @@ def _venv_python() -> str:
 def build_d3d11(directory: Path) -> Path:
     import hashlib
     import urllib.request
+
     directory = directory.resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    header = directory / 'nvEncodeAPI.h'
-    digest = 'dbdaa8bcbc2b9325bd24bc68b36170a8432411518040e8d4c8421608cf217425'
+    header = directory / "nvEncodeAPI.h"
+    digest = "dbdaa8bcbc2b9325bd24bc68b36170a8432411518040e8d4c8421608cf217425"
     if not header.exists():
-        url = 'https://raw.githubusercontent.com/FFmpeg/nv-codec-headers/n12.1.14.0/include/ffnvcodec/nvEncodeAPI.h'
+        url = "https://raw.githubusercontent.com/FFmpeg/nv-codec-headers/n12.1.14.0/include/ffnvcodec/nvEncodeAPI.h"
         with urllib.request.urlopen(url, timeout=30) as response:
             data = response.read()
         if hashlib.sha256(data).hexdigest() != digest:
-            raise RuntimeError('Invalid NVENC SDK download')
+            raise RuntimeError("Invalid NVENC SDK download")
         header.write_bytes(data)
     if hashlib.sha256(header.read_bytes()).hexdigest() != digest:
-        raise RuntimeError('Unexpected nvEncodeAPI.h checksum')
-    finder = Path(os.environ['ProgramFiles(x86)']) / 'Microsoft Visual Studio/Installer/vswhere.exe'
-    tools = subprocess.check_output([str(finder), '-latest', '-products', '*', '-requires',
-                                     'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property',
-                                     'installationPath', '-utf8'], encoding='utf-8').strip()
-    env = Path(tools) / 'VC/Auxiliary/Build/vcvars64.bat'
-    source = ROOT / 'backend/media/video/codec/d3d11_encoder.cpp'
-    dll = directory / 'elink_d3d11.dll'
+        raise RuntimeError("Unexpected nvEncodeAPI.h checksum")
+    finder = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+    tools = subprocess.check_output(
+        [
+            str(finder),
+            "-latest",
+            "-products",
+            "*",
+            "-requires",
+            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            "-property",
+            "installationPath",
+            "-utf8",
+        ],
+        encoding="utf-8",
+    ).strip()
+    env = Path(tools) / "VC/Auxiliary/Build/vcvars64.bat"
+    source = ROOT / "backend/media/video/codec/d3d11_encoder.cpp"
+    dll = directory / "elink_d3d11.dll"
     # Import the MSVC environment into this build only.
-    variables = subprocess.check_output(f'call "{env}" >nul && set', shell=True, encoding='mbcs', errors='replace')
-    build_env = dict(line.split('=', 1) for line in variables.splitlines() if '=' in line and not line.startswith('='))
-    compiler = shutil.which('cl.exe', path=next(v for k, v in build_env.items() if k.lower() == 'path'))
+    variables = subprocess.check_output(
+        f'call "{env}" >nul && set', shell=True, encoding="mbcs", errors="replace"
+    )
+    build_env = dict(
+        line.split("=", 1)
+        for line in variables.splitlines()
+        if "=" in line and not line.startswith("=")
+    )
+    compiler = shutil.which(
+        "cl.exe", path=next(v for k, v in build_env.items() if k.lower() == "path")
+    )
     if not compiler:
-        raise RuntimeError('MSVC x64 not found')
-    subprocess.run([compiler, '/nologo', '/O2', '/MT', '/EHsc', '/std:c++17', '/LD', '/I.', str(source),
-                    '/link', '/OUT:' + dll.name], cwd=directory, env=build_env, check=True)
+        raise RuntimeError("MSVC x64 not found")
+    subprocess.run(
+        [
+            compiler,
+            "/nologo",
+            "/O2",
+            "/MT",
+            "/EHsc",
+            "/std:c++17",
+            "/LD",
+            "/I.",
+            str(source),
+            "/link",
+            "/OUT:" + dll.name,
+        ],
+        cwd=directory,
+        env=build_env,
+        check=True,
+    )
     return dll
 
 
@@ -131,13 +167,19 @@ def build(dist_dir: Path | None = None, *, clean: bool = True, console: bool = F
     ]
     if clean:
         args.insert(3, "--clean")
-    if sys.platform == 'linux':
-        folder = 'backend/media/video/capture/linux'
-        args[-1:-1] = ['--add-data', f'{ROOT / folder / "portal_worker.py"}{os.pathsep}{folder}']
-    if os.name == 'nt':
-        dll = build_d3d11(dist / 'build' / 'd3d11')
-        args[-1:-1] = ['--add-binary', f'{dll}{os.pathsep}backend/media/video/codec',
-                       '--collect-all', 'dxcam', '--icon', str(resources / 'elink.ico')]
+    if sys.platform == "linux":
+        folder = "backend/media/video/capture/linux"
+        args[-1:-1] = ["--add-data", f"{ROOT / folder / 'portal_worker.py'}{os.pathsep}{folder}"]
+    if os.name == "nt":
+        dll = build_d3d11(dist / "build" / "d3d11")
+        args[-1:-1] = [
+            "--add-binary",
+            f"{dll}{os.pathsep}backend/media/video/codec",
+            "--collect-all",
+            "dxcam",
+            "--icon",
+            str(resources / "elink.ico"),
+        ]
     args.insert(3, "--console" if console else "--windowed")
 
     print("PyInstaller:", " ".join(args))
@@ -193,7 +235,9 @@ def _ffmpeg_source() -> Path:
         raise RuntimeError("Set ELINK_FFMPEG_DIR to a real ffmpeg distribution bin directory")
     # Chocolatey shims are launchers and must never become the bundled dependency.
     if (source / "ffmpeg.exe").stat().st_size < 1024 * 1024:
-        raise RuntimeError("ffmpeg.exe is a launcher; set ELINK_FFMPEG_DIR to the actual distribution")
+        raise RuntimeError(
+            "ffmpeg.exe is a launcher; set ELINK_FFMPEG_DIR to the actual distribution"
+        )
     return source
 
 
@@ -204,7 +248,9 @@ def _copy_ffmpeg(source: Path, output: Path) -> None:
     for dll in source.glob("*.dll"):
         shutil.copy2(dll, target / dll.name)
     notices = [
-        path for folder in (source, source.parent) for path in folder.iterdir()
+        path
+        for folder in (source, source.parent)
+        for path in folder.iterdir()
         if path.is_file() and path.name.lower().startswith(("license", "copying", "readme"))
     ]
     if not any(path.name.lower().startswith(("license", "copying")) for path in notices):
@@ -230,7 +276,10 @@ def _copy_extras(output: Path) -> None:
         ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "__init__.py")
         shutil.copytree(mobile, output / "web" / "mobile", dirs_exist_ok=True, ignore=ignore)
         shutil.copytree(
-            ROOT / "frontend" / "shared", output / "web" / "shared", dirs_exist_ok=True, ignore=ignore
+            ROOT / "frontend" / "shared",
+            output / "web" / "shared",
+            dirs_exist_ok=True,
+            ignore=ignore,
         )
 
 
@@ -239,8 +288,17 @@ def _write_build_info(output: Path) -> None:
 
     versions: dict[str, str] = {}
     wanted = (
-        "PySide6", "pyinstaller", "av", "aiortc", "aioice", "pylibsrtp",
-        "pyOpenSSL", "cryptography", "soundcard", "sounddevice", "dxcam",
+        "PySide6",
+        "pyinstaller",
+        "av",
+        "aiortc",
+        "aioice",
+        "pylibsrtp",
+        "pyOpenSSL",
+        "cryptography",
+        "soundcard",
+        "sounddevice",
+        "dxcam",
     )
     for name in wanted:
         try:

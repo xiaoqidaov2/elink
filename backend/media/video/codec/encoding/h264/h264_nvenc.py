@@ -18,13 +18,21 @@ class H264NvencEncoder(FfmpegEncoderBase):
     ffmpeg_encoder = "h264_nvenc"
     preset_supported = False
     #: NVENC 的低延迟开关；preset 走 p1~p7，这里用质量参数保持通用
-    private_params = (("-preset", "p1"), ("-tune", "ull"), ("-rc", "cbr"),
-                      ("-rc-lookahead", "0"), ("-zerolatency", "1"))
+    private_params = (
+        ("-preset", "p1"),
+        ("-tune", "ull"),
+        ("-rc", "cbr"),
+        ("-rc-lookahead", "0"),
+        ("-zerolatency", "1"),
+    )
 
     def video_args(self) -> list[str]:
         fps = self.stream.framerate or 30
-        return [*super().video_args(), "-bufsize",
-                str(max(300000, round(2 * self.config.bitrate_kbps * 1000 / fps)))]
+        return [
+            *super().video_args(),
+            "-bufsize",
+            str(max(300000, round(2 * self.config.bitrate_kbps * 1000 / fps))),
+        ]
 
     @classmethod
     def available(cls, ffmpeg_path: str = "ffmpeg") -> bool:

@@ -112,7 +112,10 @@ def build_ice_config(
 def host_candidate_media(media: SdpMedia, candidate: Candidate) -> None:
     """给单个媒体段加一条 host 候选（供只支持单段的老对端使用）。"""
     if candidate.type is not CandidateType.HOST:
-        logger.debug("非 host 候选写入媒体段: %s", candidate.describe() if hasattr(candidate, "describe") else candidate)
+        logger.debug(
+            "非 host 候选写入媒体段: %s",
+            candidate.describe() if hasattr(candidate, "describe") else candidate,
+        )
     media.add_candidate(candidate)
 
 
@@ -134,12 +137,14 @@ def describe_runtime_ice(pc) -> list[dict]:
         try:
             nominated = transport._connection._nominated
             for pair in nominated.values():
-                routes.append({
-                    "state": getattr(transport, "state", "unknown"),
-                    "local": [pair.local_candidate.host, pair.local_candidate.port],
-                    "remote": [pair.remote_candidate.host, pair.remote_candidate.port],
-                    "protocol": pair.local_candidate.transport,
-                })
+                routes.append(
+                    {
+                        "state": getattr(transport, "state", "unknown"),
+                        "local": [pair.local_candidate.host, pair.local_candidate.port],
+                        "remote": [pair.remote_candidate.host, pair.remote_candidate.port],
+                        "protocol": pair.local_candidate.transport,
+                    }
+                )
         except (AttributeError, RuntimeError):
             # Gathering, failed checks, and a closed transport can lack an ICE
             # connection or nominated pairs; these are diagnostic-only paths.

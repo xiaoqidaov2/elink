@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import ctypes as C
 import threading
-from ctypes import wintypes as W
 from pathlib import Path
 
 VIGEM_ERROR_NONE = 0x20000000
@@ -94,17 +93,27 @@ class VirtualPads:
         with self._lock:
             if index not in self._targets:
                 target = self._dll.vigem_target_x360_alloc()
-                if not target or self._dll.vigem_target_add(self._client, target) != VIGEM_ERROR_NONE:
+                if (
+                    not target
+                    or self._dll.vigem_target_add(self._client, target) != VIGEM_ERROR_NONE
+                ):
                     if target:
                         self._dll.vigem_target_free(target)
                     raise RuntimeError("无法创建虚拟 Xbox 360 手柄。")
                 callback = _FEEDBACK(
-                    lambda _client, _pad, large, small, _led, _user, i=index: self._notify(i, large, small)
+                    lambda _client, _pad, large, small, _led, _user, i=index: self._notify(
+                        i, large, small
+                    )
                 )
                 self._targets[index] = (target, callback)
-                self._dll.vigem_target_x360_register_notification(self._client, target, callback, None)
+                self._dll.vigem_target_x360_register_notification(
+                    self._client, target, callback, None
+                )
             target = self._targets[index][0]
-            if self._dll.vigem_target_x360_update(self._client, target, _Pad(*values)) != VIGEM_ERROR_NONE:
+            if (
+                self._dll.vigem_target_x360_update(self._client, target, _Pad(*values))
+                != VIGEM_ERROR_NONE
+            ):
                 raise RuntimeError("虚拟手柄状态更新失败。")
 
     def _notify(self, index: int, large: int, small: int) -> None:

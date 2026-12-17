@@ -80,9 +80,7 @@ class EchoCanceller:
                 for tap in range(self.filter_length):
                     weights[tap] += norm * error * history[tap]
 
-                out[index * near_channels + channel] = max(
-                    -32768, min(32767, int(error))
-                )
+                out[index * near_channels + channel] = max(-32768, min(32767, int(error)))
 
         for index in range(frames * near_channels):
             if index % near_channels >= channels:

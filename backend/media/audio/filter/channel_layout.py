@@ -20,15 +20,11 @@ class ChannelLayout(str, enum.Enum):
 
     @property
     def channels(self) -> int:
-        return {ChannelLayout.MONO: 1, ChannelLayout.STEREO: 2, ChannelLayout.SURROUND_5_1: 6}[
-            self
-        ]
+        return {ChannelLayout.MONO: 1, ChannelLayout.STEREO: 2, ChannelLayout.SURROUND_5_1: 6}[self]
 
     @classmethod
     def from_channels(cls, channels: int) -> "ChannelLayout":
-        return {1: cls.MONO, 2: cls.STEREO, 6: cls.SURROUND_5_1}.get(
-            channels, cls.STEREO
-        )
+        return {1: cls.MONO, 2: cls.STEREO, 6: cls.SURROUND_5_1}.get(channels, cls.STEREO)
 
 
 def _read_s16(data: bytes) -> array.array:

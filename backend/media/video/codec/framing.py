@@ -33,7 +33,8 @@ class HevcSplitter:
 
 class VideoFramer:
     def __init__(self, codec):
-        from .base import AnnexBParser, AccessUnitSplitter
+        from .base import AccessUnitSplitter, AnnexBParser
+
         self.codec = codec
         self.buffer = bytearray()
         self.header = False
@@ -45,7 +46,7 @@ class VideoFramer:
             output = []
             for nal in self.parser.push(chunk):
                 output.extend(self.splitter.push(nal))
-                current = (self.splitter.current if self.codec == "hevc" else self.splitter._current)
+                current = self.splitter.current if self.codec == "hevc" else self.splitter._current
                 if len(current) > MAX_UNIT:
                     raise ValueError("Access unit too large")
             if len(self.parser._buf) > MAX_UNIT:
@@ -68,8 +69,8 @@ class VideoFramer:
                 raise ValueError("Invalid IVF frame size")
             if len(self.buffer) < size + 12:
                 break
-            output.append(bytes(self.buffer[12:12 + size]))
-            del self.buffer[:12 + size]
+            output.append(bytes(self.buffer[12 : 12 + size]))
+            del self.buffer[: 12 + size]
         return output
 
     def flush(self):
@@ -110,7 +111,7 @@ def sized_av1_obus(data):
             raise ValueError("Invalid OBU length")
         if size > MAX_UNIT or offset + size > len(data):
             raise ValueError("Truncated OBU payload")
-        yield (header >> 3) & 15, data[offset:offset + size], data[start:offset + size]
+        yield (header >> 3) & 15, data[offset : offset + size], data[start : offset + size]
         offset += size
 
 

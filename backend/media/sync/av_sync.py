@@ -30,10 +30,7 @@ class SyncStats:
 
     def summary(self) -> str:
         average_wait = self.waited_ms_total / self.presented if self.presented else 0.0
-        return (
-            f"送显={self.presented} 迟到丢弃={self.dropped_late} "
-            f"平均等待={average_wait:.1f}ms"
-        )
+        return f"送显={self.presented} 迟到丢弃={self.dropped_late} 平均等待={average_wait:.1f}ms"
 
 
 class AVSynchronizer:

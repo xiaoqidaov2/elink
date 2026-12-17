@@ -188,7 +188,9 @@ class Card(QFrame):
 class StatusPill(QLabel):
     """小圆角状态胶囊：``set("运行中", "ok")``。"""
 
-    def __init__(self, text: str = "空闲", tone: str = "idle", parent: QWidget | None = None) -> None:
+    def __init__(
+        self, text: str = "空闲", tone: str = "idle", parent: QWidget | None = None
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("pill")
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -396,7 +398,9 @@ class MetricStrip(QFrame):
 class MetricsGrid(QWidget):
     """2 列指标网格。"""
 
-    def __init__(self, rows: list[tuple[str, str]], columns: int = 2, parent: QWidget | None = None) -> None:
+    def __init__(
+        self, rows: list[tuple[str, str]], columns: int = 2, parent: QWidget | None = None
+    ) -> None:
         super().__init__(parent)
         grid = QGridLayout(self)
         grid.setContentsMargins(0, 0, 0, 0)
@@ -447,7 +451,9 @@ class ClickableCard(QFrame):
         self.style().polish(self)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(
+            event.position().toPoint()
+        ):
             self.clicked.emit()
         super().mouseReleaseEvent(event)
 
@@ -670,7 +676,9 @@ class HeroArt(QWidget):
         gradient.setColorAt(1.0, QColor("#D9E9FF"))
         painter.fillRect(rect, gradient)
 
-        glow = QRadialGradient(QPointF(rect.width() * 0.08, rect.height() * 0.12), rect.width() * 0.45)
+        glow = QRadialGradient(
+            QPointF(rect.width() * 0.08, rect.height() * 0.12), rect.width() * 0.45
+        )
         glow.setColorAt(0.0, QColor(255, 255, 255, 190))
         glow.setColorAt(1.0, QColor(255, 255, 255, 0))
         painter.fillRect(rect, glow)
@@ -734,13 +742,23 @@ class HeroArt(QWidget):
         painter.setBrush(QColor(255, 255, 255, 16))
         for index in range(4):
             painter.drawRoundedRect(
-                QRectF(screen.left() + 14, top + 22 + index * 13, screen.width() * (0.66 - index * 0.07), 6),
+                QRectF(
+                    screen.left() + 14,
+                    top + 22 + index * 13,
+                    screen.width() * (0.66 - index * 0.07),
+                    6,
+                ),
                 3,
                 3,
             )
         painter.setBrush(QColor(34, 195, 232, 70))
         painter.drawRoundedRect(
-            QRectF(screen.left() + screen.width() * 0.58, top + 26, screen.width() * 0.3, screen.height() * 0.42),
+            QRectF(
+                screen.left() + screen.width() * 0.58,
+                top + 26,
+                screen.width() * 0.3,
+                screen.height() * 0.42,
+            ),
             8,
             8,
         )
@@ -756,7 +774,9 @@ class HeroArt(QWidget):
 
 
 class EmptyState(QWidget):
-    def __init__(self, icon_name: str, title_text: str, subtitle: str = "", parent: QWidget | None = None) -> None:
+    def __init__(
+        self, icon_name: str, title_text: str, subtitle: str = "", parent: QWidget | None = None
+    ) -> None:
         super().__init__(parent)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 28, 0, 28)
@@ -820,6 +840,3 @@ class NoticeBar(QFrame):
         clipboard = QApplication.clipboard()
         if clipboard is not None:
             clipboard.setText(self._message)
-
-
-

@@ -88,7 +88,8 @@ def candidate_addresses(
     active = {
         interface["index"]
         for interface in interfaces
-        if interface["up"] and not interface["loopback"]
+        if interface["up"]
+        and not interface["loopback"]
         and any(_valid_ipv4(entry["ip"]) for entry in interface["addresses"])
     }
     local = {
@@ -106,24 +107,26 @@ def candidate_addresses(
             candidates.add((row["ip"], row["interface_index"]))
     return [
         {"ip": address, "interface_index": index}
-        for address, index in sorted(candidates, key=lambda item: (item[1], ipaddress.ip_address(item[0])))
+        for address, index in sorted(
+            candidates, key=lambda item: (item[1], ipaddress.ip_address(item[0]))
+        )
         if _valid_ipv4(address) and address not in local
     ]
 
 
 def _linux_neighbors(interfaces: list[dict]) -> list[dict]:
-    active = {iface['index'] for iface in interfaces if iface['up'] and not iface['loopback']}
-    excluded = {entry.get('broadcast') for iface in interfaces for entry in iface['addresses']}
+    active = {iface["index"] for iface in interfaces if iface["up"] and not iface["loopback"]}
+    excluded = {entry.get("broadcast") for iface in interfaces for entry in iface["addresses"]}
     indices = {}
     neighbors = []
     try:
-        with open('/proc/net/arp', encoding='ascii', errors='replace') as rows:
+        with open("/proc/net/arp", encoding="ascii", errors="replace") as rows:
             for row in rows:
                 fields = row.split()
                 if len(fields) != 6:
                     continue
                 ip, _, flags, mac, _, device = fields
-                if not _valid_ipv4(ip) or ip in excluded or mac == '00:00:00:00:00:00':
+                if not _valid_ipv4(ip) or ip in excluded or mac == "00:00:00:00:00:00":
                     continue
                 try:
                     if not int(flags, 0) & 0x02:  # ATF_COM: resolved hardware address
@@ -133,14 +136,14 @@ def _linux_neighbors(interfaces: list[dict]) -> list[dict]:
                 except (ValueError, OSError):
                     continue
                 if indices[device] in active:
-                    neighbors.append({'ip': ip, 'interface_index': indices[device], 'state': 2})
+                    neighbors.append({"ip": ip, "interface_index": indices[device], "state": 2})
     except OSError:
         return []
     return neighbors
 
 
 def network_candidates(interfaces: list[dict]) -> list[dict]:
-    if sys.platform == 'linux':
+    if sys.platform == "linux":
         return candidate_addresses(interfaces, _linux_neighbors(interfaces), [])
     if os.name != "nt":
         return []
@@ -169,9 +172,7 @@ def _read_table(api, name, table_type, row_type, convert) -> list[dict]:
         return []
     try:
         table = ctypes.cast(table_pointer, ctypes.POINTER(table_type)).contents
-        rows = ctypes.cast(
-            table_pointer.value + table_type.rows.offset, ctypes.POINTER(row_type)
-        )
+        rows = ctypes.cast(table_pointer.value + table_type.rows.offset, ctypes.POINTER(row_type))
         return [convert(rows[index]) for index in range(table.count)]
     finally:
         api.FreeMibTable(table_pointer)
@@ -203,7 +204,9 @@ def _valid_ipv4(value: str) -> bool:
     try:
         address = ipaddress.ip_address(value)
         return address.version == 4 and not (
-            address.is_unspecified or address.is_loopback or address.is_multicast
+            address.is_unspecified
+            or address.is_loopback
+            or address.is_multicast
             or address == ipaddress.IPv4Address("255.255.255.255")
         )
     except ValueError:

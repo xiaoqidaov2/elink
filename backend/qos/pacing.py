@@ -1,10 +1,10 @@
 """Bounded RTP pacing; feedback and audio bypass video debt."""
 
 import asyncio
-import struct
-import time
 import socket
+import struct
 import threading
+import time
 
 
 def wait_until(deadline):
@@ -44,21 +44,21 @@ class CaptureActivity:
         self._readback_samples = []
 
     def _readback_budget(self, now, source):
-        if not hasattr(source, 'arrived') or (source.gpu and not source.failed.is_set()):
+        if not hasattr(source, "arrived") or (source.gpu and not source.failed.is_set()):
             self._readback_start = None
             self._readback_rate = 30
             self._readback_samples.clear()
             return None
         if self._readback_start is None:
             self._readback_start = now
-        cost = source.timings.get('wgc_readback_ms')
+        cost = source.timings.get("wgc_readback_ms")
         if cost is not None:
             self._readback_samples.append(cost)
         if now - self._readback_start >= 3:
             samples, self._readback_samples = self._readback_samples, []
             self._readback_start = now
             if len(samples) >= 30:
-                p95 = sorted(samples)[int(.95 * (len(samples) - 1))]
+                p95 = sorted(samples)[int(0.95 * (len(samples) - 1))]
                 # Keep readback below one fifth of the period, leaving room for
                 # color conversion, encoding, and control messages on slow hosts.
                 target = max(15, int(200 / max(1, p95)))
@@ -72,9 +72,9 @@ class CaptureActivity:
     def demand(self, budget, now, *, changes, notified):
         if changes is not False:
             self.last_change = now
-        if now - self.last_change < .35:
+        if now - self.last_change < 0.35:
             rate = budget
-        elif now - self.last_input < .5:
+        elif now - self.last_input < 0.5:
             rate = 60
         elif now - self.last_change < 2 or not notified:
             rate = 24
@@ -84,19 +84,21 @@ class CaptureActivity:
         return self.fps
 
     def wait(self, clock, source):
-        notify = getattr(source, 'arrived', None)
-        changes = not getattr(source, 'reused', False)
+        notify = getattr(source, "arrived", None)
+        changes = not getattr(source, "reused", False)
         budget = 1 / clock.period
         limit = self._readback_budget(time.perf_counter(), source)
         if limit is not None:
             budget = min(budget, limit)
-        rate = self.demand(budget, time.perf_counter(), changes=changes, notified=notify is not None)
+        rate = self.demand(
+            budget, time.perf_counter(), changes=changes, notified=notify is not None
+        )
         if rate < budget:
             event = notify if notify is not None else self.event
             if not self.event.is_set():
                 event.wait(1 / rate)
             clock.deadline = None
-        if not changes and time.perf_counter() - self.last_input > .5 and notify is not None:
+        if not changes and time.perf_counter() - self.last_input > 0.5 and notify is not None:
             self.fps = min(rate, 5)
         self.event.clear()
         period = clock.period
@@ -125,16 +127,18 @@ class RtpPacer:
 
     def update(self, bitrate, fps):
         self.rate = max(1, bitrate) * 1.08
-        self.credit = max(.008, min(2 / fps, .032))
+        self.credit = max(0.008, min(2 / fps, 0.032))
         # Group sub-millisecond deadlines inside the existing peak credit.
-        self.quantum = min(.0008, 3 * 1200 * 8 / self.rate) if bitrate >= 10000000 else 0
+        self.quantum = min(0.0008, 3 * 1200 * 8 / self.rate) if bitrate >= 10000000 else 0
 
     async def send(self, data, send, retransmit=False):
-        async with (self.retransmit_lock if retransmit else self.lock):
+        async with self.retransmit_lock if retransmit else self.lock:
             now = time.perf_counter()
             marker = bool(data[1] & 0x80)
             self.due = max(self.due, now - self.credit) + len(data) * 8 / self.rate
-            self.peak_due = max(self.peak_due, now - .004 + self.quantum) + len(data) * 8 / (self.rate * 1.25)
+            self.peak_due = max(self.peak_due, now - 0.004 + self.quantum) + len(data) * 8 / (
+                self.rate * 1.25
+            )
             due = max(self.due, self.peak_due)
             # Always settle the whole frame's debt. Never shift subsequent deadlines
             # by the scheduler's overshoot or batch across a retransmission.
@@ -147,7 +151,7 @@ class RtpPacer:
             await send(data)
             if retransmit:
                 if self.metrics:
-                    self.metrics.record(counts={'rtx_packets': 1, 'rtx_bytes': len(data)})
+                    self.metrics.record(counts={"rtx_packets": 1, "rtx_bytes": len(data)})
             else:
                 self._packets += 1
                 self._bytes += len(data)
@@ -157,15 +161,23 @@ class RtpPacer:
                 self._peak_wait = max(self._peak_wait, blocked)
                 if marker:
                     if self.metrics:
-                        stamp = struct.unpack_from('!I', data, 4)[0]
+                        stamp = struct.unpack_from("!I", data, 4)[0]
                         if self._origin is None:
                             self._origin = stamp
-                        self.metrics.record('sent', (stamp - self._origin) & 0xffffffff,
-                                            counts={'rtp_packets': self._packets, 'rtp_bytes': self._bytes,
-                                                    'pacer_sleeps': self._sleeps},
-                                            packets_per_frame=self._packets, pace_budget_ms=self._budget * 1000,
-                                            pace_late_ms=self._late * 1000, send_blocked_ms=blocked * 1000,
-                                            send_ms=self._frame_wait * 1000)
+                        self.metrics.record(
+                            "sent",
+                            (stamp - self._origin) & 0xFFFFFFFF,
+                            counts={
+                                "rtp_packets": self._packets,
+                                "rtp_bytes": self._bytes,
+                                "pacer_sleeps": self._sleeps,
+                            },
+                            packets_per_frame=self._packets,
+                            pace_budget_ms=self._budget * 1000,
+                            pace_late_ms=self._late * 1000,
+                            send_blocked_ms=blocked * 1000,
+                            send_ms=self._frame_wait * 1000,
+                        )
                     self._packets = self._bytes = self._sleeps = 0
                     self._budget = self._late = 0.0
                     self._frame_wait = 0.0
@@ -194,9 +206,13 @@ def mark_rtc_sockets(pc):
 
 def install_rtp_pacer(pc, bitrate, fps, metrics=None):
     from aiortc.rtp import is_rtcp
+
     audio = {t.sender._ssrc for t in pc.getTransceivers() if t.kind == "audio"}
-    retransmit = {t.sender._rtx_ssrc for t in pc.getTransceivers()
-                  if t.kind == "video" and hasattr(t.sender, "_rtx_ssrc")}
+    retransmit = {
+        t.sender._rtx_ssrc
+        for t in pc.getTransceivers()
+        if t.kind == "video" and hasattr(t.sender, "_rtx_ssrc")
+    }
     for transport in {t.sender.transport for t in pc.getTransceivers()}:
         existing = getattr(transport, "_elink_pacer", None)
         if existing is not None:

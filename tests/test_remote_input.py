@@ -17,23 +17,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-from PySide6.QtGui import QKeyEvent, QMouseEvent, QWheelEvent
+from PySide6.QtGui import QMouseEvent, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from backend.control_channel.base import ChannelState
 from backend.control_channel.datachannel import RtcControlChannel
 from backend.control_channel.protocol import ControlCommand, EventType, InputEvent
+from backend.input_capture.mouse import (
+    MouseSensitivity,
+    mouse_mode,
+    relative_mouse,
+    sensitivity_value,
+)
 from backend.input_capture.windows.raw_mouse import RawMouseInput, _RawInput
 from backend.input_injection.session import InputSession
-from backend.input_capture.mouse import MouseSensitivity, mouse_mode, relative_mouse, sensitivity_value
+from backend.media.frame import Frame
 from backend.media.video.cursor.capture import CursorState
 from backend.media.video.cursor.overlay import CursorOverlay
-from backend.media.frame import Frame
 from frontend.desktop.diagnostics import _synthetic_frame
 from frontend.desktop.service import HostSettings, SessionService, ViewerSettings
 from frontend.desktop.theme import apply_theme
-from frontend.desktop.ui.stream_window import PictureDialog, StreamWindow, TITLE_HEIGHT
+from frontend.desktop.ui.stream_window import TITLE_HEIGHT, PictureDialog, StreamWindow
 
 APP = QApplication.instance() or QApplication([])
 apply_theme(APP)
@@ -44,114 +49,140 @@ def focus(epoch=1, active=True):
 
 
 def key(epoch=1, pressed=True):
-    return InputEvent(EventType.KEY, key_code=65, scan_code=30, pressed=pressed,
-                      extra={"epoch": epoch})
+    return InputEvent(
+        EventType.KEY, key_code=65, scan_code=30, pressed=pressed, extra={"epoch": epoch}
+    )
 
 
 class InputSessionTests(unittest.TestCase):
     def test_timeout_recovery_measures_first_success_once(self):
         host = InputSession(lambda e: e.x > 0)
-        with patch('backend.input_injection.session.time.monotonic', return_value=10) as clock:
+        with patch("backend.input_injection.session.time.monotonic", return_value=10) as clock:
             host.receive(focus())
             clock.return_value = 13
             host.watchdog()
             clock.return_value = 13.125
-            request = ControlCommand('input_focus', dict(active=True, epoch=2, recover=True))
+            request = ControlCommand("input_focus", dict(active=True, epoch=2, recover=True))
             host.receive(request)
             clock.return_value = 13.15
             host.receive(request)
             for i in range(3):
-                clock.return_value = 13.15 + i * .025
+                clock.return_value = 13.15 + i * 0.025
                 host.receive(InputEvent(EventType.MOUSE_MOVE, x=i, extra=dict(epoch=2)))
-            self.assertEqual(host.progress()['recovery'], dict(epoch=2, resume_ms=125, first_move_ms=50))
+            self.assertEqual(
+                host.progress()["recovery"], dict(epoch=2, resume_ms=125, first_move_ms=50)
+            )
             host.receive(focus(3, False))
-            self.assertNotIn('recovery', host.progress())
+            self.assertNotIn("recovery", host.progress())
 
     def test_progress_tracks_success_age_and_repeated_recovery(self):
         notices = []
         session = InputSession(lambda e: e.x != 2, notify=notices.append)
-        command = ControlCommand('input_focus', dict(active=True, recover=True, epoch=3))
-        with patch('backend.input_injection.session.time.monotonic', return_value=10) as clock:
+        command = ControlCommand("input_focus", dict(active=True, recover=True, epoch=3))
+        with patch("backend.input_injection.session.time.monotonic", return_value=10) as clock:
             session.receive(command)
             for i in (1, 2):
-                session.receive(InputEvent(EventType.MOUSE_MOVE, x=i, extra=dict(epoch=3, motion_seq=i)))
+                session.receive(
+                    InputEvent(EventType.MOUSE_MOVE, x=i, extra=dict(epoch=3, motion_seq=i))
+                )
             clock.return_value = 11
             session.receive(command)
-            self.assertEqual(session.progress(), dict(epoch=3, active=True, beats=2, received=2,
-                             applied=1, rejected=1, seq=1, heartbeat_age=0, move_age=1))
-            self.assertEqual([m.name for m in notices], ['input_ready', 'input_ready'])
+            self.assertEqual(
+                session.progress(),
+                dict(
+                    epoch=3,
+                    active=True,
+                    beats=2,
+                    received=2,
+                    applied=1,
+                    rejected=1,
+                    seq=1,
+                    heartbeat_age=0,
+                    move_age=1,
+                ),
+            )
+            self.assertEqual([m.name for m in notices], ["input_ready", "input_ready"])
             session.release()
             self.assertFalse(session.receive(command))
             self.assertEqual(len(notices), 2)
 
     def test_unordered_recovery_copy_does_not_restore_released_epoch(self):
-        from backend.control_channel.protocol import decode_json, FrameDecoder
+        from backend.control_channel.protocol import FrameDecoder, decode_json
+
         loop = Mock()
         loop.call_soon_threadsafe.side_effect = lambda callback: callback()
         channel = RtcControlChannel(loop, self.fail)
         channel.state = ChannelState.OPEN
-        for name in ('control', 'motion'):
-            channel.channels[name] = Mock(readyState='open', bufferedAmount=0)
+        for name in ("control", "motion"):
+            channel.channels[name] = Mock(readyState="open", bufferedAmount=0)
         channel.send_command(focus(1))
-        channel.send_command(ControlCommand('input_focus', dict(active=True, recover=True, epoch=2)))
-        channel.send_command(ControlCommand('input_focus', dict(active=True, recover=True, retry=True, epoch=2)))
-        channel.send_command(ControlCommand('input_ready', dict(epoch=2)))
-        channel.send_command(ControlCommand('input_focus', dict(active=False, epoch=3)))
-        self.assertEqual(channel.snapshot()['tx'], {'control': 5, 'motion': 1})
-        copies = [decode_json(FrameDecoder().push(c.args[0])[0][1])
-                  for c in channel.channels['motion'].send.call_args_list]
-        self.assertEqual([c.name for c in copies], ['input_focus'])
+        channel.send_command(
+            ControlCommand("input_focus", dict(active=True, recover=True, epoch=2))
+        )
+        channel.send_command(
+            ControlCommand("input_focus", dict(active=True, recover=True, retry=True, epoch=2))
+        )
+        channel.send_command(ControlCommand("input_ready", dict(epoch=2)))
+        channel.send_command(ControlCommand("input_focus", dict(active=False, epoch=3)))
+        self.assertEqual(channel.snapshot()["tx"], {"control": 5, "motion": 1})
+        copies = [
+            decode_json(FrameDecoder().push(c.args[0])[0][1])
+            for c in channel.channels["motion"].send.call_args_list
+        ]
+        self.assertEqual([c.name for c in copies], ["input_focus"])
         session = InputSession(lambda _: True)
         self.assertTrue(session.receive(copies[0]))
-        session.receive(ControlCommand('input_focus', dict(active=False, epoch=3)))
+        session.receive(ControlCommand("input_focus", dict(active=False, epoch=3)))
         self.assertFalse(session.receive(copies[0]))
         self.assertFalse(session.active)
 
     def test_pending_moves_keep_newest_without_crossing_control(self):
-        from backend.control_channel.protocol import decode_json, FrameDecoder
+        from backend.control_channel.protocol import FrameDecoder, decode_json
+
         callbacks, sent = [], []
         loop = Mock()
         loop.call_soon_threadsafe.side_effect = callbacks.append
         channel = RtcControlChannel(loop, self.fail)
         channel.state = ChannelState.OPEN
-        for name in ('control', 'motion'):
-            channel.channels[name] = Mock(readyState='open', bufferedAmount=0, send=sent.append)
+        for name in ("control", "motion"):
+            channel.channels[name] = Mock(readyState="open", bufferedAmount=0, send=sent.append)
         for i in range(1000):
             if i == 500:
                 channel.send_command(focus(1))
-            channel.send_event(InputEvent(EventType.MOUSE_MOVE, x=i,
-                                          extra=dict(epoch=1, coordinates='normalized')))
+            channel.send_event(
+                InputEvent(EventType.MOUSE_MOVE, x=i, extra=dict(epoch=1, coordinates="normalized"))
+            )
         self.assertEqual(len(callbacks), 3)
         for callback in callbacks:
             callback()
         decoded = [decode_json(FrameDecoder().push(data)[0][1]) for data in sent]
-        self.assertEqual([decoded[0].x, decoded[1].name, decoded[2].x], [499, 'input_focus', 999])
-        self.assertEqual(channel.snapshot()['merged'], 998)
-        self.assertEqual(channel.snapshot()['submitted'], 2)
-        self.assertEqual(channel.snapshot()['tx'], {'control': 1, 'motion': 2})
-        channel.channels['motion'].bufferedAmount = 300000
+        self.assertEqual([decoded[0].x, decoded[1].name, decoded[2].x], [499, "input_focus", 999])
+        self.assertEqual(channel.snapshot()["merged"], 998)
+        self.assertEqual(channel.snapshot()["submitted"], 2)
+        self.assertEqual(channel.snapshot()["tx"], {"control": 1, "motion": 2})
+        channel.channels["motion"].bufferedAmount = 300000
         channel.send_event(InputEvent(EventType.MOUSE_MOVE, extra=dict(epoch=1)))
         callbacks[-1]()
-        self.assertEqual(channel.snapshot()['dropped'], 1)
+        self.assertEqual(channel.snapshot()["dropped"], 1)
 
     def test_timeout_notification_is_throttled_and_release_is_final(self):
         notices = []
         session = InputSession(lambda _: True, notify=notices.append)
-        with patch('backend.input_injection.session.time.monotonic') as clock:
+        with patch("backend.input_injection.session.time.monotonic") as clock:
             clock.return_value = 10
             session.receive(focus())
             clock.return_value = 11.9
             session.watchdog()
             self.assertTrue(session.active)
             clock.return_value = 12.15
-            with self.assertLogs('elink', level='INFO') as logs:
+            with self.assertLogs("elink", level="INFO") as logs:
                 session.watchdog()
-            self.assertIn('epoch=1', str(logs.output))
+            self.assertIn("epoch=1", str(logs.output))
             self.assertFalse(session.receive(focus()))
             self.assertEqual(len(notices), 1)
             clock.return_value = 13
             self.assertFalse(session.receive(focus()))
-            self.assertEqual([n.name for n in notices], ['input_expired'] * 2)
+            self.assertEqual([n.name for n in notices], ["input_expired"] * 2)
             session.release()
             clock.return_value = 14
             self.assertFalse(session.receive(focus()))
@@ -159,9 +190,12 @@ class InputSessionTests(unittest.TestCase):
 
     def test_gamepad_state_rejects_duplicates_and_reordered_packets_per_device(self):
         from backend.control_channel.udp_motion import GamepadOrder
+
         sender, receiver = GamepadOrder(), GamepadOrder()
-        first, last = [sender.prepare(InputEvent(EventType.GAMEPAD, extra={"index": 0, "values": [n]}))
-                       for n in (1, 2)]
+        first, last = [
+            sender.prepare(InputEvent(EventType.GAMEPAD, extra={"index": 0, "values": [n]}))
+            for n in (1, 2)
+        ]
         self.assertTrue(receiver.accept(last))
         self.assertFalse(receiver.accept(first))
         self.assertFalse(receiver.accept(last))
@@ -170,13 +204,19 @@ class InputSessionTests(unittest.TestCase):
 
     def test_unreliable_motion_recovers_relative_loss_and_ignores_reordering(self):
         from backend.control_channel.udp_motion import MotionSender
+
         sender = MotionSender()
         events = []
         session = InputSession(lambda event: events.append(event) or True)
         session.receive(focus())
-        moves = [sender.prepare(InputEvent(EventType.MOUSE_MOVE, x=5, y=2,
-                                           extra={"epoch": 1, "coordinates": "relative"}))
-                 for _ in range(3)]
+        moves = [
+            sender.prepare(
+                InputEvent(
+                    EventType.MOUSE_MOVE, x=5, y=2, extra={"epoch": 1, "coordinates": "relative"}
+                )
+            )
+            for _ in range(3)
+        ]
         self.assertTrue(session.receive(moves[1]))
         self.assertEqual((events[-1].x, events[-1].y), (10, 4))
         self.assertFalse(session.receive(moves[0]))
@@ -188,9 +228,11 @@ class InputSessionTests(unittest.TestCase):
 
     def test_udp_motion_requires_the_negotiated_token(self):
         from backend.control_channel.udp_motion import UdpMotionChannel
+
         events = []
-        server = UdpMotionChannel("127.0.0.1", 0, "session-token", events.append,
-                                 server=True, peer="127.0.0.1")
+        server = UdpMotionChannel(
+            "127.0.0.1", 0, "session-token", events.append, server=True, peer="127.0.0.1"
+        )
         server.open()
         port = server.socket.getsockname()[1]
         client = UdpMotionChannel("127.0.0.1", port, "session-token", lambda _: None)
@@ -200,12 +242,12 @@ class InputSessionTests(unittest.TestCase):
         try:
             event = InputEvent(EventType.MOUSE_MOVE, x=5, y=9)
             impostor.send_event(event)
-            time.sleep(.03)
+            time.sleep(0.03)
             self.assertFalse(events)
             client.send_event(event)
             deadline = time.monotonic() + 1
             while not events and time.monotonic() < deadline:
-                time.sleep(.01)
+                time.sleep(0.01)
             self.assertEqual((events[0].x, events[0].y), (5, 9))
         finally:
             client.close()
@@ -231,8 +273,14 @@ class InputSessionTests(unittest.TestCase):
         self.session.receive(focus())
         self.session.receive(key())
         for button in (1, 2, 3):
-            self.session.receive(InputEvent(EventType.MOUSE_BUTTON, button=button, pressed=True,
-                                           extra={"epoch": 1, "positioned": True}))
+            self.session.receive(
+                InputEvent(
+                    EventType.MOUSE_BUTTON,
+                    button=button,
+                    pressed=True,
+                    extra={"epoch": 1, "positioned": True},
+                )
+            )
         self.session.release()
         ups = self.events[4:]
         self.assertEqual(len(ups), 4)
@@ -253,7 +301,9 @@ class InputSessionTests(unittest.TestCase):
     def test_invalid_events_are_rejected_before_injection(self):
         self.session.receive(focus())
         for event in (
-            InputEvent(EventType.MOUSE_MOVE, x=65536, extra={"epoch": 1, "coordinates": "normalized"}),
+            InputEvent(
+                EventType.MOUSE_MOVE, x=65536, extra={"epoch": 1, "coordinates": "normalized"}
+            ),
             InputEvent(EventType.MOUSE_MOVE, x=True, extra={"epoch": 1}),
             InputEvent(EventType.MOUSE_BUTTON, button=4, pressed=True, extra={"epoch": 1}),
             InputEvent(EventType.MOUSE_WHEEL, delta=12001, extra={"epoch": 1}),
@@ -265,12 +315,16 @@ class InputSessionTests(unittest.TestCase):
     def test_failed_release_is_retried_without_losing_other_held_keys(self):
         self.session.receive(focus())
         self.session.receive(key())
-        self.session.receive(InputEvent(EventType.MOUSE_BUTTON, button=1, pressed=True, extra={"epoch": 1}))
+        self.session.receive(
+            InputEvent(EventType.MOUSE_BUTTON, button=1, pressed=True, extra={"epoch": 1})
+        )
         original = self.session._inject
+
         def inject(event):
             if event.event_type == EventType.KEY:
                 raise OSError("denied")
             return original(event)
+
         self.session._inject = inject
         with self.assertRaises(OSError):
             self.session.release()
@@ -287,8 +341,10 @@ class WindowInputTests(unittest.TestCase):
         self.window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
         self.preview = self.window.preview
         self.events, self.focuses = [], []
-        self.preview.bind_input(lambda event: self.events.append(event) or True,
-                                lambda active: self.focuses.append(active) or True)
+        self.preview.bind_input(
+            lambda event: self.events.append(event) or True,
+            lambda active: self.focuses.append(active) or True,
+        )
         self.window.apply_settings(ViewerSettings(control_enabled=True))
         self.window.set_session_active(True)
         self.window.set_input_available(True)
@@ -309,32 +365,52 @@ class WindowInputTests(unittest.TestCase):
             APP.processEvents()
             rect = self.preview._target_rect()
             self.assertEqual(self.preview.normalized_position(QPointF(rect.topLeft())), (0, 0))
-            self.assertEqual(self.preview.normalized_position(QPointF(rect.bottomRight())), (65535, 65535))
-            center = self.preview.normalized_position(QPointF(rect.x() + (rect.width() - 1) / 2,
-                                                             rect.y() + (rect.height() - 1) / 2))
+            self.assertEqual(
+                self.preview.normalized_position(QPointF(rect.bottomRight())), (65535, 65535)
+            )
+            center = self.preview.normalized_position(
+                QPointF(rect.x() + (rect.width() - 1) / 2, rect.y() + (rect.height() - 1) / 2)
+            )
             self.assertEqual(center, (32768, 32768))
             self.assertEqual(self.preview.y(), TITLE_HEIGHT)
             self.assertFalse(self.preview.video_contains(QPointF(-1, -1)))
-            self.assertFalse(self.preview.video_contains(QPointF(rect.x() + rect.width(), rect.y())))
+            self.assertFalse(
+                self.preview.video_contains(QPointF(rect.x() + rect.width(), rect.y()))
+            )
 
     def test_first_click_moves_before_down_and_up_and_keyboard_is_single(self):
         point = self.preview._target_rect().center()
         QTest.mouseClick(self.preview, Qt.MouseButton.LeftButton, pos=point)
-        self.assertEqual([event.event_type for event in self.events], [
-            EventType.MOUSE_MOVE, EventType.MOUSE_BUTTON, EventType.MOUSE_MOVE, EventType.MOUSE_BUTTON])
-        self.assertEqual([event.pressed for event in self.events if event.event_type == EventType.MOUSE_BUTTON],
-                         [True, False])
+        self.assertEqual(
+            [event.event_type for event in self.events],
+            [
+                EventType.MOUSE_MOVE,
+                EventType.MOUSE_BUTTON,
+                EventType.MOUSE_MOVE,
+                EventType.MOUSE_BUTTON,
+            ],
+        )
+        self.assertEqual(
+            [event.pressed for event in self.events if event.event_type == EventType.MOUSE_BUTTON],
+            [True, False],
+        )
         self.assertTrue(self.events[1].extra["positioned"])
         self.events.clear()
         QTest.keyClick(self.preview, Qt.Key.Key_A)
-        self.assertEqual([(event.key_code, event.pressed) for event in self.events], [(65, True), (65, False)])
+        self.assertEqual(
+            [(event.key_code, event.pressed) for event in self.events], [(65, True), (65, False)]
+        )
         self.events.clear()
         QTest.keyClick(self.preview, Qt.Key.Key_Tab)
-        self.assertEqual([(event.key_code, event.pressed) for event in self.events], [(9, True), (9, False)])
+        self.assertEqual(
+            [(event.key_code, event.pressed) for event in self.events], [(9, True), (9, False)]
+        )
 
     def test_watch_and_empty_picture_do_not_capture(self):
         self.window.apply_settings(ViewerSettings(control_enabled=False))
-        QTest.mouseClick(self.preview, Qt.MouseButton.LeftButton, pos=self.preview._target_rect().center())
+        QTest.mouseClick(
+            self.preview, Qt.MouseButton.LeftButton, pos=self.preview._target_rect().center()
+        )
         self.assertFalse(self.preview.captured)
         self.assertFalse(self.events)
         self.window.apply_settings(ViewerSettings(control_enabled=True))
@@ -345,8 +421,14 @@ class WindowInputTests(unittest.TestCase):
         rect = self.preview._target_rect()
         QTest.mousePress(self.preview, Qt.MouseButton.LeftButton, pos=rect.center())
         point = QPointF(rect.x() - 2, rect.center().y())
-        move = QMouseEvent(QEvent.Type.MouseMove, point, point, Qt.MouseButton.NoButton,
-                           Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        move = QMouseEvent(
+            QEvent.Type.MouseMove,
+            point,
+            point,
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
         APP.sendEvent(self.preview, move)
         self.assertFalse(self.preview.captured)
         self.assertEqual(self.events[-1].event_type, EventType.MOUSE_MOVE)
@@ -361,11 +443,22 @@ class WindowInputTests(unittest.TestCase):
 
     def test_black_bar_reentry_resumes_once_but_manual_release_does_not(self):
         view = self.preview
-        view.set_frame(Frame(data=bytes(1920*1080*4), width=1920, height=1080))
+        view.set_frame(Frame(data=bytes(1920 * 1080 * 4), width=1920, height=1080))
+
         def move(point):
             pos = QPointF(point)
-            APP.sendEvent(view, QMouseEvent(QEvent.Type.MouseMove, pos, pos, Qt.MouseButton.NoButton,
-                                             Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+            APP.sendEvent(
+                view,
+                QMouseEvent(
+                    QEvent.Type.MouseMove,
+                    pos,
+                    pos,
+                    Qt.MouseButton.NoButton,
+                    Qt.MouseButton.NoButton,
+                    Qt.KeyboardModifier.NoModifier,
+                ),
+            )
+
         for height in (1040, 1080):
             self.window.resize(1920, height)
             APP.processEvents()
@@ -379,7 +472,7 @@ class WindowInputTests(unittest.TestCase):
             self.events.clear()
             QTest.mouseClick(view, Qt.MouseButton.LeftButton, pos=bar)
             self.assertFalse(self.events)
-            with patch.object(QApplication, 'widgetAt', return_value=view):
+            with patch.object(QApplication, "widgetAt", return_value=view):
                 move(rect.center())
                 self.assertTrue(view.captured)
                 self.assertEqual(len(self.events), 1)
@@ -411,16 +504,28 @@ class WindowInputTests(unittest.TestCase):
     def test_wheel_targets_current_position_and_relative_button_does_not_warp(self):
         self.assertTrue(self.preview.capture_input())
         point = QPointF(self.preview._target_rect().center())
-        wheel = QWheelEvent(point, point, QPoint(), QPoint(0, 120), Qt.MouseButton.NoButton,
-                            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+        wheel = QWheelEvent(
+            point,
+            point,
+            QPoint(),
+            QPoint(0, 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
         APP.sendEvent(self.preview, wheel)
-        self.assertEqual([event.event_type for event in self.events],
-                         [EventType.MOUSE_MOVE, EventType.MOUSE_WHEEL])
+        self.assertEqual(
+            [event.event_type for event in self.events],
+            [EventType.MOUSE_MOVE, EventType.MOUSE_WHEEL],
+        )
         self.preview.set_mouse_mode("relative")
         self.events.clear()
         QTest.mouseClick(self.preview, Qt.MouseButton.RightButton, pos=point.toPoint())
-        self.assertEqual([event.event_type for event in self.events],
-                         [EventType.MOUSE_BUTTON, EventType.MOUSE_BUTTON])
+        self.assertEqual(
+            [event.event_type for event in self.events],
+            [EventType.MOUSE_BUTTON, EventType.MOUSE_BUTTON],
+        )
 
     def test_fullscreen_reuses_window_and_preserves_picture_rectangle_when_captured(self):
         self.window.toggle_fullscreen()
@@ -437,15 +542,17 @@ class WindowInputTests(unittest.TestCase):
 
     def test_picture_label_uses_mbps_outside_input(self):
         dialog = PictureDialog({"width": 1920, "height": 1080, "fps": 30, "bitrate_kbps": 4000})
-        self.assertEqual(dialog.layout().labelForField(dialog.bitrate.parentWidget()).text(),
-                         "码率（Mbps）")
+        self.assertEqual(
+            dialog.layout().labelForField(dialog.bitrate.parentWidget()).text(), "码率（Mbps）"
+        )
         self.assertEqual(dialog.bitrate_value.text(), "4")
         self.assertEqual(dialog.picture()["bitrate_kbps"], 4000)
         dialog.close()
 
     def test_three_modes_and_cursor_updates_keep_last_known_visibility(self):
-        self.assertEqual([self.window.mouse_mode.itemData(i) for i in range(3)],
-                         ["smart", "remote", "local"])
+        self.assertEqual(
+            [self.window.mouse_mode.itemData(i) for i in range(3)], ["smart", "remote", "local"]
+        )
         self.preview.set_cursor_state({"mode": "smart", "visible": False})
         self.assertTrue(self.preview._relative)
         self.preview.set_cursor_state({"mode": "smart", "visible": None})
@@ -481,7 +588,9 @@ class WindowInputTests(unittest.TestCase):
         start = QPointF(rect.center())
         self.preview._absolute_motion(start)
         self.preview._absolute_motion(start + QPointF(10, 0))
-        self.assertEqual(self.events[-1].x, self.preview.normalized_position(start + QPointF(20, 0))[0])
+        self.assertEqual(
+            self.events[-1].x, self.preview.normalized_position(start + QPointF(20, 0))[0]
+        )
         self.preview.release_input()
         self.assertIsNone(self.preview._absolute_last)
         self.assertEqual(self.preview._sensitivity.remainder, [0, 0])
@@ -522,12 +631,14 @@ class ServiceInputTests(unittest.TestCase):
         svc.input_recovery.connect(lambda ch, msg: svc.recover_input(ch, msg, True))
         warnings = []
         svc.log.connect(lambda msg, level: warnings.append(msg))
-        with patch('frontend.desktop.service.time.monotonic', return_value=10) as clock:
+        with patch("frontend.desktop.service.time.monotonic", return_value=10) as clock:
             svc.set_input_focus(True)
             svc._input_progress(dict(epoch=1, seq=0, beats=1))
             for i in range(12):
                 clock.return_value = 10 + i / 10
-                svc.send_input(InputEvent(EventType.MOUSE_MOVE, x=i, extra=dict(coordinates='normalized')))
+                svc.send_input(
+                    InputEvent(EventType.MOUSE_MOVE, x=i, extra=dict(coordinates="normalized"))
+                )
             svc._input_progress(dict(epoch=1, seq=0, beats=20))
             svc.input_heartbeat(channel)
             self.assertTrue(svc._recovering)
@@ -535,15 +646,16 @@ class ServiceInputTests(unittest.TestCase):
             for stamp in (11.2, 11.7, 11.8, 12.3):
                 clock.return_value = stamp
                 svc.input_heartbeat(channel)
-            self.assertEqual([c.args[0].args['epoch'] for c in channel.send_command.call_args_list],
-                             [1, 2, 2, 2])
+            self.assertEqual(
+                [c.args[0].args["epoch"] for c in channel.send_command.call_args_list], [1, 2, 2, 2]
+            )
             clock.return_value = 13.2
             self.assertFalse(svc.input_heartbeat(channel))
             self.assertFalse(svc._input_captured)
             self.assertFalse(svc._recovering)
             self.assertIsNone(svc._pending_position)
             self.assertTrue(warnings)
-            svc.recover_input(channel, ControlCommand('input_ready', dict(epoch=2)), True)
+            svc.recover_input(channel, ControlCommand("input_ready", dict(epoch=2)), True)
             self.assertFalse(svc._input_captured)
             self.assertTrue(svc.set_input_focus(True))
 
@@ -554,20 +666,22 @@ class ServiceInputTests(unittest.TestCase):
         self.assertIsNone(svc._input_stall(now + 10))
         svc._input_progress(dict(epoch=1, beats=1, seq=0))
         self.assertIsNone(svc._input_stall(now + 1.5))
-        self.assertEqual(svc._input_stall(now + 3), '进度回传中断')
+        self.assertEqual(svc._input_stall(now + 3), "进度回传中断")
         svc._beat_at = now - 3
         svc._input_progress(dict(epoch=0, beats=8, seq=0))
-        self.assertEqual(svc._input_stall(now), '心跳无进展')
+        self.assertEqual(svc._input_stall(now), "心跳无进展")
 
     def test_early_retry_and_current_active_progress_confirm_only_once(self):
         svc = self.service
         channel = svc._control
         pending = []
         svc.input_recovery.connect(lambda c, m: pending.append(m))
-        with patch('frontend.desktop.service.time.monotonic', return_value=10) as clock:
+        with patch("frontend.desktop.service.time.monotonic", return_value=10) as clock:
             svc.set_input_focus(True)
-            svc.recover_input(channel, ControlCommand('input_expired', dict(epoch=1)), True)
-            svc.send_input(InputEvent(EventType.MOUSE_MOVE, x=20, extra=dict(coordinates='normalized')))
+            svc.recover_input(channel, ControlCommand("input_expired", dict(epoch=1)), True)
+            svc.send_input(
+                InputEvent(EventType.MOUSE_MOVE, x=20, extra=dict(coordinates="normalized"))
+            )
             clock.return_value = 10.125
             svc.input_heartbeat(channel)
             svc.recover_input(channel, pending.pop(), True)
@@ -580,10 +694,12 @@ class ServiceInputTests(unittest.TestCase):
             self.assertTrue(svc._recovering)
             clock.return_value = 10.25
             svc.recover_input(channel, pending.pop(), True)
-            svc.recover_input(channel, ControlCommand('input_ready', dict(epoch=2)), True)
+            svc.recover_input(channel, ControlCommand("input_ready", dict(epoch=2)), True)
             channel.send_reliable_event.assert_called_once()
-            self.assertEqual(svc.stats.extra['input_recovery'], dict(
-                epoch=2, attempts=2, source='progress', wait_ms=200, ui_ms=50))
+            self.assertEqual(
+                svc.stats.extra["input_recovery"],
+                dict(epoch=2, attempts=2, source="progress", wait_ms=200, ui_ms=50),
+            )
 
     def test_queued_progress_cannot_restore_focus(self):
         svc = self.service
@@ -591,8 +707,8 @@ class ServiceInputTests(unittest.TestCase):
         pending = []
         svc.input_recovery.connect(lambda c, m: pending.append(m))
         svc.set_input_focus(True)
-        svc.recover_input(channel, ControlCommand('input_expired', dict(epoch=1)), True)
-        svc.send_input(InputEvent(EventType.MOUSE_MOVE, x=20, extra=dict(coordinates='normalized')))
+        svc.recover_input(channel, ControlCommand("input_expired", dict(epoch=1)), True)
+        svc.send_input(InputEvent(EventType.MOUSE_MOVE, x=20, extra=dict(coordinates="normalized")))
         svc._input_progress(dict(epoch=2, active=True, beats=1, seq=0))
         svc.recover_input(channel, pending.pop(), False)
         self.assertFalse(svc._input_captured)
@@ -604,10 +720,10 @@ class ServiceInputTests(unittest.TestCase):
         svc.input_recovery.connect(lambda ch, msg: svc.recover_input(ch, msg, True))
         applied, notices = [], []
         host = InputSession(lambda e: applied.append(e.x) or True, notify=notices.append)
-        with patch('frontend.desktop.service.time.monotonic', return_value=10) as clock:
+        with patch("frontend.desktop.service.time.monotonic", return_value=10) as clock:
             svc.set_input_focus(True)
             host.receive(focus(1))
-            svc.recover_input(channel, ControlCommand('input_expired', dict(epoch=1)), True)
+            svc.recover_input(channel, ControlCommand("input_expired", dict(epoch=1)), True)
             for stamp in (10.6, 11.2):
                 clock.return_value = stamp
                 svc.input_heartbeat(channel)
@@ -616,42 +732,50 @@ class ServiceInputTests(unittest.TestCase):
             svc.recover_input(channel, notices[-1], True)
             channel.send_event.side_effect = channel.send_reliable_event.side_effect = host.receive
             for i in range(100):
-                svc.send_input(InputEvent(EventType.MOUSE_MOVE, x=i, extra=dict(coordinates='normalized')))
+                svc.send_input(
+                    InputEvent(EventType.MOUSE_MOVE, x=i, extra=dict(coordinates="normalized"))
+                )
             self.assertEqual(applied, list(range(100)))
 
     def test_recovery_only_keeps_last_position_for_current_capture(self):
         svc = self.service
         channel = svc._control
         self.assertTrue(svc.set_input_focus(True))
-        expired = ControlCommand('input_expired', {'epoch': svc._input_epoch})
+        expired = ControlCommand("input_expired", {"epoch": svc._input_epoch})
         svc.recover_input(channel, expired, True)
         svc.recover_input(channel, expired, True)
         self.assertEqual(channel.send_command.call_count, 2)
-        self.assertTrue(channel.send_command.call_args.args[0].args['recover'])
+        self.assertTrue(channel.send_command.call_args.args[0].args["recover"])
         for x in (1, 2):
-            svc.send_input(InputEvent(EventType.MOUSE_MOVE, x=x, y=2, extra={'coordinates':'normalized'}))
+            svc.send_input(
+                InputEvent(EventType.MOUSE_MOVE, x=x, y=2, extra={"coordinates": "normalized"})
+            )
         svc.send_input(key())
-        svc.send_input(InputEvent(EventType.MOUSE_MOVE, x=3, y=4, extra={'coordinates':'relative'}))
+        svc.send_input(
+            InputEvent(EventType.MOUSE_MOVE, x=3, y=4, extra={"coordinates": "relative"})
+        )
         svc.send_input(InputEvent(EventType.MOUSE_BUTTON, button=1, pressed=True))
         svc.send_input(InputEvent(EventType.MOUSE_WHEEL, delta=120))
-        ready = ControlCommand('input_ready', {'epoch': svc._input_epoch})
+        ready = ControlCommand("input_ready", {"epoch": svc._input_epoch})
         svc.recover_input(Mock(), ready, True)
-        svc.recover_input(channel, ControlCommand('input_ready', {'epoch': 1}), True)
+        svc.recover_input(channel, ControlCommand("input_ready", {"epoch": 1}), True)
         channel.send_event.assert_not_called()
         svc.recover_input(channel, ready, True)
         svc.recover_input(channel, ready, True)
         channel.send_event.assert_not_called()
         channel.send_reliable_event.assert_called_once()
         self.assertEqual(channel.send_reliable_event.call_args.args[0].x, 2)
-        svc.recover_input(channel, ControlCommand('input_expired', {'epoch': svc._input_epoch}), True)
-        ready = ControlCommand('input_ready', {'epoch': svc._input_epoch})
+        svc.recover_input(
+            channel, ControlCommand("input_expired", {"epoch": svc._input_epoch}), True
+        )
+        ready = ControlCommand("input_ready", {"epoch": svc._input_epoch})
         svc.set_control_enabled(False, svc._viewer_live)
         svc.recover_input(channel, ready, True)
         self.assertFalse(svc._input_captured)
         self.assertFalse(svc._recovering)
 
     def test_webrtc_heartbeat_recovery_without_video_reconnect(self):
-        from aiortc import RTCPeerConnection, RTCConfiguration
+        from aiortc import RTCConfiguration, RTCPeerConnection
 
         async def run():
             loop = asyncio.get_running_loop()
@@ -659,19 +783,22 @@ class ServiceInputTests(unittest.TestCase):
             viewer, host = self.service, SessionService()
             tx, rx = [RtcControlChannel(loop, errors.append) for _ in range(2)]
             viewer._control, host._control = tx, rx
-            session = host._input_session = InputSession(lambda e: applied.append(e.x) or True,
-                                                         notify=rx.send_command)
+            session = host._input_session = InputSession(
+                lambda e: applied.append(e.x) or True, notify=rx.send_command
+            )
             settings = HostSettings(allow_inject=True)
             rx.on_message(lambda m: host._on_remote_input(m, settings))
             tx.on_message(lambda m: viewer._on_remote_event(m, viewer._viewer_live))
             viewer.input_recovery.connect(lambda c, m: viewer.recover_input(c, m, True))
             a, b = [RTCPeerConnection(RTCConfiguration(iceServers=[])) for _ in range(2)]
-            b.on('datachannel', rx.attach)
-            tx.attach(a.createDataChannel('control', ordered=True))
-            tx.attach(a.createDataChannel('motion', ordered=False, maxRetransmits=0))
+            b.on("datachannel", rx.attach)
+            tx.attach(a.createDataChannel("control", ordered=True))
+            tx.attach(a.createDataChannel("motion", ordered=False, maxRetransmits=0))
+
             async def until(condition):
                 while not condition():
-                    await asyncio.sleep(.01)
+                    await asyncio.sleep(0.01)
+
             try:
                 await a.setLocalDescription(await a.createOffer())
                 await b.setRemoteDescription(a.localDescription)
@@ -683,24 +810,32 @@ class ServiceInputTests(unittest.TestCase):
                 old = session.epoch
                 session.heartbeat = time.monotonic() - 2.15
                 session.watchdog()
-                await until(lambda: session.epoch > old and session.active and not viewer._recovering)
+                await until(
+                    lambda: session.epoch > old and session.active and not viewer._recovering
+                )
                 self.assertFalse(session.receive(focus(old)))
                 for i in range(100):
                     if i % 10 == 0:
                         viewer.input_heartbeat(tx)
-                    self.assertTrue(viewer.send_input(InputEvent(EventType.MOUSE_MOVE, x=i, y=10,
-                                                                extra={'coordinates':'normalized'})))
-                    await asyncio.sleep(.005)
+                    self.assertTrue(
+                        viewer.send_input(
+                            InputEvent(
+                                EventType.MOUSE_MOVE, x=i, y=10, extra={"coordinates": "normalized"}
+                            )
+                        )
+                    )
+                    await asyncio.sleep(0.005)
                 await until(lambda: len(applied) == 100)
                 self.assertEqual(applied, list(range(100)))
-                self.assertEqual(rx.snapshot()['rx'], tx.snapshot()['tx'])
-                self.assertEqual(rx.snapshot()['rx']['motion'], 99)
-                self.assertEqual(a.connectionState, 'connected')
+                self.assertEqual(rx.snapshot()["rx"], tx.snapshot()["tx"])
+                self.assertEqual(rx.snapshot()["rx"]["motion"], 99)
+                self.assertEqual(a.connectionState, "connected")
                 self.assertEqual(errors, [])
             finally:
                 viewer.set_input_focus(False)
                 await asyncio.gather(a.close(), b.close())
                 viewer._control = None
+
         asyncio.run(asyncio.wait_for(run(), 20))
 
     def setUp(self):
@@ -743,6 +878,7 @@ class ServiceInputTests(unittest.TestCase):
         viewer._mode = "viewer"
         settings = ViewerSettings(control_host="127.0.0.1", control_port=port, control_enabled=True)
         viewer._viewer_live = settings
+
         def wait(predicate):
             deadline = time.monotonic() + 4
             while not predicate():
@@ -750,13 +886,19 @@ class ServiceInputTests(unittest.TestCase):
                     self.fail("TCP control state did not settle")
                 APP.processEvents()
                 time.sleep(0.01)
+
         try:
             host._start_control_server(HostSettings(control_port=port))
             viewer._start_control_client(settings)
             wait(lambda: viewer._control is not None and viewer._control.state == ChannelState.OPEN)
             self.assertTrue(viewer.set_input_focus(True))
-            self.assertTrue(viewer.send_input(InputEvent(EventType.MOUSE_BUTTON, button=1,
-                                                         pressed=True, extra={"positioned": True})))
+            self.assertTrue(
+                viewer.send_input(
+                    InputEvent(
+                        EventType.MOUSE_BUTTON, button=1, pressed=True, extra={"positioned": True}
+                    )
+                )
+            )
             wait(lambda: len(events) == 1)
             # Drop only the input socket; no release command or session "bye".
             viewer._control.close()
@@ -771,7 +913,11 @@ class ServiceInputTests(unittest.TestCase):
 
     def test_capture_and_injection_failures_use_existing_error_report(self):
         from frontend.desktop.paths import error_dir
-        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"ELINK_DATA_DIR": root}):
+
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.dict(os.environ, {"ELINK_DATA_DIR": root}),
+        ):
             self.service._mode = "host"
             self.service._input_session = InputSession(self.service._inject_remote_input)
             self.service._injector = Mock()
@@ -790,50 +936,77 @@ class ServiceInputTests(unittest.TestCase):
 class WindowsAdapterTests(unittest.TestCase):
     def test_selected_monitor_normalized_mapping_and_legacy_pixels(self):
         from backend.input_injection.windows.send_input import SendInputInjector
+
         injector = SendInputInjector(region=(-1920, -200, 1920, 1080))
         with patch.object(injector, "_absolute_move", return_value=True) as move:
-            injector.inject(InputEvent(EventType.MOUSE_MOVE, x=0, y=0,
-                                       extra={"coordinates": "normalized"}))
+            injector.inject(
+                InputEvent(EventType.MOUSE_MOVE, x=0, y=0, extra={"coordinates": "normalized"})
+            )
             move.assert_called_with(-1920, -200)
-            injector.inject(InputEvent(EventType.MOUSE_MOVE, x=65535, y=65535,
-                                       extra={"coordinates": "normalized"}))
+            injector.inject(
+                InputEvent(
+                    EventType.MOUSE_MOVE, x=65535, y=65535, extra={"coordinates": "normalized"}
+                )
+            )
             move.assert_called_with(-1, 879)
             injector.inject(InputEvent(EventType.MOUSE_MOVE, x=30, y=40))
             move.assert_called_with(30, 40)
 
     def test_relative_move_buttons_and_sendinput_failure(self):
         from backend.input_injection.windows import send_input as impl
+
         injector = impl.SendInputInjector()
         items = []
-        with patch.object(impl.user32, "SendInput", side_effect=lambda _, ptr, size:
-                          items.append(ctypes.cast(ptr, ctypes.POINTER(impl._INPUT)).contents.union.mi.dwFlags) or 1):
-            injector.inject(InputEvent(EventType.MOUSE_MOVE, x=-7, y=9, extra={"coordinates": "relative"}))
-            injector.inject(InputEvent(EventType.MOUSE_BUTTON, button=1, pressed=True, extra={"positioned": True}))
+        with patch.object(
+            impl.user32,
+            "SendInput",
+            side_effect=lambda _, ptr, size: items.append(
+                ctypes.cast(ptr, ctypes.POINTER(impl._INPUT)).contents.union.mi.dwFlags
+            )
+            or 1,
+        ):
+            injector.inject(
+                InputEvent(EventType.MOUSE_MOVE, x=-7, y=9, extra={"coordinates": "relative"})
+            )
+            injector.inject(
+                InputEvent(
+                    EventType.MOUSE_BUTTON, button=1, pressed=True, extra={"positioned": True}
+                )
+            )
         self.assertEqual(items, [impl.MOUSEEVENTF_MOVE, impl.MOUSEEVENTF_LEFTDOWN])
         with patch.object(impl.user32, "SendInput", return_value=0):
             with self.assertRaises(impl.InjectionError) as caught:
                 injector.inject(InputEvent(EventType.MOUSE_WHEEL, delta=120))
             self.assertEqual(caught.exception.detail["stage"], "SendInput")
-        self.assertEqual(ctypes.sizeof(impl._INPUT), 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28)
+        self.assertEqual(
+            ctypes.sizeof(impl._INPUT), 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
+        )
 
     def test_virtual_desktop_conversion_uses_negative_origin(self):
         from backend.input_injection.windows import send_input as impl
+
         injector = impl.SendInputInjector()
         metrics = {76: -1920, 77: -200, 78: 3840, 79: 1280}
-        with patch.object(impl.user32, "GetSystemMetrics", side_effect=metrics.__getitem__), patch.object(
-            injector, "_send_mouse", return_value=True
-        ) as send:
+        with (
+            patch.object(impl.user32, "GetSystemMetrics", side_effect=metrics.__getitem__),
+            patch.object(injector, "_send_mouse", return_value=True) as send,
+        ):
             injector._absolute_move(-1920, -200)
             self.assertEqual((send.call_args.kwargs["dx"], send.call_args.kwargs["dy"]), (0, 0))
             injector._absolute_move(1919, 1079)
-            self.assertEqual((send.call_args.kwargs["dx"], send.call_args.kwargs["dy"]), (65535, 65535))
+            self.assertEqual(
+                (send.call_args.kwargs["dx"], send.call_args.kwargs["dy"]), (65535, 65535)
+            )
             self.assertTrue(send.call_args.kwargs["flags"] & impl.MOUSEEVENTF_VIRTUALDESK)
 
     def test_partial_hook_install_failure_is_reported_and_unhooks_successful_handle(self):
         from backend.input_capture.windows import send_input_hook as impl
-        with patch.object(impl.user32, "SetWindowsHookExW", side_effect=[123, 0]), patch.object(
-            impl.user32, "UnhookWindowsHookEx"
-        ) as unhook, patch.object(impl.user32, "PostThreadMessageW"):
+
+        with (
+            patch.object(impl.user32, "SetWindowsHookExW", side_effect=[123, 0]),
+            patch.object(impl.user32, "UnhookWindowsHookEx") as unhook,
+            patch.object(impl.user32, "PostThreadMessageW"),
+        ):
             hook = impl.SendInputHookCapture()
             with self.assertRaises(impl.HookError):
                 hook.open()
@@ -842,6 +1015,7 @@ class WindowsAdapterTests(unittest.TestCase):
 
     def test_keyboard_hook_only_intercepts_shell_keys_while_active(self):
         from backend.input_capture.windows import send_input_hook as impl
+
         hook = impl.SendInputHookCapture(keyboard_only=True)
         with patch.object(impl.user32, "CallNextHookEx", return_value=0):
             data = impl._KBDLLHOOKSTRUCT(vkCode=65, scanCode=30)
@@ -864,27 +1038,37 @@ class WindowsAdapterTests(unittest.TestCase):
 
     def test_capture_preserves_negative_monitor_origin(self):
         from backend.config.schema import CaptureConfig
-        self.assertEqual(CaptureConfig(region=(-1920, -200, 1919, 1079)).clamped_region(),
-                         (-1920, -200, 1918, 1078))
+
+        self.assertEqual(
+            CaptureConfig(region=(-1920, -200, 1919, 1079)).clamped_region(),
+            (-1920, -200, 1918, 1078),
+        )
 
     def test_cursor_confinement_converts_logical_to_native_client_pixels_and_releases(self):
         from ctypes import wintypes as w
+
         from backend.input_capture.windows.raw_mouse import CursorConfinement
+
         clip = CursorConfinement()
         api = Mock()
+
         def client(_, ptr):
             rect = ctypes.cast(ptr, ctypes.POINTER(w.RECT)).contents
             rect.right, rect.bottom = 1600, 900
             return True
+
         def origin(_, ptr):
             point = ctypes.cast(ptr, ctypes.POINTER(w.POINT)).contents
             point.x, point.y = -1600, 100
             return True
+
         def actual(ptr):
             rect = ctypes.cast(ptr, ctypes.POINTER(w.RECT)).contents
             rect.left, rect.top, rect.right, rect.bottom = -1400, 200, -200, 800
             return True
+
         clips = []
+
         def constrain(ptr):
             if ptr is None:
                 clips.append(None)
@@ -892,6 +1076,7 @@ class WindowsAdapterTests(unittest.TestCase):
                 rect = ctypes.cast(ptr, ctypes.POINTER(w.RECT)).contents
                 clips.append((rect.left, rect.top, rect.right, rect.bottom))
             return True
+
         api.GetClientRect.side_effect = client
         api.ClientToScreen.side_effect = origin
         api.GetClipCursor.side_effect = actual
@@ -903,12 +1088,15 @@ class WindowsAdapterTests(unittest.TestCase):
 
     def test_raw_mouse_registers_target_and_unregisters_on_release(self):
         from backend.input_capture.windows import raw_mouse as impl
+
         api = Mock()
         devices = []
+
         def register(ptr, count, size):
             item = ctypes.cast(ptr, ctypes.POINTER(impl._RawInputDevice)).contents
             devices.append((item.flags, item.target))
             return True
+
         api.RegisterRawInputDevices.side_effect = register
         with patch.object(impl.c, "WinDLL", return_value=api):
             raw = impl.RawMouseInput()

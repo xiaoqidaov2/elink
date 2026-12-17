@@ -67,9 +67,7 @@ class CodecRegistry:
         available: Availability | None = None,
         priority: int = _PRIORITY_SOFTWARE,
     ) -> None:
-        self._encoders.setdefault(codec, []).append(
-            _Entry(name, factory, available, priority)
-        )
+        self._encoders.setdefault(codec, []).append(_Entry(name, factory, available, priority))
 
     def register_decoder(
         self,
@@ -80,9 +78,7 @@ class CodecRegistry:
         available: Availability | None = None,
         priority: int = _PRIORITY_SOFTWARE,
     ) -> None:
-        self._decoders.setdefault(codec, []).append(
-            _Entry(name, factory, available, priority)
-        )
+        self._decoders.setdefault(codec, []).append(_Entry(name, factory, available, priority))
 
     # ---- 查询 ----
     def encoder_names(self, codec: str) -> list[str]:
@@ -117,6 +113,7 @@ class CodecRegistry:
         config: VideoEncodeConfig,
     ) -> BaseDecoder:
         from backend.media.video.codec.probe import decoder_name
+
         entry = self._pick(self._decoders, codec, decoder_name(name), kind="解码器")
         logger.debug("创建解码器: %s/%s", codec, entry.name)
         return entry.factory(stream, config)
@@ -186,44 +183,254 @@ def build_default_registry(ffmpeg_path: str = "ffmpeg") -> CodecRegistry:
 
     encoder_specs = [
         # (codec, 后端名, 模块, 类名, 是否硬件)
-        (CodecId.H264.value, "libx264", "backend.media.video.codec.encoding.h264.libx264", "Libx264Encoder", False),
-        (CodecId.H264.value, "h264_nvenc", "backend.media.video.codec.encoding.h264.h264_nvenc", "H264NvencEncoder", True),
-        (CodecId.H264.value, "h264_amf", "backend.media.video.codec.encoding.h264.h264_amf", "H264AmfEncoder", True),
-        (CodecId.H264.value, "h264_qsv", "backend.media.video.codec.encoding.h264.h264_qsv", "H264QsvEncoder", True),
-        (CodecId.H264.value, "h264_vaapi", "backend.media.video.codec.encoding.h264.h264_vaapi", "H264VaapiEncoder", True),
-        (CodecId.H264.value, "h264_mediacodec", "backend.media.video.codec.encoding.h264.h264_mediacodec", "H264MediaCodecEncoder", True),
-        (CodecId.H265.value, "libx265", "backend.media.video.codec.encoding.h265.libx265", "Libx265Encoder", False),
-        (CodecId.H265.value, "hevc_nvenc", "backend.media.video.codec.encoding.h265.hevc_nvenc", "HevcNvencEncoder", True),
-        (CodecId.H265.value, "hevc_amf", "backend.media.video.codec.encoding.h265.hevc_amf", "HevcAmfEncoder", True),
-        (CodecId.H265.value, "hevc_qsv", "backend.media.video.codec.encoding.h265.hevc_qsv", "HevcQsvEncoder", True),
-        (CodecId.H265.value, "hevc_vaapi", "backend.media.video.codec.encoding.h265.hevc_vaapi", "HevcVaapiEncoder", True),
-        (CodecId.H265.value, "hevc_mediacodec", "backend.media.video.codec.encoding.h265.hevc_mediacodec", "HevcMediaCodecEncoder", True),
-        (CodecId.AV1.value, "libsvtav1", "backend.media.video.codec.encoding.av1.libsvtav1", "LibSvtAv1Encoder", False),
-        (CodecId.AV1.value, "av1_nvenc", "backend.media.video.codec.encoding.av1.av1_nvenc", "Av1NvencEncoder", True),
-        (CodecId.AV1.value, "av1_amf", "backend.media.video.codec.encoding.av1.av1_amf", "Av1AmfEncoder", True),
-        (CodecId.AV1.value, "av1_qsv", "backend.media.video.codec.encoding.av1.av1_qsv", "Av1QsvEncoder", True),
-        (CodecId.AV1.value, "av1_vaapi", "backend.media.video.codec.encoding.av1.av1_vaapi", "Av1VaapiEncoder", True),
-        (CodecId.AV1.value, "av1_mediacodec", "backend.media.video.codec.encoding.av1.av1_mediacodec", "Av1MediaCodecEncoder", True),
+        (
+            CodecId.H264.value,
+            "libx264",
+            "backend.media.video.codec.encoding.h264.libx264",
+            "Libx264Encoder",
+            False,
+        ),
+        (
+            CodecId.H264.value,
+            "h264_nvenc",
+            "backend.media.video.codec.encoding.h264.h264_nvenc",
+            "H264NvencEncoder",
+            True,
+        ),
+        (
+            CodecId.H264.value,
+            "h264_amf",
+            "backend.media.video.codec.encoding.h264.h264_amf",
+            "H264AmfEncoder",
+            True,
+        ),
+        (
+            CodecId.H264.value,
+            "h264_qsv",
+            "backend.media.video.codec.encoding.h264.h264_qsv",
+            "H264QsvEncoder",
+            True,
+        ),
+        (
+            CodecId.H264.value,
+            "h264_vaapi",
+            "backend.media.video.codec.encoding.h264.h264_vaapi",
+            "H264VaapiEncoder",
+            True,
+        ),
+        (
+            CodecId.H264.value,
+            "h264_mediacodec",
+            "backend.media.video.codec.encoding.h264.h264_mediacodec",
+            "H264MediaCodecEncoder",
+            True,
+        ),
+        (
+            CodecId.H265.value,
+            "libx265",
+            "backend.media.video.codec.encoding.h265.libx265",
+            "Libx265Encoder",
+            False,
+        ),
+        (
+            CodecId.H265.value,
+            "hevc_nvenc",
+            "backend.media.video.codec.encoding.h265.hevc_nvenc",
+            "HevcNvencEncoder",
+            True,
+        ),
+        (
+            CodecId.H265.value,
+            "hevc_amf",
+            "backend.media.video.codec.encoding.h265.hevc_amf",
+            "HevcAmfEncoder",
+            True,
+        ),
+        (
+            CodecId.H265.value,
+            "hevc_qsv",
+            "backend.media.video.codec.encoding.h265.hevc_qsv",
+            "HevcQsvEncoder",
+            True,
+        ),
+        (
+            CodecId.H265.value,
+            "hevc_vaapi",
+            "backend.media.video.codec.encoding.h265.hevc_vaapi",
+            "HevcVaapiEncoder",
+            True,
+        ),
+        (
+            CodecId.H265.value,
+            "hevc_mediacodec",
+            "backend.media.video.codec.encoding.h265.hevc_mediacodec",
+            "HevcMediaCodecEncoder",
+            True,
+        ),
+        (
+            CodecId.AV1.value,
+            "libsvtav1",
+            "backend.media.video.codec.encoding.av1.libsvtav1",
+            "LibSvtAv1Encoder",
+            False,
+        ),
+        (
+            CodecId.AV1.value,
+            "av1_nvenc",
+            "backend.media.video.codec.encoding.av1.av1_nvenc",
+            "Av1NvencEncoder",
+            True,
+        ),
+        (
+            CodecId.AV1.value,
+            "av1_amf",
+            "backend.media.video.codec.encoding.av1.av1_amf",
+            "Av1AmfEncoder",
+            True,
+        ),
+        (
+            CodecId.AV1.value,
+            "av1_qsv",
+            "backend.media.video.codec.encoding.av1.av1_qsv",
+            "Av1QsvEncoder",
+            True,
+        ),
+        (
+            CodecId.AV1.value,
+            "av1_vaapi",
+            "backend.media.video.codec.encoding.av1.av1_vaapi",
+            "Av1VaapiEncoder",
+            True,
+        ),
+        (
+            CodecId.AV1.value,
+            "av1_mediacodec",
+            "backend.media.video.codec.encoding.av1.av1_mediacodec",
+            "Av1MediaCodecEncoder",
+            True,
+        ),
     ]
 
     decoder_specs = [
-        (CodecId.H264.value, "h264_cuvid", "backend.media.video.codec.decoding.h264.h264_cuvid", "H264CuvidDecoder", True),
-        (CodecId.H264.value, "h264_amf", "backend.media.video.codec.decoding.h264.h264_amf", "H264AmfDecoder", True),
-        (CodecId.H264.value, "h264_qsv", "backend.media.video.codec.decoding.h264.h264_qsv", "H264QsvDecoder", True),
-        (CodecId.H264.value, "h264_vaapi", "backend.media.video.codec.decoding.h264.h264_vaapi", "H264VaapiDecoder", True),
-        (CodecId.H264.value, "h264_mediacodec", "backend.media.video.codec.decoding.h264.h264_mediacodec", "H264MediaCodecDecoder", True),
-        (CodecId.H265.value, "hevc", "backend.media.video.codec.decoding.h265.hevc", "HevcDecoder", False),
-        (CodecId.H265.value, "hevc_cuvid", "backend.media.video.codec.decoding.h265.hevc_cuvid", "HevcCuvidDecoder", True),
-        (CodecId.H265.value, "hevc_amf", "backend.media.video.codec.decoding.h265.hevc_amf", "HevcAmfDecoder", True),
-        (CodecId.H265.value, "hevc_qsv", "backend.media.video.codec.decoding.h265.hevc_qsv", "HevcQsvDecoder", True),
-        (CodecId.H265.value, "hevc_vaapi", "backend.media.video.codec.decoding.h265.hevc_vaapi", "HevcVaapiDecoder", True),
-        (CodecId.H265.value, "hevc_mediacodec", "backend.media.video.codec.decoding.h265.hevc_mediacodec", "HevcMediaCodecDecoder", True),
-        (CodecId.AV1.value, "av1", "backend.media.video.codec.decoding.av1.av1", "Av1Decoder", False),
-        (CodecId.AV1.value, "av1_cuvid", "backend.media.video.codec.decoding.av1.av1_cuvid", "Av1CuvidDecoder", True),
-        (CodecId.AV1.value, "av1_amf", "backend.media.video.codec.decoding.av1.av1_amf", "Av1AmfDecoder", True),
-        (CodecId.AV1.value, "av1_qsv", "backend.media.video.codec.decoding.av1.av1_qsv", "Av1QsvDecoder", True),
-        (CodecId.AV1.value, "av1_vaapi", "backend.media.video.codec.decoding.av1.av1_vaapi", "Av1VaapiDecoder", True),
-        (CodecId.AV1.value, "av1_mediacodec", "backend.media.video.codec.decoding.av1.av1_mediacodec", "Av1MediaCodecDecoder", True),
+        (
+            CodecId.H264.value,
+            "h264_cuvid",
+            "backend.media.video.codec.decoding.h264.h264_cuvid",
+            "H264CuvidDecoder",
+            True,
+        ),
+        (
+            CodecId.H264.value,
+            "h264_amf",
+            "backend.media.video.codec.decoding.h264.h264_amf",
+            "H264AmfDecoder",
+            True,
+        ),
+        (
+            CodecId.H264.value,
+            "h264_qsv",
+            "backend.media.video.codec.decoding.h264.h264_qsv",
+            "H264QsvDecoder",
+            True,
+        ),
+        (
+            CodecId.H264.value,
+            "h264_vaapi",
+            "backend.media.video.codec.decoding.h264.h264_vaapi",
+            "H264VaapiDecoder",
+            True,
+        ),
+        (
+            CodecId.H264.value,
+            "h264_mediacodec",
+            "backend.media.video.codec.decoding.h264.h264_mediacodec",
+            "H264MediaCodecDecoder",
+            True,
+        ),
+        (
+            CodecId.H265.value,
+            "hevc",
+            "backend.media.video.codec.decoding.h265.hevc",
+            "HevcDecoder",
+            False,
+        ),
+        (
+            CodecId.H265.value,
+            "hevc_cuvid",
+            "backend.media.video.codec.decoding.h265.hevc_cuvid",
+            "HevcCuvidDecoder",
+            True,
+        ),
+        (
+            CodecId.H265.value,
+            "hevc_amf",
+            "backend.media.video.codec.decoding.h265.hevc_amf",
+            "HevcAmfDecoder",
+            True,
+        ),
+        (
+            CodecId.H265.value,
+            "hevc_qsv",
+            "backend.media.video.codec.decoding.h265.hevc_qsv",
+            "HevcQsvDecoder",
+            True,
+        ),
+        (
+            CodecId.H265.value,
+            "hevc_vaapi",
+            "backend.media.video.codec.decoding.h265.hevc_vaapi",
+            "HevcVaapiDecoder",
+            True,
+        ),
+        (
+            CodecId.H265.value,
+            "hevc_mediacodec",
+            "backend.media.video.codec.decoding.h265.hevc_mediacodec",
+            "HevcMediaCodecDecoder",
+            True,
+        ),
+        (
+            CodecId.AV1.value,
+            "av1",
+            "backend.media.video.codec.decoding.av1.av1",
+            "Av1Decoder",
+            False,
+        ),
+        (
+            CodecId.AV1.value,
+            "av1_cuvid",
+            "backend.media.video.codec.decoding.av1.av1_cuvid",
+            "Av1CuvidDecoder",
+            True,
+        ),
+        (
+            CodecId.AV1.value,
+            "av1_amf",
+            "backend.media.video.codec.decoding.av1.av1_amf",
+            "Av1AmfDecoder",
+            True,
+        ),
+        (
+            CodecId.AV1.value,
+            "av1_qsv",
+            "backend.media.video.codec.decoding.av1.av1_qsv",
+            "Av1QsvDecoder",
+            True,
+        ),
+        (
+            CodecId.AV1.value,
+            "av1_vaapi",
+            "backend.media.video.codec.decoding.av1.av1_vaapi",
+            "Av1VaapiDecoder",
+            True,
+        ),
+        (
+            CodecId.AV1.value,
+            "av1_mediacodec",
+            "backend.media.video.codec.decoding.av1.av1_mediacodec",
+            "Av1MediaCodecDecoder",
+            True,
+        ),
     ]
 
     for codec, name, module_path, class_name, is_hardware in encoder_specs:
@@ -234,31 +441,45 @@ def build_default_registry(ffmpeg_path: str = "ffmpeg") -> CodecRegistry:
             logger.debug("跳过编码后端 %s: %s", name, exc)
             continue
         if name.endswith("_amf"):
-            from backend.media.video.codec.inprocess import InprocessEncoder
             import av
 
+            from backend.media.video.codec.inprocess import InprocessEncoder
+
             def factory(stream, config, *, route=None, n=name, ffmpeg_encoder=cls):
-                route = route if route is not None else amf_encoder_route(
-                    ffmpeg_path, n, config.on_demand_keyframes)
+                route = (
+                    route
+                    if route is not None
+                    else amf_encoder_route(ffmpeg_path, n, config.on_demand_keyframes)
+                )
                 if route is None:
                     raise CodecNotFoundError(f"{n} 没有通过验证的 AMD 编码设备")
                 index, implementation = route
                 config = replace(config, encoder=n, ffmpeg_path=ffmpeg_path)
-                delegate = ffmpeg_encoder(stream, config, index) if implementation == "ffmpeg" else None
-                return InprocessEncoder(stream, config, amf_adapter=index, delegate=delegate,
-                                        replacement=replacement)
+                delegate = (
+                    ffmpeg_encoder(stream, config, index) if implementation == "ffmpeg" else None
+                )
+                return InprocessEncoder(
+                    stream, config, amf_adapter=index, delegate=delegate, replacement=replacement
+                )
 
-            available = lambda n=name: (n in av.codecs_available or probe.has_encoder(n))
+            def available(n=name) -> bool:
+                return n in av.codecs_available or probe.has_encoder(n)
         # Device-context-only FFmpeg adapters retain their existing upload path.
         elif not name.endswith(("_vaapi", "_mediacodec")):
-            from backend.media.video.codec.inprocess import InprocessEncoder
-            factory = lambda stream, config, n=name: InprocessEncoder(
-                stream, replace(config, encoder=n), replacement=replacement)
             import av
-            available = lambda n=name: n in av.codecs_available
+
+            from backend.media.video.codec.inprocess import InprocessEncoder
+
+            def factory(stream, config, n=name):
+                return InprocessEncoder(stream, replace(config, encoder=n), replacement=replacement)
+
+            def available(n=name) -> bool:
+                return n in av.codecs_available
         else:
-            factory = lambda stream, config, _cls=cls: _cls(
-                stream, replace(config, ffmpeg_path=ffmpeg_path))
+
+            def factory(stream, config, _cls=cls):
+                return _cls(stream, replace(config, ffmpeg_path=ffmpeg_path))
+
             available = availability(name)
         registry.register_encoder(
             codec,
@@ -269,10 +490,11 @@ def build_default_registry(ffmpeg_path: str = "ffmpeg") -> CodecRegistry:
         )
 
     for codec, name, module_path, class_name, is_hardware in decoder_specs:
-        if name == 'hevc':
+        if name == "hevc":
             import av
+
             try:
-                av.CodecContext.create('hevc', 'r').open()
+                av.CodecContext.create("hevc", "r").open()
             except (ValueError, av.FFmpegError):
                 pass  # Fall through to the external FFmpeg decoder.
             else:
@@ -280,10 +502,14 @@ def build_default_registry(ffmpeg_path: str = "ffmpeg") -> CodecRegistry:
                 continue
         if name.endswith(("_cuvid", "_amf", "_qsv")):
             import av
+
             if name in av.codecs_available:
                 registry.register_decoder(
-                    codec, name,
-                    lambda stream, config, n=name: InprocessDecoder(stream, config, implementation=n),
+                    codec,
+                    name,
+                    lambda stream, config, n=name: InprocessDecoder(
+                        stream, config, implementation=n
+                    ),
                     priority=_PRIORITY_HARDWARE,
                 )
                 continue

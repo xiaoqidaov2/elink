@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import json
 import mimetypes
 import socket
 import struct
@@ -35,8 +34,8 @@ from backend.control_channel import protocol  # noqa: E402
 from backend.control_channel.base import ChannelState  # noqa: E402
 from backend.control_channel.websocket import WebSocketServerChannel  # noqa: E402
 from backend.logging.logger import get_logger, setup_logging  # noqa: E402
-from backend.media.device.enumerate import DeviceKind, enumerate_devices  # noqa: E402
 from backend.media.device.display import list_displays  # noqa: E402
+from backend.media.device.enumerate import DeviceKind, enumerate_devices  # noqa: E402
 from backend.platform import detect  # noqa: E402
 
 logger = get_logger(__name__)
@@ -46,7 +45,9 @@ MAX_REQUEST_HEADER = 32 * 1024
 
 
 # ---------------------------------------------------------------- 预览编码
-def _downscale_bgra(data: bytes, width: int, height: int, target_width: int) -> tuple[bytes, int, int]:
+def _downscale_bgra(
+    data: bytes, width: int, height: int, target_width: int
+) -> tuple[bytes, int, int]:
     """最近邻缩小（预览够用，纯 Python 也能跑到 2fps 以上）。"""
     if width <= target_width:
         return data, width, height
@@ -68,6 +69,7 @@ def _downscale_bgra(data: bytes, width: int, height: int, target_width: int) -> 
 
 def _encode_png(width: int, height: int, bgra: bytes) -> bytes:
     """极简 PNG 编码（BGRX -> RGB，滤波 0）。"""
+
     def chunk(tag: bytes, payload: bytes) -> bytes:
         return (
             struct.pack(">I", len(payload))
@@ -258,9 +260,7 @@ class DevServer:
         with self._clients_lock:
             self._clients.append(channel)
 
-        channel.send_command(
-            protocol.ControlCommand(name="hello", args=self._hello_payload())
-        )
+        channel.send_command(protocol.ControlCommand(name="hello", args=self._hello_payload()))
         self._send_devices(channel)
         self._send_state(channel)
 
@@ -307,7 +307,10 @@ class DevServer:
         channel.send_command(
             protocol.ControlCommand(
                 name="devices",
-                args={"items": devices, "displays": [display.describe() for display in list_displays()]},
+                args={
+                    "items": devices,
+                    "displays": [display.describe() for display in list_displays()],
+                },
             )
         )
 
@@ -345,9 +348,7 @@ class DevServer:
             self._injector = SendInputInjector()
         if self._injector.inject(event):
             self.injected_events += 1
-            logger.debug(
-                "注入输入事件: %s (%d,%d)", event.event_type.value, event.x, event.y
-            )
+            logger.debug("注入输入事件: %s (%d,%d)", event.event_type.value, event.x, event.y)
 
     def _handle_command(self, command: protocol.ControlCommand) -> None:
         name = command.name
@@ -371,9 +372,7 @@ class DevServer:
                 )
                 return
             self._inject_enabled = enabled
-            self._broadcast(
-                protocol.ControlCommand(name="state", args={"inject_enabled": enabled})
-            )
+            self._broadcast(protocol.ControlCommand(name="state", args={"inject_enabled": enabled}))
             logger.info("输入注入: %s", "开启" if enabled else "关闭")
         elif name == "set_preview":
             self.preview_fps = float(args.get("fps", self.preview_fps) or self.preview_fps)

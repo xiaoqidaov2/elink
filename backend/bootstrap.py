@@ -12,15 +12,20 @@ import sys
 from pathlib import Path
 from typing import BinaryIO
 
-from backend.config.schema import AppConfig, WINDOWS_CAPTURE_BACKENDS
+from backend.config.schema import WINDOWS_CAPTURE_BACKENDS, AppConfig
 from backend.errors.base import ElinkError, ErrorCode
 from backend.event.bus import EventBus
 from backend.logging.logger import get_logger
 from backend.media.container.demuxer import Demuxer
 from backend.media.container.mpegts import MpegTsDemuxer, MpegTsMuxer
-from backend.media.video.codec.probe import ProbeResult, probe_ffmpeg, probe_video_codecs, resolve_ffmpeg_path
-from backend.media.video.render.image_sink import ImageSinkRenderer
 from backend.media.stream import CodecId
+from backend.media.video.codec.probe import (
+    ProbeResult,
+    probe_ffmpeg,
+    probe_video_codecs,
+    resolve_ffmpeg_path,
+)
+from backend.media.video.render.image_sink import ImageSinkRenderer
 from backend.pipeline.receive_pipeline import ReceivePipeline
 from backend.pipeline.video_pipeline import VideoPipeline
 from backend.registry.codec_registry import CodecRegistry, build_default_registry
@@ -74,21 +79,26 @@ def prepare_environment(config: AppConfig) -> tuple[ProbeResult, CodecRegistry]:
 
     encoder_name = config.encode.encoder
     registry = build_default_registry(config.encode.ffmpeg_path)
-    if (config.mode != "receive" and encoder_name != "auto"
-            and encoder_name not in registry.encoder_names(config.encode.codec)):
-        raise BootstrapError(
-            f"ffmpeg 缺少编码器 {encoder_name}", detail=probe.describe()
-        )
+    if (
+        config.mode != "receive"
+        and encoder_name != "auto"
+        and encoder_name not in registry.encoder_names(config.encode.codec)
+    ):
+        raise BootstrapError(f"ffmpeg 缺少编码器 {encoder_name}", detail=probe.describe())
     config.encode.encoder = encoder_name
     field = "decoder" if config.mode == "receive" else "encoder"
     if getattr(config.encode, field) == "auto" and not (
         config.mode == "receive" and config.transport.kind == "file"
     ):
         kind = "decoders" if field == "decoder" else "encoders"
-        snapshot = probe_video_codecs(config.encode.ffmpeg_path,
-                                      on_demand_keyframes=config.encode.on_demand_keyframes)
-        names = [name for name, item in snapshot[kind].items()
-                 if item["codec"] == config.encode.codec and item["state"] == "available"]
+        snapshot = probe_video_codecs(
+            config.encode.ffmpeg_path, on_demand_keyframes=config.encode.on_demand_keyframes
+        )
+        names = [
+            name
+            for name, item in snapshot[kind].items()
+            if item["codec"] == config.encode.codec and item["state"] == "available"
+        ]
         if not names:
             raise BootstrapError(f"{config.encode.codec} 没有实际可用的{field}")
         setattr(config.encode, field, names[0])
@@ -111,9 +121,7 @@ def build_capture(config: AppConfig):
             from backend.media.video.capture.linux.pipewire import create_capture
 
             return create_capture(config.capture, ffmpeg_path=config.encode.ffmpeg_path)
-        raise BootstrapError(
-            f"当前平台不支持屏幕采集方式: {backend}", detail=os.name
-        )
+        raise BootstrapError(f"当前平台不支持屏幕采集方式: {backend}", detail=os.name)
 
     raise BootstrapError(f"未知采集后端: {backend}", detail=backend)
 
@@ -153,11 +161,10 @@ def build_send_resources(
         bus=bus,
     )
 
-    resources.update(
-        {"pipeline": pipeline, "muxer": muxer, "capture": capture}
-    )
+    resources.update({"pipeline": pipeline, "muxer": muxer, "capture": capture})
     if config.audio.enabled:
         from backend.pipeline.audio_pipeline import SessionAudio
+
         resources["audio"] = SessionAudio(muxer=muxer, ffmpeg_path=config.encode.ffmpeg_path)
     return Runtime(**resources)
 
@@ -187,9 +194,7 @@ def build_receive_resources(
         source = path.open("rb")
         resources["source"] = source
     else:
-        raise BootstrapError(
-            f"未知传输类型: {config.transport.kind}", detail=config.transport.kind
-        )
+        raise BootstrapError(f"未知传输类型: {config.transport.kind}", detail=config.transport.kind)
 
     demuxer: Demuxer = MpegTsDemuxer(source)
     renderer = ImageSinkRenderer(config.frames_dir)
@@ -198,8 +203,11 @@ def build_receive_resources(
         name = config.encode.decoder
         if name == "auto":
             snapshot = probe_video_codecs(config.encode.ffmpeg_path)
-            names = [name for name, item in snapshot["decoders"].items()
-                     if item["codec"] == stream.codec.value and item["state"] == "available"]
+            names = [
+                name
+                for name, item in snapshot["decoders"].items()
+                if item["codec"] == stream.codec.value and item["state"] == "available"
+            ]
             if not names:
                 raise BootstrapError(f"{stream.codec.value} 没有实际可用的解码器")
             name = names[0]
@@ -216,6 +224,7 @@ def build_receive_resources(
     resources.update({"pipeline": pipeline, "demuxer": demuxer, "renderer": renderer})
     if config.audio.enabled:
         from backend.pipeline.audio_pipeline import SessionAudio
+
         audio = SessionAudio(ffmpeg_path=config.encode.ffmpeg_path, muted=config.audio.muted)
         pipeline.audio_sink = audio.submit
         resources["audio"] = audio

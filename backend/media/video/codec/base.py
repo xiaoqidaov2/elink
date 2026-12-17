@@ -25,10 +25,12 @@ from collections import deque
 from backend.config.schema import VideoEncodeConfig
 from backend.errors.codec import CodecOpenError, DecodeError, EncodeError
 from backend.logging.logger import get_logger
+from backend.media.codec_io import drain_packets, finish_input, write_all
 from backend.media.frame import Frame, FrameDomain, PixelFormat
 from backend.media.packet import Packet
 from backend.media.stream import CodecId, StreamInfo
 from backend.media.timebase import Timebase
+from backend.media.video.codec.probe import resolve_ffmpeg_path
 
 logger = get_logger(__name__)
 
@@ -38,6 +40,7 @@ class SwitchableDecoder:
 
     def __init__(self, decoder):
         from .probe import RecoveryPoint
+
         self.current = decoder
         self._pending = queue.Queue(maxsize=1)
         self._recovery = RecoveryPoint()
@@ -48,6 +51,7 @@ class SwitchableDecoder:
 
     def request_switch(self, factory):
         from concurrent.futures import Future
+
         future = Future()
         self._pending.put_nowait((factory, future))
         return future
@@ -55,7 +59,11 @@ class SwitchableDecoder:
     def decode(self, packet):
         self._recovery.observe(packet)
         candidate_packet = packet
-        recovery = self._recovery.recover(packet) if self._candidate is None and not self._pending.empty() else None
+        recovery = (
+            self._recovery.recover(packet)
+            if self._candidate is None and not self._pending.empty()
+            else None
+        )
         if recovery is not None:
             factory, future = self._pending.get_nowait()
             if future.set_running_or_notify_cancel():
@@ -116,8 +124,8 @@ def _process_diagnostics(codec) -> dict:
     exit_code = proc.poll()
     if exit_code is not None and codec._stderr_thread is not None:
         codec._stderr_thread.join(timeout=0.2)
-    return {"command": proc.args, "exit_code": exit_code,
-            "stderr": list(codec._stderr_tail.copy())}
+    return {"command": proc.args, "exit_code": exit_code, "stderr": list(codec._stderr_tail.copy())}
+
 
 START_CODE = b"\x00\x00\x01"
 START_CODE4 = b"\x00\x00\x00\x01"
@@ -127,20 +135,6 @@ NAL_AUD = 9
 
 
 # ---------------------------------------------------------------- 字节工具
-def write_all(sink, data: bytes) -> None:
-    """把 data 写满 sink。
-
-    无缓冲管道（``Popen(buffsize=0)`` 的 stdin）上的 ``write`` 可能只写一部分，
-    忽略返回值会静默丢字节，表现为「码流损坏 / TS 被截断」。
-    """
-    view = memoryview(data)
-    while view:
-        written = sink.write(view)
-        if not written:
-            raise OSError("管道写入返回 0")
-        view = view[written:]
-
-
 def unescape_nal(nal: bytes) -> bytes:
     """去掉防竞争字节（00 00 03 -> 00 00）。"""
     out = bytearray()
@@ -392,10 +386,14 @@ class FfmpegEncoderBase(BaseEncoder):
         """``-c:v`` 及之后的编码参数。"""
         cfg = self.config
         args = [
-            "-c:v", self.ffmpeg_encoder or cfg.encoder,
-            "-b:v", f"{cfg.bitrate_kbps}k",
-            "-g", str(cfg.gop),
-            "-bf", str(cfg.max_b_frames),
+            "-c:v",
+            self.ffmpeg_encoder or cfg.encoder,
+            "-b:v",
+            f"{cfg.bitrate_kbps}k",
+            "-g",
+            str(cfg.gop),
+            "-bf",
+            str(cfg.max_b_frames),
         ]
         if self.preset_supported:
             args += ["-preset", "veryfast" if "_qsv" in self.name else cfg.preset]
@@ -427,20 +425,27 @@ class FfmpegEncoderBase(BaseEncoder):
         input_pix_fmt = str(self.stream.metadata.get("pixel_format", "bgra"))
 
         cmd = [
-            cfg.ffmpeg_path,
+            resolve_ffmpeg_path(cfg.ffmpeg_path),
             "-hide_banner",
-            "-loglevel", "error",
+            "-loglevel",
+            "error",
             "-nostdin",
             *self.device_args(),
             *(["-vaapi_device", "/dev/dri/renderD128"] if self.name.endswith("_vaapi") else []),
-            "-f", "rawvideo",
-            "-pix_fmt", input_pix_fmt,
-            "-video_size", f"{width}x{height}",
-            "-framerate", f"{fps:g}",
-            "-i", "pipe:0",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            input_pix_fmt,
+            "-video_size",
+            f"{width}x{height}",
+            "-framerate",
+            f"{fps:g}",
+            "-i",
+            "pipe:0",
             "-an",
             *self.video_args(),
-            "-f", self.stream_format(),
+            "-f",
+            self.stream_format(),
             "pipe:1",
         ]
         logger.debug("启动编码后端(%s): %s", self.name, " ".join(cmd))
@@ -530,13 +535,7 @@ class FfmpegEncoderBase(BaseEncoder):
         proc = self._proc
         if proc is None:
             return []
-        try:
-            if proc.stdin and not proc.stdin.closed:
-                proc.stdin.close()
-        except (BrokenPipeError, OSError):
-            pass
-        if self._reader is not None:
-            self._reader.join(timeout=10)
+        finish_input(proc.stdin, self._reader)
         if self._stderr_thread is not None:
             self._stderr_thread.join(timeout=2)
 
@@ -547,17 +546,12 @@ class FfmpegEncoderBase(BaseEncoder):
 
     # ---- 内部 ----
     def _drain(self) -> list[Packet]:
-        output: list[Packet] = []
-        while True:
-            try:
-                output.append(self._out.get_nowait())
-            except queue.Empty:
-                break
-        return output
+        return drain_packets(self._out)
 
     def _read_loop(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None
         from .framing import VideoFramer
+
         framer = VideoFramer(self.codec)
         frame_duration = self._timestamp.ticks(1.0 / (self.stream.framerate or 30.0))
 
@@ -611,13 +605,19 @@ class FfmpegAmfEncoder(FfmpegEncoderBase):
         self._sent_frame = False
 
     def device_args(self):
-        return ["-init_hw_device", f"d3d11va=amf_gpu:{self.adapter_index}",
-                "-filter_hw_device", "amf_gpu"]
+        return [
+            "-init_hw_device",
+            f"d3d11va=amf_gpu:{self.adapter_index}",
+            "-filter_hw_device",
+            "amf_gpu",
+        ]
 
     def video_args(self):
         args = super().video_args()
         args[args.index("-pix_fmt") + 1] = "d3d11"
-        args[args.index("-b:v") + 1] = str(min(self.target_bitrate, self.config.bitrate_kbps * 1000))
+        args[args.index("-b:v") + 1] = str(
+            min(self.target_bitrate, self.config.bitrate_kbps * 1000)
+        )
         if self.config.on_demand_keyframes:
             args[args.index("-g") + 1] = str(2**31 - 1)
         return ["-vf", "format=nv12,hwupload", *args, "-flush_packets", "1", "-write_index", "0"]
@@ -635,8 +635,11 @@ class FfmpegAmfEncoder(FfmpegEncoderBase):
         self.force_keyframe = False
         self._sent_frame = True
         image = frame.to_av().to_ndarray(format="bgra")
-        output = super().encode(frame.with_data(memoryview(image), linesize=frame.width * 4,
-                                               pixel_format=PixelFormat.BGRA))
+        output = super().encode(
+            frame.with_data(
+                memoryview(image), linesize=frame.width * 4, pixel_format=PixelFormat.BGRA
+            )
+        )
         if output:
             return output
         try:
@@ -660,9 +663,16 @@ class FfmpegAmfEncoder(FfmpegEncoderBase):
             read = staticmethod(self._proc.stdout.read)
 
         try:
-            with av.open(Pipe(), format="nut", buffer_size=4096, options={
-                "probesize": "32", "analyzeduration": "1", "fpsprobesize": "0",
-            }) as container:
+            with av.open(
+                Pipe(),
+                format="nut",
+                buffer_size=4096,
+                options={
+                    "probesize": "32",
+                    "analyzeduration": "1",
+                    "fpsprobesize": "0",
+                },
+            ) as container:
                 stream = container.streams.video[0]
                 headers = stream.codec_context.extradata or b""
                 for packet in container.demux(stream):
@@ -671,8 +681,16 @@ class FfmpegAmfEncoder(FfmpegEncoderBase):
                     with self._pts_lock:
                         pts = self._pending_pts.popleft()
                     data = (headers if packet.is_keyframe else b"") + bytes(packet)
-                    self._out.put(Packet(data=data, codec=self.stream.codec, pts=pts, dts=pts,
-                                         timebase=self._timestamp, keyframe=packet.is_keyframe))
+                    self._out.put(
+                        Packet(
+                            data=data,
+                            codec=self.stream.codec,
+                            pts=pts,
+                            dts=pts,
+                            timebase=self._timestamp,
+                            keyframe=packet.is_keyframe,
+                        )
+                    )
         except Exception as exc:
             self._reader_error = str(exc)
             self._out.put(None)
@@ -730,33 +748,50 @@ class FfmpegDecoderBase(BaseDecoder):
 
         decoder_name = self.codec if self.name.endswith("_vaapi") else self.ffmpeg_decoder
         decode_args = ["-c:v", decoder_name] if decoder_name else []
-        filters = (("hwdownload", "format=nv12", "format=bgra")
-                   if self.name.endswith("_vaapi") else self.video_filters)
-        filter_args = (
-            ["-vf", ",".join(filters)] if filters else []
+        filters = (
+            ("hwdownload", "format=nv12", "format=bgra")
+            if self.name.endswith("_vaapi")
+            else self.video_filters
         )
+        filter_args = ["-vf", ",".join(filters)] if filters else []
         realtime_args = (
-            ["-probesize", "32", "-analyzeduration", "100000", "-fpsprobesize", "0",
-             "-flags", "low_delay",
-             *([] if self.hardware else ["-threads", "4", "-thread_type", "slice"])]
-            if self.config.realtime else []
+            [
+                "-probesize",
+                "32",
+                "-analyzeduration",
+                "100000",
+                "-fpsprobesize",
+                "0",
+                "-flags",
+                "low_delay",
+                *([] if self.hardware else ["-threads", "4", "-thread_type", "slice"]),
+            ]
+            if self.config.realtime
+            else []
         )
         cmd = [
-            self.config.ffmpeg_path,
+            resolve_ffmpeg_path(self.config.ffmpeg_path),
             "-hide_banner",
-            "-loglevel", "error",
+            "-loglevel",
+            "error",
             "-nostdin",
             *self.input_args,
             *realtime_args,
             *decode_args,
-            "-f", self.input_format,
-            "-i", "pipe:0",
+            "-f",
+            self.input_format,
+            "-i",
+            "pipe:0",
             "-an",
             *filter_args,
-            "-threads", "1",
-            "-fps_mode", "passthrough",
-            "-f", "rawvideo",
-            "-pix_fmt", "bgra",
+            "-threads",
+            "1",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgra",
             "pipe:1",
         ]
         logger.debug("启动解码后端(%s): %s", self.name, " ".join(cmd))
@@ -795,7 +830,9 @@ class FfmpegDecoderBase(BaseDecoder):
         with self._output_ready:
             if self.config.realtime and len(self._pending_pts) >= self._max_pending_frames:
                 ready = self._output_ready.wait_for(
-                    lambda: len(self._pending_pts) < self._max_pending_frames or self._aborted or self._reader_error,
+                    lambda: len(self._pending_pts) < self._max_pending_frames
+                    or self._aborted
+                    or self._reader_error,
                     timeout=5,
                 )
                 if not ready or self._aborted or self._reader_error:
@@ -815,13 +852,7 @@ class FfmpegDecoderBase(BaseDecoder):
         proc = self._proc
         if proc is None:
             return []
-        try:
-            if proc.stdin and not proc.stdin.closed:
-                proc.stdin.close()
-        except (BrokenPipeError, OSError):
-            pass
-        if self._reader is not None:
-            self._reader.join(timeout=10)
+        finish_input(proc.stdin, self._reader)
 
         frames = self._drain(wait=None)
         if self._reader_error:
@@ -886,7 +917,9 @@ class FfmpegDecoderBase(BaseDecoder):
 
     def _build_frame(self, data: bytes) -> Frame:
         with self._output_ready:
-            pts, entered = self._pending_pts.popleft() if self._pending_pts else (0, time.perf_counter())
+            pts, entered = (
+                self._pending_pts.popleft() if self._pending_pts else (0, time.perf_counter())
+            )
             self._output_ready.notify_all()
         self.output_wait_ms.append((time.perf_counter() - entered) * 1000)
         return Frame(
@@ -914,7 +947,10 @@ class FfmpegDecoderBase(BaseDecoder):
                 if offset == self._frame_size:
                     frame = self._build_frame(bytes(buf))
                     offset = 0
-                    if self._discard_before_pts is not None and frame.pts < self._discard_before_pts:
+                    if (
+                        self._discard_before_pts is not None
+                        and frame.pts < self._discard_before_pts
+                    ):
                         continue
                     if self.output_callback is not None:
                         self.output_callback(frame)

@@ -180,9 +180,7 @@ class WebSocketControlChannel(ControlChannel):
         if "101" not in header_text.splitlines()[0]:
             raise NetworkError("WebSocket 握手失败", detail=header_text.splitlines()[0])
 
-        expected = base64.b64encode(
-            hashlib.sha1((key + GUID).encode()).digest()
-        ).decode()
+        expected = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
         if f"sec-websocket-accept: {expected}".lower() not in header_text.lower():
             raise NetworkError("WebSocket Accept 校验失败")
 
@@ -245,6 +243,7 @@ class WebSocketControlChannel(ControlChannel):
             logger.debug("WebSocket 读循环结束: %s", exc)
         finally:
             self.state = ChannelState.CLOSED
+
 
 def build_accept_key(client_key: str) -> str:
     """按 RFC 6455 计算 ``Sec-WebSocket-Accept``。"""

@@ -10,6 +10,29 @@ permissions:
   contents: read
 
 jobs:
+  quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install project Ruff version
+        run: |
+          python - <<'PY'
+          import subprocess, sys, tomllib
+          with open('pyproject.toml', 'rb') as file:
+              dev = tomllib.load(file)['project']['optional-dependencies']['dev']
+          ruff, = [dep for dep in dev if dep.startswith('ruff==')]
+          subprocess.check_call([sys.executable, '-m', 'pip', 'install', ruff])
+          PY
+      - name: Check Python correctness and formatting
+        run: |
+          files=(backend frontend scripts tests main.py)
+          python -m ruff check "${files[@]}"
+          python -m ruff format --check "${files[@]}"
+
   test:
     runs-on: windows-latest
     timeout-minutes: 25

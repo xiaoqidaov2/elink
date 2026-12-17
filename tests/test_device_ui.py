@@ -15,37 +15,61 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt, QTimer
 from PySide6.QtGui import QMouseEvent, QPainter, QPixmap
-from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLabel, QLineEdit, QPushButton, QStyle, QStyleOptionSlider
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialogButtonBox,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QStyle,
+    QStyleOptionSlider,
+)
 
-from frontend.desktop import icons
 from backend.platform import Platform, PlatformInfo
-from frontend.desktop.discovery import DiscoveryService
+from frontend.desktop import icons
 from frontend.desktop.connection import DesktopConnection
+from frontend.desktop.discovery import DiscoveryService
 from frontend.desktop.service import HostSettings, SessionService, ViewerSettings
 from frontend.desktop.settings import UiSettings
 from frontend.desktop.theme import apply_theme
 from frontend.desktop.ui.devices_page import ComputerName, DevicesPage
-from frontend.desktop.ui.window import MainWindow, PAGE_INDEX
 from frontend.desktop.ui.stream_window import PictureDialog
 from frontend.desktop.ui.widgets import ClickableCard
+from frontend.desktop.ui.window import PAGE_INDEX, MainWindow
 
 APP = QApplication.instance() or QApplication([])
 apply_theme(APP)
 
+
 def hover_action(menu, action):
     point = menu.actionGeometry(action).center()
-    APP.sendEvent(menu, QMouseEvent(
-        QEvent.Type.MouseMove, QPointF(point), QPointF(menu.mapToGlobal(point)),
-        Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+    APP.sendEvent(
+        menu,
+        QMouseEvent(
+            QEvent.Type.MouseMove,
+            QPointF(point),
+            QPointF(menu.mapToGlobal(point)),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        ),
+    )
     QTest.qWait(350)
 
 
 def save_menu_view(stream, name):
-    widgets = [stream] + [menu for menu in
-                          (stream.panel, stream.picture_menu, stream.resolution_menu,
-                           stream.bitrate_menu, stream.mouse_menu)
-                          if menu.isVisible()]
+    widgets = [stream] + [
+        menu
+        for menu in (
+            stream.panel,
+            stream.picture_menu,
+            stream.resolution_menu,
+            stream.bitrate_menu,
+            stream.mouse_menu,
+        )
+        if menu.isVisible()
+    ]
     bounds = stream.frameGeometry()
     for widget in widgets[1:]:
         bounds = bounds.united(widget.frameGeometry())
@@ -58,6 +82,7 @@ def save_menu_view(stream, name):
     output = Path(__file__).resolve().parents[1] / "out" / f"20261118-menu-{name}.png"
     output.parent.mkdir(exist_ok=True)
     pixmap.save(str(output))
+
 
 PEER = {
     "id": "a" * 16,
@@ -102,15 +127,19 @@ class DisplayModeTests(unittest.TestCase):
 
 class DevicePageTests(unittest.TestCase):
     def test_legacy_extension_does_not_add_a_pairing_menu(self):
-        self.page.open_peer(PEER['id'])
+        self.page.open_peer(PEER["id"])
         self.page.set_peers([dict(PEER, pair_tls=True)])
-        self.assertEqual([action.text() for action in self.page.menu.actions()], ['设备信息'])
+        self.assertEqual([action.text() for action in self.page.menu.actions()], ["设备信息"])
         self.assertFalse(self.requests)
 
     def setUp(self):
-        if sys.platform != 'win32':
-            self.enterContext(patch('frontend.desktop.ui.devices_page.detect',
-                                    return_value=PlatformInfo(Platform.WINDOWS, 'x86_64')))
+        if sys.platform != "win32":
+            self.enterContext(
+                patch(
+                    "frontend.desktop.ui.devices_page.detect",
+                    return_value=PlatformInfo(Platform.WINDOWS, "x86_64"),
+                )
+            )
         self.page = DevicesPage(local_name="Local computer")
         self.page.set_peers([PEER])
         self.requests = []
@@ -135,9 +164,12 @@ class DevicePageTests(unittest.TestCase):
         self.assertEqual([control for _, control in self.requests], [True, False])
 
     def test_confirming_device_cannot_be_watched_until_ready(self):
-        self.page.open_peer(PEER['id'])
-        for state, hint in (({'confirmation': 'pending'}, '确认'), ({'confirmation': 'timeout'}, '刷新'),
-                            ({'busy': True}, '使用中')):
+        self.page.open_peer(PEER["id"])
+        for state, hint in (
+            ({"confirmation": "pending"}, "确认"),
+            ({"confirmation": "timeout"}, "刷新"),
+            ({"busy": True}, "使用中"),
+        ):
             self.page.set_peers([{**PEER, **state}])
             self.assertIn(hint, self.page.connection_hint.text())
             self.assertFalse(self.page.watch_button.isEnabled())
@@ -149,14 +181,17 @@ class DevicePageTests(unittest.TestCase):
         self.assertEqual(len(self.requests), 1)
 
     def test_linux_can_control_supported_remote_host_but_not_viewer_only_peer(self):
-        self.enterContext(patch.dict(os.environ, WAYLAND_DISPLAY='wayland-0'))
-        with patch('frontend.desktop.ui.devices_page.detect', return_value=PlatformInfo(Platform.LINUX, 'x86_64')):
-            self.page.open_peer(PEER['id'])
+        self.enterContext(patch.dict(os.environ, WAYLAND_DISPLAY="wayland-0"))
+        with patch(
+            "frontend.desktop.ui.devices_page.detect",
+            return_value=PlatformInfo(Platform.LINUX, "x86_64"),
+        ):
+            self.page.open_peer(PEER["id"])
             self.assertTrue(self.page.enter_button.isEnabled())
             self.page._request_connection(True)
             self.page.watch_button.click()
             self.assertEqual([mode for _, mode in self.requests], [True, False])
-            viewer_only = {**PEER, 'roles': ['viewer']}
+            viewer_only = {**PEER, "roles": ["viewer"]}
             self.page.set_peers([viewer_only])
             self.assertFalse(self.page.enter_button.isEnabled())
             self.assertFalse(self.page.watch_button.isEnabled())
@@ -215,14 +250,24 @@ class DevicePageTests(unittest.TestCase):
         self.assertFalse(self.requests)
 
     def test_remote_device_info_shows_secondary_network_address(self):
-        self.page.set_peers([{**PEER, "addresses": [
-            {"ip": PEER["ip"], "interface": "Ethernet"},
-            {"ip": "100.64.0.3", "interface": "Virtual adapter"},
-        ]}])
+        self.page.set_peers(
+            [
+                {
+                    **PEER,
+                    "addresses": [
+                        {"ip": PEER["ip"], "interface": "Ethernet"},
+                        {"ip": "100.64.0.3", "interface": "Virtual adapter"},
+                    ],
+                }
+            ]
+        )
         self.page.open_peer(PEER["id"])
-        with patch("frontend.desktop.ui.devices_page.QMessageBox.exec", return_value=0), patch(
-            "frontend.desktop.ui.devices_page.QMessageBox.setInformativeText"
-        ) as informative_text:
+        with (
+            patch("frontend.desktop.ui.devices_page.QMessageBox.exec", return_value=0),
+            patch(
+                "frontend.desktop.ui.devices_page.QMessageBox.setInformativeText"
+            ) as informative_text,
+        ):
             self.page.show_selected_info()
         self.assertIn("Virtual adapter：100.64.0.3", informative_text.call_args.args[0])
 
@@ -254,7 +299,14 @@ class DevicePageTests(unittest.TestCase):
             self.assertGreater(self.page.enter_button.width(), 700)
             self.assertEqual(self.page.detail_name.text(), PEER["name"])
         self.assertFalse(self.page.enter_button._wallpaper.isNull())
-        for name in ("log-out", "ellipsis-vertical", "info", "search", "arrow-right", "layout-grid"):
+        for name in (
+            "log-out",
+            "ellipsis-vertical",
+            "info",
+            "search",
+            "arrow-right",
+            "layout-grid",
+        ):
             self.assertFalse(icons.icon(name).isNull(), name)
 
     def test_local_computer_name_has_visible_space(self):
@@ -281,9 +333,12 @@ class DevicePageTests(unittest.TestCase):
     def test_offline_device_information_does_not_claim_connection_is_open(self):
         self.page.open_peer(PEER["id"])
         self.page.set_peers([])
-        with patch("frontend.desktop.ui.devices_page.QMessageBox.exec", return_value=0), patch(
-            "frontend.desktop.ui.devices_page.QMessageBox.setInformativeText"
-        ) as informative_text:
+        with (
+            patch("frontend.desktop.ui.devices_page.QMessageBox.exec", return_value=0),
+            patch(
+                "frontend.desktop.ui.devices_page.QMessageBox.setInformativeText"
+            ) as informative_text,
+        ):
             self.page.show_selected_info()
         self.assertIn("设备状态：离线", informative_text.call_args.args[0])
         self.assertIn("桌面连接：设备离线", informative_text.call_args.args[0])
@@ -292,25 +347,31 @@ class DevicePageTests(unittest.TestCase):
 class WindowConnectionTests(unittest.TestCase):
     def test_remember_is_explicit_and_not_available_in_plain_sessions(self):
         conn = self.window.connection
-        with patch.object(conn, 'socket', MagicMock()), patch.object(conn, 'answer_share') as answer:
-            self.window._approve_share('single', False)
+        with (
+            patch.object(conn, "socket", MagicMock()),
+            patch.object(conn, "answer_share") as answer,
+        ):
+            self.window._approve_share("single", False)
             prompt = self.window._share_prompt
             self.assertIsNone(prompt.checkBox())
             prompt.reject()
-            answer.assert_called_once_with('single', 'deny')
-            with patch.object(conn, '_tls', MagicMock(code='1234 ABCD')):
-                self.window._approve_share('next', True)
+            answer.assert_called_once_with("single", "deny")
+            with patch.object(conn, "_tls", MagicMock(code="1234 ABCD")):
+                self.window._approve_share("next", True)
                 prompt = self.window._share_prompt
-                self.assertIn('1234 ABCD', prompt.informativeText())
+                self.assertIn("1234 ABCD", prompt.informativeText())
                 self.assertFalse(prompt.checkBox().isChecked())
                 prompt.checkBox().setChecked(True)
-                next(b for b in prompt.buttons() if b.text() == '仅观看').click()
-                answer.assert_called_with('next', 'view', remember=True)
+                next(b for b in prompt.buttons() if b.text() == "仅观看").click()
+                answer.assert_called_with("next", "view", remember=True)
 
     def test_clear_access_requires_confirmation(self):
         from PySide6.QtWidgets import QMessageBox
-        with patch.object(self.window.connection, 'forget_access') as clear, \
-                patch.object(QMessageBox, 'question', side_effect=[QMessageBox.No, QMessageBox.Yes]):
+
+        with (
+            patch.object(self.window.connection, "forget_access") as clear,
+            patch.object(QMessageBox, "question", side_effect=[QMessageBox.No, QMessageBox.Yes]),
+        ):
             self.window.settings_page.clear_access.click()
             clear.assert_not_called()
             self.window.settings_page.clear_access.click()
@@ -319,75 +380,91 @@ class WindowConnectionTests(unittest.TestCase):
     def test_settings_omit_discovery_and_trust_but_device_status_still_updates(self):
         page = self.window.settings_page
         labels = [label.text() for label in page.findChildren(QLabel)]
-        self.assertIn('常规', labels)
-        self.assertIn('数据与诊断', labels)
-        self.assertFalse({'可信设备', '设备发现'} & set(labels))
-        self.assertNotIn('管理可信设备', [b.text() for b in page.findChildren(QPushButton)])
-        with patch.object(self.window.devices_page, 'set_discovery_state') as update:
-            self.window._on_discovery_status('发现服务已开启。')
+        self.assertIn("常规", labels)
+        self.assertIn("数据与诊断", labels)
+        self.assertFalse({"可信设备", "设备发现"} & set(labels))
+        self.assertNotIn("管理可信设备", [b.text() for b in page.findChildren(QPushButton)])
+        with patch.object(self.window.devices_page, "set_discovery_state") as update:
+            self.window._on_discovery_status("发现服务已开启。")
             update.assert_called_once_with(self.window.discovery.running)
 
     def test_disable_host_input_releases_and_cannot_auto_upgrade(self):
         window = self.window
         conn = window.connection
-        conn.phase, conn.role = 'active', 'host'
+        conn.phase, conn.role = "active", "host"
         conn._control = conn._control_granted = True
-        with patch.object(window.service, 'set_host_control') as release, patch.object(conn, '_send') as send:
+        with (
+            patch.object(window.service, "set_host_control") as release,
+            patch.object(conn, "_send") as send,
+        ):
             window.host_page.allow_inject.setChecked(False)
             self.assertFalse(conn._control or conn._control_granted or conn.host.allow_inject)
             release.assert_called_once_with(False)
-            send.assert_called_once_with('mode', control=False)
+            send.assert_called_once_with("mode", control=False)
             window.host_page.allow_inject.setChecked(True)
             self.assertFalse(conn._control)
-        conn.phase, conn.role = 'idle', ''
+        conn.phase, conn.role = "idle", ""
 
     def test_capture_menu_uses_host_choices_and_confirms_only_after_frame(self):
-        self.assertFalse(hasattr(self.window.settings_page, 'capture_backend'))
+        self.assertFalse(hasattr(self.window.settings_page, "capture_backend"))
         self.window._session_connected(ViewerSettings())
         stream, connection = self.window._stream_window, self.window.connection
-        connection.role, connection.phase = 'viewer', 'active'
+        connection.role, connection.phase = "viewer", "active"
         self.window._connection_changed()
         self.window._edit_stream_picture()
         self.assertFalse(stream.capture_menu.menuAction().isEnabled())
-        self.assertEqual([a.text() for a in stream.picture_menu.actions()][-3:],
-                         ['视频编解码', '桌面采集方式（被控端）', '显示方式'])
-        connection.capture_choices = ('auto', 'wgc', 'dxgi')
-        connection.capture_actual = 'gdi'
+        self.assertEqual(
+            [a.text() for a in stream.picture_menu.actions()][-3:],
+            ["视频编解码", "桌面采集方式（被控端）", "显示方式"],
+        )
+        connection.capture_choices = ("auto", "wgc", "dxgi")
+        connection.capture_actual = "gdi"
         connection.capture_changed.emit()
         actions = {a.data(): a for a in stream.capture_choices.actions()}
-        self.assertEqual(set(actions), {'auto', 'd3d11', 'dxcam', 'dxgi', 'wgc'})
-        self.assertFalse(actions['dxcam'].isEnabled())
-        self.assertEqual(stream.capture_status.text(), '当前使用：GDI')
-        with patch.object(connection, 'configure') as submit:
-            actions['auto'].trigger()
-            actions['wgc'].trigger()
-            self.assertTrue(actions['auto'].isChecked())
-            connection._desired_capture = 'wgc'
+        self.assertEqual(set(actions), {"auto", "d3d11", "dxcam", "dxgi", "wgc"})
+        self.assertFalse(actions["dxcam"].isEnabled())
+        self.assertEqual(stream.capture_status.text(), "当前使用：GDI")
+        with patch.object(connection, "configure") as submit:
+            actions["auto"].trigger()
+            actions["wgc"].trigger()
+            self.assertTrue(actions["auto"].isChecked())
+            connection._desired_capture = "wgc"
             connection.capture_changed.emit()
-            self.assertIn('切换中', stream.capture_status.text())
-            actions['wgc'].trigger()
-            connection._desired_capture = 'auto'
+            self.assertIn("切换中", stream.capture_status.text())
+            actions["wgc"].trigger()
+            connection._desired_capture = "auto"
             connection.changed.emit()
-            self.assertNotIn('切换中', stream.capture_status.text())
-            submit.assert_called_once_with({'capture_backend': 'wgc'})
+            self.assertNotIn("切换中", stream.capture_status.text())
+            submit.assert_called_once_with({"capture_backend": "wgc"})
 
     def setUp(self):
         self.mocks = ExitStack()
         self.addCleanup(self.mocks.close)
-        if sys.platform != 'win32':
-            for module in ('window', 'devices_page', 'stream_window'):
-                self.enterContext(patch(f'frontend.desktop.ui.{module}.detect',
-                                        return_value=PlatformInfo(Platform.WINDOWS, 'x86_64')))
-        self.mocks.enter_context(patch("frontend.desktop.ui.window.user_settings.load",
-                                      return_value=(HostSettings(), ViewerSettings())))
-        self.mocks.enter_context(patch("frontend.desktop.ui.window.user_settings.load_ui",
-                                      return_value=UiSettings()))
+        if sys.platform != "win32":
+            for module in ("window", "devices_page", "stream_window"):
+                self.enterContext(
+                    patch(
+                        f"frontend.desktop.ui.{module}.detect",
+                        return_value=PlatformInfo(Platform.WINDOWS, "x86_64"),
+                    )
+                )
+        self.mocks.enter_context(
+            patch(
+                "frontend.desktop.ui.window.user_settings.load",
+                return_value=(HostSettings(), ViewerSettings()),
+            )
+        )
+        self.mocks.enter_context(
+            patch("frontend.desktop.ui.window.user_settings.load_ui", return_value=UiSettings())
+        )
         self.save_settings = self.mocks.enter_context(
             patch("frontend.desktop.ui.window.user_settings.save", return_value=True)
         )
         self.mocks.enter_context(patch.object(MainWindow, "_apply_ui_settings"))
         self.mocks.enter_context(patch.object(SessionService, "displays", return_value=[]))
-        self.peers = self.mocks.enter_context(patch.object(DiscoveryService, "peers", return_value=[PEER]))
+        self.peers = self.mocks.enter_context(
+            patch.object(DiscoveryService, "peers", return_value=[PEER])
+        )
         self.start_viewer = self.mocks.enter_context(patch.object(SessionService, "start_viewer"))
         self.request = self.mocks.enter_context(patch.object(DesktopConnection, "connect_peer"))
         self.window = MainWindow(auto_refresh=False)
@@ -458,6 +535,7 @@ class WindowConnectionTests(unittest.TestCase):
         def connect(*_):
             self.window.connection.role = "viewer"
             self.window.connection.phase = "connecting"
+
         self.request.side_effect = connect
         self.window.devices_page.enter_button.click()
         stream = self.window._stream_window
@@ -473,6 +551,7 @@ class WindowConnectionTests(unittest.TestCase):
 
     def test_picture_restart_preserves_window_and_last_frame(self):
         from frontend.desktop.diagnostics import _synthetic_frame
+
         self.window._session_connected(ViewerSettings(control_enabled=True))
         stream = self.window._stream_window
         stream.set_frame(_synthetic_frame(0))
@@ -490,9 +569,11 @@ class WindowConnectionTests(unittest.TestCase):
     def test_watch_ack_and_preferences_update_window_service_and_saved_settings(self):
         self.window._session_connected(ViewerSettings(control_enabled=True))
         stream = self.window._stream_window
-        with patch.object(self.window.service, "set_control_enabled") as control, patch.object(
-            self.window.service, "set_clipboard_enabled"
-        ), patch.object(self.window.service, "set_gamepad_enabled"):
+        with (
+            patch.object(self.window.service, "set_control_enabled") as control,
+            patch.object(self.window.service, "set_clipboard_enabled"),
+            patch.object(self.window.service, "set_gamepad_enabled"),
+        ):
             self.window._mode_applied(False)
             control.assert_called_once()
         self.assertFalse(hasattr(stream, "watch_toggled"))
@@ -534,22 +615,60 @@ class WindowConnectionTests(unittest.TestCase):
         self.window._connection_changed()
         self.assertTrue(self.window.devices_page.enter_button.isEnabled())
 
-    def test_picture_is_saved_after_applied_signal(self):
-        self.window._picture_applied({
-            "width": 1280, "height": 720, "fps": 60, "bitrate_kbps": 6500,
-        })
+    def test_device_session_cannot_replace_global_picture_or_other_peer(self):
         from frontend.desktop import settings
+
+        window = self.window
+        defaults = window._viewer_settings
+        original = settings.saved_picture(defaults)
+        defaults.picture_preferences["b"] = {**original, "fps": 60}
+        live = settings.for_device(defaults, "a")
+        live.stream_fps, live.session_token, live.decoder = 90, "transient", "hevc"
+        live.control_enabled = False
+        window.connection._peer = {"id": "a"}
+        window.connection._viewer = live
+        window._session_connected(live)
+        window._picture_applied(settings.saved_picture(live))
+        saved = self.save_settings.call_args.args[1]
+        self.assertEqual(settings.saved_picture(saved), original)
+        self.assertEqual(saved.session_token, "")
+        self.assertEqual(saved.decoder, defaults.decoder)
+        self.assertFalse(window._stream_window._control_enabled)
+        self.assertEqual(settings.for_device(saved, "a").stream_fps, 90)
+        self.assertEqual(settings.for_device(saved, "b").stream_fps, 60)
+        self.assertEqual(settings.saved_picture(settings.for_device(saved, "c")), original)
+        live.stream_fps = 30
+        window._picture_applied(settings.saved_picture(live))
+        self.assertEqual(settings.for_device(window._viewer_settings, "a").stream_fps, 90)
+        window.connection._peer = {}
+        self.assertFalse(window.connection.remember_initial_picture(saved))
+        self.assertIs(window.connection.merge_device_preferences(saved), saved)
+
+    def test_picture_is_saved_after_applied_signal(self):
+        self.window._picture_applied(
+            {
+                "width": 1280,
+                "height": 720,
+                "fps": 60,
+                "bitrate_kbps": 6500,
+            }
+        )
+        from frontend.desktop import settings
+
         saved = settings.save.call_args.args[1]
         self.assertEqual(saved.stream_width, 1280)
         self.assertEqual(saved.stream_bitrate_kbps, 6500)
 
     def test_picture_controls_stage_values_until_apply(self):
         dialog = PictureDialog({"width": 1920, "height": 1080, "fps": 30, "bitrate_kbps": 4000})
-        self.assertEqual([dialog.fps.itemData(i) for i in range(dialog.fps.count())],
-                         [30, 60, 90, 120])
+        self.assertEqual(
+            [dialog.fps.itemData(i) for i in range(dialog.fps.count())], [30, 60, 90, 120]
+        )
         self.assertEqual(dialog.fps.currentData(), 30)
-        self.assertEqual((dialog.bitrate.minimum(), dialog.bitrate.maximum(),
-                          dialog.bitrate.singleStep()), (1, 50, 1))
+        self.assertEqual(
+            (dialog.bitrate.minimum(), dialog.bitrate.maximum(), dialog.bitrate.singleStep()),
+            (1, 50, 1),
+        )
         dialog.fps.setCurrentIndex(dialog.fps.findData(120))
         dialog.bitrate.setValue(50)
         self.assertEqual(dialog.picture()["fps"], 120)
@@ -618,14 +737,23 @@ class WindowConnectionTests(unittest.TestCase):
             self.assertTrue(stream.resolution_menu.isVisible())
             for menu in (stream.panel, stream.picture_menu, stream.resolution_menu):
                 self.assertTrue(available.contains(menu.frameGeometry()), menu.frameGeometry())
-            self.assertFalse(stream.panel.frameGeometry().intersects(stream.resolution_menu.frameGeometry()))
-            choice = next(action for action in stream.resolution_choices.actions()
-                          if action.data() == (2560, 1440))
+            self.assertFalse(
+                stream.panel.frameGeometry().intersects(stream.resolution_menu.frameGeometry())
+            )
+            choice = next(
+                action
+                for action in stream.resolution_choices.actions()
+                if action.data() == (2560, 1440)
+            )
             save_menu_view(stream, "picture")
-            QTest.mouseClick(stream.resolution_menu, Qt.MouseButton.LeftButton,
-                             pos=stream.resolution_menu.actionGeometry(choice).center())
+            QTest.mouseClick(
+                stream.resolution_menu,
+                Qt.MouseButton.LeftButton,
+                pos=stream.resolution_menu.actionGeometry(choice).center(),
+            )
             configure.assert_called_once_with(
-                {"width": 2560, "height": 1440, "fps": 30, "bitrate_kbps": 4000})
+                {"width": 2560, "height": 1440, "fps": 30, "bitrate_kbps": 4000}
+            )
             self.assertTrue(stream.panel.isVisible())
             self.assertTrue(stream.resolution_menu.isVisible())
             configure.reset_mock()
@@ -634,9 +762,16 @@ class WindowConnectionTests(unittest.TestCase):
             self.assertEqual(stream.bitrate.value(), 4)
             option = QStyleOptionSlider()
             stream.bitrate.initStyleOption(option)
-            handle = stream.bitrate.style().subControlRect(
-                QStyle.ComplexControl.CC_Slider, option, QStyle.SubControl.SC_SliderHandle,
-                stream.bitrate).center()
+            handle = (
+                stream.bitrate.style()
+                .subControlRect(
+                    QStyle.ComplexControl.CC_Slider,
+                    option,
+                    QStyle.SubControl.SC_SliderHandle,
+                    stream.bitrate,
+                )
+                .center()
+            )
             end = stream.bitrate.rect().center()
             QTest.mousePress(stream.bitrate, Qt.MouseButton.LeftButton, pos=handle)
             QTest.mouseMove(stream.bitrate, end)
@@ -644,14 +779,19 @@ class WindowConnectionTests(unittest.TestCase):
             QTest.mouseRelease(stream.bitrate, Qt.MouseButton.LeftButton, pos=end)
             self.assertGreater(stream.bitrate.value(), 4)
             configure.assert_called_once()
-            self.assertEqual(configure.call_args.args[0]["bitrate_kbps"], stream.bitrate.value() * 1000)
+            self.assertEqual(
+                configure.call_args.args[0]["bitrate_kbps"], stream.bitrate.value() * 1000
+            )
             self.assertTrue(stream.bitrate_menu.isVisible())
-            outside = stream.bitrate_menu.mapFromGlobal(stream.mapToGlobal(QPoint(5, stream.height() - 5)))
+            outside = stream.bitrate_menu.mapFromGlobal(
+                stream.mapToGlobal(QPoint(5, stream.height() - 5))
+            )
             QTest.mouseClick(stream.bitrate_menu, Qt.MouseButton.LeftButton, pos=outside)
             self.assertFalse(stream.panel.isVisible())
 
     def test_volume_submenu_and_resolution_status(self):
         import numpy as np
+
         from backend.media.audio.playback.windows.wasapi_playback import WasapiPlayback
         from backend.media.frame import Frame
 
@@ -664,11 +804,18 @@ class WindowConnectionTests(unittest.TestCase):
         self.assertTrue(stream.volume_menu.isVisible())
         slider = stream.volume
         self.assertEqual(slider.layoutDirection(), Qt.LayoutDirection.LeftToRight)
-        self.assertTrue(stream.volume_menu.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground))
+        self.assertTrue(
+            stream.volume_menu.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        )
         option = QStyleOptionSlider()
         slider.initStyleOption(option)
-        handle = slider.style().subControlRect(
-            QStyle.ComplexControl.CC_Slider, option, QStyle.SubControl.SC_SliderHandle, slider).center()
+        handle = (
+            slider.style()
+            .subControlRect(
+                QStyle.ComplexControl.CC_Slider, option, QStyle.SubControl.SC_SliderHandle, slider
+            )
+            .center()
+        )
         self.assertGreater(handle.x(), slider.width() // 2)
         playback = WasapiPlayback()
         with patch.object(self.window.service, "_audio_output", playback):
@@ -696,8 +843,11 @@ class WindowConnectionTests(unittest.TestCase):
         self.window.connection.role, self.window.connection.phase = "viewer", "selection"
         self.window._edit_picture()
         dialog = self.window._picture_dialog
-        with patch.object(self.window.connection, "configure",
-                          side_effect=lambda _: self.window._close_stream_window()) as configure:
+        with patch.object(
+            self.window.connection,
+            "configure",
+            side_effect=lambda _: self.window._close_stream_window(),
+        ) as configure:
             dialog.accept()
             configure.assert_called_once()
         self.assertIsNone(self.window._picture_dialog)
@@ -718,12 +868,15 @@ class WindowConnectionTests(unittest.TestCase):
 
     def test_picture_controls_map_legacy_values(self):
         for fps, bitrate, expected_fps, expected_bitrate in (
-            (5, 300, 30, 1000), (45, 6500, 30, 6000),
-            (80, 20000, 90, 20000), (120, 51000, 120, 50000),
+            (5, 300, 30, 1000),
+            (45, 6500, 30, 6000),
+            (80, 20000, 90, 20000),
+            (120, 51000, 120, 50000),
         ):
             with self.subTest(fps=fps, bitrate=bitrate):
-                dialog = PictureDialog({"width": 1920, "height": 1080,
-                                        "fps": fps, "bitrate_kbps": bitrate})
+                dialog = PictureDialog(
+                    {"width": 1920, "height": 1080, "fps": fps, "bitrate_kbps": bitrate}
+                )
                 self.assertEqual(dialog.picture()["fps"], expected_fps)
                 self.assertEqual(dialog.picture()["bitrate_kbps"], expected_bitrate)
                 dialog.close()
@@ -732,26 +885,37 @@ class WindowConnectionTests(unittest.TestCase):
         connection = self.window.connection
         connection._codec_enabled = True
         connection.phase = "active"
-        connection._peer_caps = {"encoders": {
-            "h264_nvenc": {"codec": "h264", "state": "available"},
-            "libx265": {"codec": "hevc", "state": "available"},
-        }, "decoders": {}}
-        self.window.service.codec_capabilities = {"encoders": {}, "decoders": {
-            "h264": {"codec": "h264", "state": "available"},
-            "hevc": {"codec": "hevc", "state": "available"},
-            "hevc_pyav": {"codec": "hevc", "state": "available"},
-        }}
-        dialog = PictureDialog({"width": 1920, "height": 1080, "fps": 30, "bitrate_kbps": 4000},
-                               connection=connection)
+        connection._peer_caps = {
+            "encoders": {
+                "h264_nvenc": {"codec": "h264", "state": "available"},
+                "libx265": {"codec": "hevc", "state": "available"},
+            },
+            "decoders": {},
+        }
+        self.window.service.codec_capabilities = {
+            "encoders": {},
+            "decoders": {
+                "h264": {"codec": "h264", "state": "available"},
+                "hevc": {"codec": "hevc", "state": "available"},
+                "hevc_pyav": {"codec": "hevc", "state": "available"},
+            },
+        }
+        dialog = PictureDialog(
+            {"width": 1920, "height": 1080, "fps": 30, "bitrate_kbps": 4000}, connection=connection
+        )
         dialog.codec.setCurrentIndex(dialog.codec.findData("hevc"))
         self.assertEqual(dialog.picture()["codec"], "hevc")
-        decoder = dialog.codec_implementations['decoder']
-        self.assertEqual([decoder.itemText(i) for i in range(decoder.count())], ['自动', '软件 · hevc'])
+        decoder = dialog.codec_implementations["decoder"]
+        self.assertEqual(
+            [decoder.itemText(i) for i in range(decoder.count())], ["自动", "软件 · hevc"]
+        )
         encoder = dialog.codec_implementations["encoder"]
         self.assertEqual([encoder.itemData(i) for i in range(encoder.count())], ["auto", "libx265"])
         self.assertEqual(dialog.picture()["encoder"], "auto")
         self.assertNotIn("transport", dialog.picture())
-        self.assertEqual([dialog.codec.itemData(i) for i in range(dialog.codec.count())], ["av1", "h264", "hevc"])
+        self.assertEqual(
+            [dialog.codec.itemData(i) for i in range(dialog.codec.count())], ["av1", "h264", "hevc"]
+        )
         self.assertFalse(dialog.codec.model().item(0).isEnabled())
         self.assertTrue(dialog.codec.model().item(2).isEnabled())
         self.assertFalse(hasattr(dialog, "refresh_button"))
@@ -766,35 +930,50 @@ class WindowConnectionTests(unittest.TestCase):
         connection = self.window.connection
         connection.role, connection.phase, connection._codec_enabled = "viewer", "active", True
         connection._applied_options = {"codec": "h264", "decoder": "h264"}
-        connection._peer_caps = {"encoders": {
-            "h264_nvenc": {"codec": "h264", "state": "available"},
-            "libx265": {"codec": "hevc", "state": "available"},
-            "libsvtav1": {"codec": "av1", "state": "available"},
-        }, "decoders": {"h264_cuvid": {"codec": "h264", "state": "available"}}}
+        connection._peer_caps = {
+            "encoders": {
+                "h264_nvenc": {"codec": "h264", "state": "available"},
+                "libx265": {"codec": "hevc", "state": "available"},
+                "libsvtav1": {"codec": "av1", "state": "available"},
+            },
+            "decoders": {"h264_cuvid": {"codec": "h264", "state": "available"}},
+        }
         self.window.service.codec_capabilities = {
             "encoders": {"libx264": {"codec": "h264", "state": "available"}},
-            "decoders": {codec: {"codec": codec, "state": "available"}
-                         for codec in ("h264", "hevc", "av1")},
+            "decoders": {
+                codec: {"codec": codec, "state": "available"} for codec in ("h264", "hevc", "av1")
+            },
         }
         picture = {"width": 1920, "height": 1080, "fps": 60, "bitrate_kbps": 4000}
         stream = self.window._stream_window
         stream.set_session_active(True)
-        self.window.service.codec_capabilities['decoders']['hevc_pyav'] = {'codec': 'hevc', 'state': 'available'}
+        self.window.service.codec_capabilities["decoders"]["hevc_pyav"] = {
+            "codec": "hevc",
+            "state": "available",
+        }
         stream.load_picture(picture, connection)
-        self.assertEqual([action.text() for action in stream.codec_impl_menu.actions()],
-                         ["编码器", "解码器"])
+        self.assertEqual(
+            [action.text() for action in stream.codec_impl_menu.actions()], ["编码器", "解码器"]
+        )
         for codec, encoder in (("h264", "h264_nvenc"), ("hevc", "libx265"), ("av1", "libsvtav1")):
             connection._applied_options = {"codec": codec}
             stream.load_picture(picture, connection)
-            actions = {role: {action.data(): action for action in group.actions()}
-                       for role, group in stream.codec_impl_groups.items()}
+            actions = {
+                role: {action.data(): action for action in group.actions()}
+                for role, group in stream.codec_impl_groups.items()
+            }
             self.assertEqual(set(actions["encoder"]), {"auto", encoder})
             self.assertEqual(set(actions["decoder"]), {"auto", codec})
             with patch.object(connection, "configure") as configure:
                 actions["encoder"][encoder].trigger()
-                configure.assert_called_once_with({
-                    **picture, "codec": codec, "encoder": encoder, "decoder": "auto",
-                })
+                configure.assert_called_once_with(
+                    {
+                        **picture,
+                        "codec": codec,
+                        "encoder": encoder,
+                        "decoder": "auto",
+                    }
+                )
         self.window._refresh_host_encoders()
         local = self.window.host_page.encoder
         self.assertEqual([local.itemData(i) for i in range(local.count())], ["auto", "libx264"])
@@ -805,7 +984,10 @@ class WindowConnectionTests(unittest.TestCase):
         connection.role, connection.phase = "viewer", "connecting"
         connection._peer = PEER
         connection._picture = connection._desired_picture = {
-            "width": 1920, "height": 1080, "fps": 60, "bitrate_kbps": 4000,
+            "width": 1920,
+            "height": 1080,
+            "fps": 60,
+            "bitrate_kbps": 4000,
         }
         self.window._connection_changed()
         self.window._edit_stream_picture()
@@ -816,21 +998,34 @@ class WindowConnectionTests(unittest.TestCase):
         next(action for action in stream.fps_choices.actions() if action.data() == 120).trigger()
         self.assertEqual(connection._picture["fps"], 120)
         self.assertEqual(self.window._viewer_settings.picture_preferences[PEER["id"]]["fps"], 120)
-        next(action for action in stream.codec_choices.actions() if action.data() == "hevc").trigger()
-        self.assertEqual(self.window._viewer_settings.codec_preferences[PEER["id"]]["codec"], "hevc")
+        next(
+            action for action in stream.codec_choices.actions() if action.data() == "hevc"
+        ).trigger()
+        self.assertEqual(
+            self.window._viewer_settings.codec_preferences[PEER["id"]]["codec"], "hevc"
+        )
 
     def test_overlay_uses_measured_units_expiry_and_shared_persisted_toggle(self):
         from frontend.desktop.service import SessionStats
+
         self.window._session_connected(ViewerSettings(control_enabled=True))
         stream = self.window._stream_window
         stream.stats_button.setChecked(True)
         self.assertTrue(stream.preview.stats_visible)
         self.assertTrue(self.window._viewer_settings.stats_visible)
-        stats = SessionStats(fps=119.5, bitrate_kbps=8000, extra={
-            "sampled_at": time.monotonic(), "rtt_sampled_at": time.monotonic(),
-            "host_sampled_at": time.monotonic(), "rtt_ms": 12, "decode_ms": 3,
-            "encoder": "libx264", "decoder": "h264",
-        })
+        stats = SessionStats(
+            fps=119.5,
+            bitrate_kbps=8000,
+            extra={
+                "sampled_at": time.monotonic(),
+                "rtt_sampled_at": time.monotonic(),
+                "host_sampled_at": time.monotonic(),
+                "rtt_ms": 12,
+                "decode_ms": 3,
+                "encoder": "libx264",
+                "decoder": "h264",
+            },
+        )
         text = "\n".join(self.window._stats_lines(stats))
         for value in ("119.5", "8.00 Mbps", "12.0 ms", "3.0 ms", "libx264"):
             self.assertIn(value, text)
@@ -874,6 +1069,7 @@ class WindowConnectionTests(unittest.TestCase):
         for text in ("同步剪贴板", "转发手柄", "超分", "静音"):
             self.assertNotIn(text, menu_items)
         from PySide6.QtWidgets import QPushButton
+
         texts = [button.text() for button in stream.findChildren(QPushButton)]
         for text in ("截图", "导出性能报告", "释放键鼠输入"):
             self.assertNotIn(text, texts)

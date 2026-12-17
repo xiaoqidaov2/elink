@@ -83,9 +83,7 @@ def _list_alsa_devices() -> list[str]:
     if not arecord:
         return []
     try:
-        output = subprocess.run(
-            [arecord, "-l"], capture_output=True, text=True, timeout=10
-        ).stdout
+        output = subprocess.run([arecord, "-l"], capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         return []
     devices = []

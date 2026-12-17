@@ -152,7 +152,9 @@ def test_audio_pipeline_with_fake_capture() -> None:
     encoder = AacEncoder(_audio_stream(CodecId.AAC), bitrate_kbps=64)
     outputs: list = []
 
-    pipeline = AudioPipeline(capture, encoder, sink=lambda packet: outputs.append(packet) or len(packet.data))
+    pipeline = AudioPipeline(
+        capture, encoder, sink=lambda packet: outputs.append(packet) or len(packet.data)
+    )
     stats = pipeline.run()
 
     assert stats.frames_captured == 15, f"采集帧数 {stats.frames_captured}"
@@ -296,13 +298,16 @@ def test_websocket_channel_roundtrip() -> None:
 
 def test_srt_mux_demux_keeps_audio_and_video_streams_separate():
     import io
-    from backend.media.container.mpegts import MpegTsMuxer, MpegTsDemuxer
+
+    from backend.media.container.mpegts import MpegTsDemuxer, MpegTsMuxer
     from backend.media.packet import Packet
+
     output = io.BytesIO()
     muxer = MpegTsMuxer(output)
     video = StreamInfo(codec=CodecId.H264, width=320, height=240)
-    audio = StreamInfo(stream_id=1, media_type=MediaType.AUDIO, codec=CodecId.AAC,
-                       sample_rate=48000, channels=2)
+    audio = StreamInfo(
+        stream_id=1, media_type=MediaType.AUDIO, codec=CodecId.AAC, sample_rate=48000, channels=2
+    )
     muxer.open([video, audio])
     for index in range(3):
         muxer.write(Packet(data=b"\0\0\0\1\x65video", pts=index * 3000))
@@ -315,12 +320,14 @@ def test_srt_mux_demux_keeps_audio_and_video_streams_separate():
     assert len(packets) == 6
     assert {s.codec for s in demuxer.streams} == {CodecId.H264, CodecId.AAC}
     assert [p.pts for p in packets if p.codec == CodecId.AAC] == [0, 1800, 3600]
-    assert all(p.stream_id == 1 and p.data == b"\xff\xf1audio"
-               for p in packets if p.codec == CodecId.AAC)
+    assert all(
+        p.stream_id == 1 and p.data == b"\xff\xf1audio" for p in packets if p.codec == CodecId.AAC
+    )
 
 
 def test_playback_volume_scales_samples_and_zero_is_silent():
     import numpy as np
+
     from backend.media.audio.playback.windows.wasapi_playback import WasapiPlayback
 
     playback = WasapiPlayback()

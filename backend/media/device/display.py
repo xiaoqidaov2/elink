@@ -108,7 +108,9 @@ def _list_windows_displays() -> list[DisplayInfo]:  # pragma: no cover - 平台�
             height = info.rcMonitor.bottom - info.rcMonitor.top
             try:
                 shcore = ctypes.WinDLL("shcore")
-                shcore.GetDpiForMonitor(hmonitor, 0, ctypes.byref(ctypes.c_uint()), ctypes.byref(ctypes.c_uint()))
+                shcore.GetDpiForMonitor(
+                    hmonitor, 0, ctypes.byref(ctypes.c_uint()), ctypes.byref(ctypes.c_uint())
+                )
             except (OSError, AttributeError):
                 pass
             monitors.append(
@@ -169,7 +171,9 @@ def _list_x11_displays() -> list[DisplayInfo]:  # pragma: no cover - requires X1
     xrandr = shutil.which("xrandr")
     if xrandr:
         try:
-            result = subprocess.run([xrandr, "--query"], capture_output=True, text=True, timeout=3, check=False)
+            result = subprocess.run(
+                [xrandr, "--query"], capture_output=True, text=True, timeout=3, check=False
+            )
             outputs = []
             pattern = re.compile(r"^([^ ]+) connected(?: primary)? (\d+)x(\d+)([+-]\d+)([+-]\d+)")
             for line in result.stdout.splitlines():
@@ -178,12 +182,27 @@ def _list_x11_displays() -> list[DisplayInfo]:  # pragma: no cover - requires X1
                     name, width, height, x, y = match.groups()
                     outputs.append((name, int(width), int(height), int(x), int(y)))
             if outputs:
-                primary = next((line.split()[0] for line in result.stdout.splitlines()
-                                if " connected primary " in line), outputs[0][0])
+                primary = next(
+                    (
+                        line.split()[0]
+                        for line in result.stdout.splitlines()
+                        if " connected primary " in line
+                    ),
+                    outputs[0][0],
+                )
                 outputs.sort(key=lambda item: item[0] != primary)
-                return [DisplayInfo(index=i, name=name, x=x, y=y, width=width, height=height,
-                                    primary=name == primary)
-                        for i, (name, width, height, x, y) in enumerate(outputs)]
+                return [
+                    DisplayInfo(
+                        index=i,
+                        name=name,
+                        x=x,
+                        y=y,
+                        width=width,
+                        height=height,
+                        primary=name == primary,
+                    )
+                    for i, (name, width, height, x, y) in enumerate(outputs)
+                ]
         except (OSError, subprocess.SubprocessError):
             logger.debug("xrandr 显示器枚举失败", exc_info=True)
     # Use Xlib directly when xrandr is not installed so the primary display size
@@ -191,6 +210,7 @@ def _list_x11_displays() -> list[DisplayInfo]:  # pragma: no cover - requires X1
     try:
         import ctypes
         import ctypes.util
+
         library = ctypes.util.find_library("X11")
         if library:
             x11 = ctypes.CDLL(library)
@@ -207,8 +227,17 @@ def _list_x11_displays() -> list[DisplayInfo]:  # pragma: no cover - requires X1
                     width = int(x11.XDisplayWidth(display, 0))
                     height = int(x11.XDisplayHeight(display, 0))
                     if width > 0 and height > 0:
-                        return [DisplayInfo(index=0, name="X11 screen", x=0, y=0,
-                                            width=width, height=height, primary=True)]
+                        return [
+                            DisplayInfo(
+                                index=0,
+                                name="X11 screen",
+                                x=0,
+                                y=0,
+                                width=width,
+                                height=height,
+                                primary=True,
+                            )
+                        ]
                 finally:
                     x11.XCloseDisplay(display)
     except (OSError, AttributeError):
@@ -216,13 +245,27 @@ def _list_x11_displays() -> list[DisplayInfo]:  # pragma: no cover - requires X1
     xdpyinfo = shutil.which("xdpyinfo")
     if xdpyinfo:
         try:
-            result = subprocess.run([xdpyinfo, "-display", os.environ["DISPLAY"]],
-                                    capture_output=True, text=True, timeout=3, check=False)
+            result = subprocess.run(
+                [xdpyinfo, "-display", os.environ["DISPLAY"]],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
             match = re.search(r"dimensions:\s+(\d+)x(\d+)", result.stdout)
             if match:
                 width, height = map(int, match.groups())
-                return [DisplayInfo(index=0, name="X11 screen", x=0, y=0, width=width,
-                                    height=height, primary=True)]
+                return [
+                    DisplayInfo(
+                        index=0,
+                        name="X11 screen",
+                        x=0,
+                        y=0,
+                        width=width,
+                        height=height,
+                        primary=True,
+                    )
+                ]
         except (OSError, subprocess.SubprocessError):
             logger.debug("xdpyinfo 屏幕尺寸探测失败", exc_info=True)
     return []

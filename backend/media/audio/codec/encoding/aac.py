@@ -17,18 +17,16 @@ def split_adts_frames(buffer: bytearray) -> list[tuple[bytes, int]]:
     while len(buffer) >= 7:
         if buffer[0] != 0xFF or (buffer[1] & 0xF0) != 0xF0:
             # 失步：跳到下一个同步字，丢弃前导垃圾字节
-            index = buffer.find(b"\xFF")
+            index = buffer.find(b"\xff")
             while index >= 0 and index + 1 < len(buffer) and (buffer[index + 1] & 0xF0) != 0xF0:
-                index = buffer.find(b"\xFF", index + 1)
+                index = buffer.find(b"\xff", index + 1)
             if index < 0:
                 buffer.clear()
                 return frames
             del buffer[:index]
             continue
 
-        frame_length = (
-            ((buffer[3] & 0x03) << 11) | (buffer[4] << 3) | (buffer[5] >> 5)
-        )
+        frame_length = ((buffer[3] & 0x03) << 11) | (buffer[4] << 3) | (buffer[5] >> 5)
         if frame_length < 7:
             del buffer[:1]
             continue

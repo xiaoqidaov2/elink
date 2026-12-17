@@ -174,9 +174,7 @@ def decode(text: str | bytes) -> Message:
     try:
         return cls.from_payload(payload)
     except TypeError as exc:
-        raise SignalingError(
-            f"消息字段不匹配: {message_type}", detail=str(exc)
-        ) from exc
+        raise SignalingError(f"消息字段不匹配: {message_type}", detail=str(exc)) from exc
 
 
 def is_control_message(message: Message) -> bool:

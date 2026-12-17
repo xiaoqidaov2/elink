@@ -69,7 +69,9 @@ class SignalingClient:
         raw.settimeout(None)
         self._socket = raw
         self._closed.clear()
-        self._reader = threading.Thread(target=self._read_loop, name="signaling-client", daemon=True)
+        self._reader = threading.Thread(
+            target=self._read_loop, name="signaling-client", daemon=True
+        )
         self._reader.start()
         logger.info("信令已连接: %s:%d", self.host, self.port)
 

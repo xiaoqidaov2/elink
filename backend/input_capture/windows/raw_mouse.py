@@ -17,9 +17,16 @@ class _RawInputHeader(c.Structure):
 
 
 class _RawMouse(c.Structure):
-    _fields_ = [("flags", w.USHORT), ("buttons", w.USHORT), ("data", w.USHORT),
-                ("reserved", w.USHORT), ("raw_buttons", w.ULONG),
-                ("x", w.LONG), ("y", w.LONG), ("extra", w.ULONG)]
+    _fields_ = [
+        ("flags", w.USHORT),
+        ("buttons", w.USHORT),
+        ("data", w.USHORT),
+        ("reserved", w.USHORT),
+        ("raw_buttons", w.ULONG),
+        ("x", w.LONG),
+        ("y", w.LONG),
+        ("extra", w.ULONG),
+    ]
 
 
 class _RawInput(c.Structure):
@@ -45,15 +52,21 @@ class CursorConfinement:
         if self._user is None:
             return
         client, origin = w.RECT(), w.POINT()
-        if not self._user.GetClientRect(hwnd, c.byref(client)) or not self._user.ClientToScreen(hwnd, c.byref(origin)):
+        if not self._user.GetClientRect(hwnd, c.byref(client)) or not self._user.ClientToScreen(
+            hwnd, c.byref(origin)
+        ):
             raise c.WinError(c.get_last_error())
         x, y, width, height = bounds
         if width <= 0 or height <= 0:
             self.release()
             return
         sx, sy = client.right / max(1, size[0]), client.bottom / max(1, size[1])
-        rect = w.RECT(origin.x + math.floor(x * sx), origin.y + math.floor(y * sy),
-                      origin.x + math.ceil((x + width) * sx), origin.y + math.ceil((y + height) * sy))
+        rect = w.RECT(
+            origin.x + math.floor(x * sx),
+            origin.y + math.floor(y * sy),
+            origin.x + math.ceil((x + width) * sx),
+            origin.y + math.ceil((y + height) * sy),
+        )
         if not self._user.ClipCursor(c.byref(rect)):
             raise c.WinError(c.get_last_error())
         actual = w.RECT()
@@ -65,7 +78,10 @@ class CursorConfinement:
     def release(self) -> None:
         if self._bounds is not None:
             rect = w.RECT()
-            if self._user.GetClipCursor(c.byref(rect)) and (rect.left, rect.top, rect.right, rect.bottom) == self._bounds:
+            if (
+                self._user.GetClipCursor(c.byref(rect))
+                and (rect.left, rect.top, rect.right, rect.bottom) == self._bounds
+            ):
                 self._user.ClipCursor(None)
             self._bounds = None
 
@@ -83,7 +99,13 @@ class RawMouseInput:
         self._user = c.WinDLL("user32", use_last_error=True)
         self._user.RegisterRawInputDevices.argtypes = [c.POINTER(_RawInputDevice), w.UINT, w.UINT]
         self._user.RegisterRawInputDevices.restype = w.BOOL
-        self._user.GetRawInputData.argtypes = [w.HANDLE, w.UINT, c.c_void_p, c.POINTER(w.UINT), w.UINT]
+        self._user.GetRawInputData.argtypes = [
+            w.HANDLE,
+            w.UINT,
+            c.c_void_p,
+            c.POINTER(w.UINT),
+            w.UINT,
+        ]
         self._user.GetRawInputData.restype = w.UINT
         device = _RawInputDevice(1, 2, 0x100, hwnd)
         if not self._user.RegisterRawInputDevices(c.byref(device), 1, c.sizeof(device)):
@@ -111,14 +133,19 @@ class RawMouseInput:
             return None
         size = w.UINT()
         header_size = c.sizeof(_RawInputHeader)
-        if self._user.GetRawInputData(w.HANDLE(msg.lParam), 0x10000003, None,
-                                     c.byref(size), header_size) == 0xFFFFFFFF:
+        if (
+            self._user.GetRawInputData(
+                w.HANDLE(msg.lParam), 0x10000003, None, c.byref(size), header_size
+            )
+            == 0xFFFFFFFF
+        ):
             return None
         if not c.sizeof(_RawInput) <= size.value <= 65536:
             return None
         buffer = (c.c_ubyte * size.value)()
-        result = self._user.GetRawInputData(w.HANDLE(msg.lParam), 0x10000003, buffer,
-                                            c.byref(size), header_size)
+        result = self._user.GetRawInputData(
+            w.HANDLE(msg.lParam), 0x10000003, buffer, c.byref(size), header_size
+        )
         if result == 0xFFFFFFFF or result < c.sizeof(_RawInput):
             return None
         return self._relative_delta(c.cast(buffer, c.POINTER(_RawInput)).contents)

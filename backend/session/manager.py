@@ -128,14 +128,8 @@ class SessionManager:
     ) -> Negotiated:
         local = self.local_capabilities()
         common = {
-            _CODEC_MAP[name.lower()]
-            for name in remote.codecs
-            if name.lower() in _CODEC_MAP
-        } & {
-            _CODEC_MAP[name.lower()]
-            for name in local.codecs
-            if name.lower() in _CODEC_MAP
-        }
+            _CODEC_MAP[name.lower()] for name in remote.codecs if name.lower() in _CODEC_MAP
+        } & {_CODEC_MAP[name.lower()] for name in local.codecs if name.lower() in _CODEC_MAP}
         if not common:
             raise CapabilityMismatchError(
                 "双方没有共同支持的视频编码",
@@ -153,9 +147,7 @@ class SessionManager:
             raise CapabilityMismatchError(
                 f"本端没有可用的 {codec.value} 编码器", detail=str(local.codecs)
             )
-        decoder_name = (
-            self.registry.decoder_names(codec.value) or [codec.value]
-        )[0]
+        decoder_name = (self.registry.decoder_names(codec.value) or [codec.value])[0]
 
         width = min(local.max_width, remote.max_width, preferred_size[0]) & ~1
         height = min(local.max_height, remote.max_height, preferred_size[1]) & ~1
@@ -169,9 +161,10 @@ class SessionManager:
             height=max(2, height),
             fps=max(1, fps),
             audio_codec=(
-                (set(local.audio_codecs) & set(remote.audio_codecs)) and
-                sorted(set(local.audio_codecs) & set(remote.audio_codecs))[0]
-            ) or "",
+                (set(local.audio_codecs) & set(remote.audio_codecs))
+                and sorted(set(local.audio_codecs) & set(remote.audio_codecs))[0]
+            )
+            or "",
             session_id=self.session_id,
         )
         with self._lock:
@@ -245,7 +238,9 @@ class SessionManager:
     def close(self, reason: str = "正常结束") -> None:
         if self.state.state is not SessionState.CLOSED:
             self.state.transition(SessionState.CLOSED, reason)
-        logger.info("会话 %s 已关闭（存活 %.0fs）", self.session_id or "-", time.time() - self.created_at)
+        logger.info(
+            "会话 %s 已关闭（存活 %.0fs）", self.session_id or "-", time.time() - self.created_at
+        )
 
     @property
     def uptime_s(self) -> float:

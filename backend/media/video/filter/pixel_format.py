@@ -75,13 +75,11 @@ class PixelFormatConverter(BaseVideoFilter):
             # 4 字节通道之间的重排
             if source is PixelFormat.RGB:
                 raise ValueError("RGB -> BGRA/RGBA 请先补齐 alpha 通道")
-            order = (
-                (2, 1, 0, 3) if self.target is PixelFormat.BGRA else (0, 1, 2, 3)
-            )
+            order = (2, 1, 0, 3) if self.target is PixelFormat.BGRA else (0, 1, 2, 3)
             out_array = bytearray(len(data))
             for channel in range(3):
                 out_array[channel::4] = data[order[channel] :: 4]
-            out_array[3::4] = b"\xFF" * (width * height)
+            out_array[3::4] = b"\xff" * (width * height)
             out = bytes(out_array)
 
         return frame.with_data(out, pixel_format=self.target, linesize=0)

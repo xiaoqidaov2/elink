@@ -38,15 +38,15 @@ class VideoMetrics:
             if stage:
                 now = time.perf_counter()
                 if stage in self._last:
-                    self._samples[stage + '_gap_ms'].append((now - self._last[stage][0]) * 1000)
+                    self._samples[stage + "_gap_ms"].append((now - self._last[stage][0]) * 1000)
                 self._last[stage] = now, pts
                 self._counts[stage] += 1
                 stamp = self._progress[stage] = time.monotonic()
-                if stage == 'drawn' and self._await_draw:
+                if stage == "drawn" and self._await_draw:
                     since, first_pts = self._await_draw
                     if pts is not None and pts >= first_pts:
-                        self._samples['recovery_draw_ms'].append((stamp - since) * 1000)
-                        self._counts['recovery_drawn'] += 1
+                        self._samples["recovery_draw_ms"].append((stamp - since) * 1000)
+                        self._counts["recovery_drawn"] += 1
                         self._await_draw = None
             if counts:
                 self._counts.update(counts)
@@ -55,8 +55,8 @@ class VideoMetrics:
 
     def recovered(self, since, pts):
         with self._lock:
-            self._counts['recovery_decoded'] += 1
-            self._samples['recovery_decode_ms'].append((time.monotonic() - since) * 1000)
+            self._counts["recovery_decoded"] += 1
+            self._samples["recovery_decode_ms"].append((time.monotonic() - since) * 1000)
             self._await_draw = since, pts
 
     def snapshot(self, seconds):
@@ -64,20 +64,40 @@ class VideoMetrics:
             counts, self._counts = self._counts, Counter()
             samples, self._samples = self._samples, defaultdict(lambda: deque(maxlen=512))
             now = time.monotonic()
-            ages = {stage: round((now - stamp) * 1000, 2) for stage, stamp in self._progress.items()}
+            ages = {
+                stage: round((now - stamp) * 1000, 2) for stage, stamp in self._progress.items()
+            }
             elapsed = (now - self._started) * 1000
             pts = {stage: stamp for stage, (_, stamp) in self._last.items() if counts[stage]}
-        result = {'seconds': round(seconds, 4), 'counts': dict(counts), 'last_pts': pts,
-                  'fps': {stage: round(counts[stage] / seconds, 2) for stage in pts},
-                  'timings': {}, 'age_ms': ages}
+        result = {
+            "seconds": round(seconds, 4),
+            "counts": dict(counts),
+            "last_pts": pts,
+            "fps": {stage: round(counts[stage] / seconds, 2) for stage in pts},
+            "timings": {},
+            "age_ms": ages,
+        }
         # A silent source is distinguishable from a blocked downstream stage.
-        if 'rtp' in ages:
-            stages = ('rtp', 'assembled', 'received', 'decoding', 'decoded', 'delivered', 'submitted', 'drawn')
-            result['stalled_stage'] = next((k for k in stages if ages.get(k, elapsed) >= 1000), None)
+        if "rtp" in ages:
+            stages = (
+                "rtp",
+                "assembled",
+                "received",
+                "decoding",
+                "decoded",
+                "delivered",
+                "submitted",
+                "drawn",
+            )
+            result["stalled_stage"] = next(
+                (k for k in stages if ages.get(k, elapsed) >= 1000), None
+            )
         for name, values in samples.items():
             ordered = sorted(values)
-            result['timings'][name] = {'p95': round(ordered[int(.95 * (len(ordered) - 1))], 3),
-                                       'max': round(ordered[-1], 3)}
+            result["timings"][name] = {
+                "p95": round(ordered[int(0.95 * (len(ordered) - 1))], 3),
+                "max": round(ordered[-1], 3),
+            }
         return result
 
 
@@ -110,9 +130,13 @@ class QualitySample:
 
 
 class _MemoryStatus(ctypes.Structure):
-    _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
-                ("total", ctypes.c_uint64), ("available", ctypes.c_uint64),
-                ("unused", ctypes.c_uint64 * 5)]
+    _fields_ = [
+        ("length", ctypes.c_uint32),
+        ("load", ctypes.c_uint32),
+        ("total", ctypes.c_uint64),
+        ("available", ctypes.c_uint64),
+        ("unused", ctypes.c_uint64 * 5),
+    ]
 
 
 class HostResources:

@@ -66,9 +66,7 @@ class Resampler:
                 )
                 right_value = samples[right_index * source_channels + source_channel]
                 value = left_value + (right_value - left_value) * frac
-                out[out_index * channels + channel] = max(
-                    -32768, min(32767, int(value))
-                )
+                out[out_index * channels + channel] = max(-32768, min(32767, int(value)))
 
         self._last_sample = [
             float(samples[(source_frames - 1) * source_channels + min(c, source_channels - 1)])

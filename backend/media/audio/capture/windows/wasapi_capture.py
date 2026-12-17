@@ -17,26 +17,38 @@ class WasapiCapture:
         self._com_initialized = False
 
     def open(self):
-        import soundcard as sc
         import os
+
+        import soundcard as sc
+
         if os.name == "nt":
             import ctypes
+
             self._com_initialized = ctypes.windll.ole32.CoInitializeEx(None, 0) in (0, 1)
         speaker = sc.default_speaker()
         if speaker is None:
             raise RuntimeError("没有可用的系统播放设备")
         microphone = sc.get_microphone(speaker.id, include_loopback=True)
-        self._recorder = microphone.recorder(samplerate=self.sample_rate, channels=self.channels,
-                                             blocksize=self.samples)
+        self._recorder = microphone.recorder(
+            samplerate=self.sample_rate, channels=self.channels, blocksize=self.samples
+        )
         self._recorder.__enter__()
 
     def read(self):
         import numpy as np
+
         pixels = self._recorder.record(numframes=self.samples)
         pixels = (np.clip(pixels, -1, 1) * 32767).astype("<i2")
-        frame = Frame(data=pixels.tobytes(), media_type=MediaType.AUDIO, sample_rate=self.sample_rate,
-                      channels=self.channels, samples=len(pixels), sample_format="s16",
-                      pts=self._samples, timebase=self.timebase)
+        frame = Frame(
+            data=pixels.tobytes(),
+            media_type=MediaType.AUDIO,
+            sample_rate=self.sample_rate,
+            channels=self.channels,
+            samples=len(pixels),
+            sample_format="s16",
+            pts=self._samples,
+            timebase=self.timebase,
+        )
         self._samples += len(pixels)
         return frame
 
@@ -46,5 +58,6 @@ class WasapiCapture:
             recorder.__exit__(None, None, None)
         if self._com_initialized:
             import ctypes
+
             ctypes.windll.ole32.CoUninitialize()
             self._com_initialized = False

@@ -13,24 +13,39 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QCoreApplication
-from PySide6.QtNetwork import QHostAddress, QNetworkInterface, QNetworkProxy, QNetworkProxyFactory, QUdpSocket
+from PySide6.QtNetwork import (
+    QHostAddress,
+    QNetworkInterface,
+    QNetworkProxy,
+    QNetworkProxyFactory,
+    QUdpSocket,
+)
 
-from frontend.desktop.discovery import DISCOVERY_PORTS, DiscoveryService, PEER_TTL_S, PROTOCOL
+from backend.platform import Platform, PlatformInfo
+from frontend.desktop.discovery import DISCOVERY_PORTS, PEER_TTL_S, PROTOCOL, DiscoveryService
 from frontend.desktop.network_candidates import candidate_addresses, network_candidates
 from frontend.desktop.network_interfaces import network_interfaces
-from backend.platform import Platform, PlatformInfo
 
 APP = QCoreApplication.instance() or QCoreApplication([])
 PEER = {
-    "proto": PROTOCOL, "kind": "announce", "id": "a" * 16, "name": "Remote",
-    "platform": "Windows", "version": "0.6.0", "hosting": True,
-    "srt_port": 9000, "control_port": 7000,
+    "proto": PROTOCOL,
+    "kind": "announce",
+    "id": "a" * 16,
+    "name": "Remote",
+    "platform": "Windows",
+    "version": "0.6.0",
+    "hosting": True,
+    "srt_port": 9000,
+    "control_port": 7000,
 }
 
 
 def interface(ip="192.168.1.2", prefix=24, broadcast="192.168.1.255", **extra):
     return {
-        "index": 2, "name": "Ethernet", "up": True, "loopback": False,
+        "index": 2,
+        "name": "Ethernet",
+        "up": True,
+        "loopback": False,
         "can_broadcast": True,
         "addresses": [{"ip": ip, "prefix": prefix, "broadcast": broadcast}],
         **extra,
@@ -41,11 +56,13 @@ class InterfaceTests(unittest.TestCase):
     def test_inventory_keeps_physical_virtual_and_inactive_interfaces(self):
         flags = QNetworkInterface.InterfaceFlag
         entries = []
-        for index, (name, state) in enumerate((
-            ("Ethernet", flags.IsUp | flags.IsRunning | flags.CanBroadcast),
-            ("Virtual adapter", flags.IsUp | flags.IsRunning),
-            ("Disconnected", flags.CanBroadcast),
-        )):
+        for index, (name, state) in enumerate(
+            (
+                ("Ethernet", flags.IsUp | flags.IsRunning | flags.CanBroadcast),
+                ("Virtual adapter", flags.IsUp | flags.IsRunning),
+                ("Disconnected", flags.CanBroadcast),
+            )
+        ):
             adapter = MagicMock()
             adapter.index.return_value = index
             adapter.humanReadableName.return_value = name
@@ -58,7 +75,9 @@ class InterfaceTests(unittest.TestCase):
             entries.append(adapter)
         with patch.object(QNetworkInterface, "allInterfaces", return_value=entries):
             inventory = network_interfaces()
-        self.assertEqual([item["name"] for item in inventory], ["Ethernet", "Virtual adapter", "Disconnected"])
+        self.assertEqual(
+            [item["name"] for item in inventory], ["Ethernet", "Virtual adapter", "Disconnected"]
+        )
         self.assertFalse(inventory[-1]["up"])
         self.assertEqual(inventory[0]["addresses"][0]["prefix"], 24)
 
@@ -67,7 +86,9 @@ class NetworkCandidateTests(unittest.TestCase):
     def test_neighbors_and_host_routes_filter_and_deduplicate_by_interface(self):
         interfaces = [
             interface(),
-            interface(ip="100.98.115.92", prefix=32, broadcast="100.98.115.92", index=26, name="VPN"),
+            interface(
+                ip="100.98.115.92", prefix=32, broadcast="100.98.115.92", index=26, name="VPN"
+            ),
             interface(ip="127.0.0.1", loopback=True, index=1, name="Loopback"),
         ]
         neighbors = [
@@ -84,101 +105,127 @@ class NetworkCandidateTests(unittest.TestCase):
             {"ip": "192.168.1.1", "interface_index": 2, "prefix_length": 32},
             {"ip": "192.168.1.10", "interface_index": 2, "prefix_length": 32},
         ]
-        self.assertEqual(candidate_addresses(interfaces, neighbors, routes), [
-            {"ip": "192.168.1.1", "interface_index": 2},
-            {"ip": "192.168.1.10", "interface_index": 2},
-            {"ip": "100.122.191.87", "interface_index": 26},
-            {"ip": "100.122.191.89", "interface_index": 26},
-        ])
+        self.assertEqual(
+            candidate_addresses(interfaces, neighbors, routes),
+            [
+                {"ip": "192.168.1.1", "interface_index": 2},
+                {"ip": "192.168.1.10", "interface_index": 2},
+                {"ip": "100.122.191.87", "interface_index": 26},
+                {"ip": "100.122.191.89", "interface_index": 26},
+            ],
+        )
 
     def test_non_windows_keeps_broadcast_discovery_available(self):
-        with patch("frontend.desktop.network_candidates.os.name", "posix"), patch('sys.platform', 'darwin'):
+        with (
+            patch("frontend.desktop.network_candidates.os.name", "posix"),
+            patch("sys.platform", "darwin"),
+        ):
             self.assertEqual(network_candidates([interface()]), [])
 
     def test_linux_neighbors_are_resolved_active_and_unique(self):
-        rows = ['bad row', 'bad 0x1 0x2 aa:bb:cc:dd:ee:ff * lan']
-        for ip, flags, dev in [('10', '0x2', 'lan'), ('10', '0x2', 'lan'), ('11', '0x0', 'lan'),
-                               ('12', 'invalid', 'lan'), ('2', '0x2', 'lan'), ('255', '0x2', 'lan'),
-                               ('13', '0x2', 'down'), ('14', '0x2', 'gone')]:
-            rows.append(f'192.168.1.{ip} 0x1 {flags} aa:bb:cc:dd:ee:ff * {dev}')
-        with patch('sys.platform', 'linux'), patch('builtins.open', mock_open(read_data='\n'.join(rows))), \
-                patch('socket.if_nametoindex', side_effect=[2, 3, OSError()]):
-            self.assertEqual(network_candidates([interface(), interface(index=3, up=False)]),
-                             [{'ip': '192.168.1.10', 'interface_index': 2}])
+        rows = ["bad row", "bad 0x1 0x2 aa:bb:cc:dd:ee:ff * lan"]
+        for ip, flags, dev in [
+            ("10", "0x2", "lan"),
+            ("10", "0x2", "lan"),
+            ("11", "0x0", "lan"),
+            ("12", "invalid", "lan"),
+            ("2", "0x2", "lan"),
+            ("255", "0x2", "lan"),
+            ("13", "0x2", "down"),
+            ("14", "0x2", "gone"),
+        ]:
+            rows.append(f"192.168.1.{ip} 0x1 {flags} aa:bb:cc:dd:ee:ff * {dev}")
+        with (
+            patch("sys.platform", "linux"),
+            patch("builtins.open", mock_open(read_data="\n".join(rows))),
+            patch("socket.if_nametoindex", side_effect=[2, 3, OSError()]),
+        ):
+            self.assertEqual(
+                network_candidates([interface(), interface(index=3, up=False)]),
+                [{"ip": "192.168.1.10", "interface_index": 2}],
+            )
 
     def test_linux_unavailable_neighbors_keep_broadcast(self):
-        for opener in (mock_open(read_data=''), MagicMock(side_effect=PermissionError)):
-            with patch('sys.platform', 'linux'), patch('builtins.open', opener):
+        for opener in (mock_open(read_data=""), MagicMock(side_effect=PermissionError)):
+            with patch("sys.platform", "linux"), patch("builtins.open", opener):
                 self.assertEqual(network_candidates([interface()]), [])
 
 
 class DiscoveryTests(unittest.TestCase):
     def test_desktop_tls_is_explicit_and_never_a_grant(self):
-        service = DiscoveryService(instance_id='bbbbbbbb')
-        with patch('backend.network_access.grant') as grant:
-            for value in (True, 'true', False, 1, None):
-                service._remember(dict(PEER, desktop_tls=value), '192.0.2.9')
-                self.assertEqual(service.peers()[0]['desktop_tls'], value is True)
-            service._remember(PEER, '192.0.2.9')
-            self.assertFalse(service.peers()[0]['desktop_tls'])
+        service = DiscoveryService(instance_id="bbbbbbbb")
+        with patch("backend.network_access.grant") as grant:
+            for value in (True, "true", False, 1, None):
+                service._remember(dict(PEER, desktop_tls=value), "192.0.2.9")
+                self.assertEqual(service.peers()[0]["desktop_tls"], value is True)
+            service._remember(PEER, "192.0.2.9")
+            self.assertFalse(service.peers()[0]["desktop_tls"])
             grant.assert_not_called()
 
     def test_obsolete_capability_is_neither_cached_nor_announced(self):
-        service = DiscoveryService(instance_id='bbbbbbbb')
-        with patch('backend.network_access.grant') as grant:
-            service._remember(dict(PEER, pair_tls=True), '192.0.2.9')
-            self.assertNotIn('pair_tls', service.peers()[0])
-            self.assertNotIn('pair_tls', service._payload('announce'))
+        service = DiscoveryService(instance_id="bbbbbbbb")
+        with patch("backend.network_access.grant") as grant:
+            service._remember(dict(PEER, pair_tls=True), "192.0.2.9")
+            self.assertNotIn("pair_tls", service.peers()[0])
+            self.assertNotIn("pair_tls", service._payload("announce"))
             grant.assert_not_called()
 
     def test_latest_host_path_updates_port_busy_and_roles_together(self):
-        self.enterContext(patch('frontend.desktop.discovery.time.monotonic', return_value=100))
-        self.service._remember({**PEER, 'session_port': 41000}, '192.168.1.10')
-        self.service._remember({**PEER, 'session_port': 42000, 'busy': True,
-                                'roles': ['host', 'viewer']}, '192.168.2.10')
-        peer, = self.service.peers()
-        self.assertEqual((peer['ip'], peer['session_port'], peer['busy'], peer['roles']),
-                         ('192.168.2.10', 42000, True, ['host', 'viewer']))
-        self.service._remember({**PEER, 'session_port': 43000}, '192.168.1.10')
-        peer, = self.service.peers()
-        self.assertEqual((peer['ip'], peer['session_port'], peer['busy']), ('192.168.1.10', 43000, False))
+        self.enterContext(patch("frontend.desktop.discovery.time.monotonic", return_value=100))
+        self.service._remember({**PEER, "session_port": 41000}, "192.168.1.10")
+        self.service._remember(
+            {**PEER, "session_port": 42000, "busy": True, "roles": ["host", "viewer"]},
+            "192.168.2.10",
+        )
+        (peer,) = self.service.peers()
+        self.assertEqual(
+            (peer["ip"], peer["session_port"], peer["busy"], peer["roles"]),
+            ("192.168.2.10", 42000, True, ["host", "viewer"]),
+        )
+        self.service._remember({**PEER, "session_port": 43000}, "192.168.1.10")
+        (peer,) = self.service.peers()
+        self.assertEqual(
+            (peer["ip"], peer["session_port"], peer["busy"]), ("192.168.1.10", 43000, False)
+        )
 
     def test_confirm_after_close_needs_fresh_announcement(self):
         ds = self.service
         ds._running = True
         seen = []
         ds.peers_changed.connect(lambda peers: seen.append(peers))
-        msg = {**PEER, 'session_port': 40001}
-        ip = '192.168.1.10'
+        msg = {**PEER, "session_port": 40001}
+        ip = "192.168.1.10"
         ds._remember(msg, ip)
         ds._publish()
-        with patch.object(ds, '_send_to_ports') as send:
+        with patch.object(ds, "_send_to_ports") as send:
             ds.confirm_after_close(ds.peers()[0])
-            self.assertEqual(seen[-1][0]['confirmation'], 'pending')
+            self.assertEqual(seen[-1][0]["confirmation"], "pending")
             self.assertEqual(send.call_args.args[2].toString(), ip)
             ds._remember(msg, ip)
             ds._publish()
-            self.assertNotIn('confirmation', seen[-1][0])
+            self.assertNotIn("confirmation", seen[-1][0])
             self.assertFalse(ds._retry.isActive())
             ds.confirm_after_close(ds.peers()[0])
-            ds._remember({**msg, 'busy': True}, ip)
-            self.assertTrue(ds.peers()[0]['busy'] and ds._retry.isActive())
+            ds._remember({**msg, "busy": True}, ip)
+            self.assertTrue(ds.peers()[0]["busy"] and ds._retry.isActive())
             ds._remember(msg, ip)
-            self.assertFalse(ds.peers()[0]['busy'] or ds._retry.isActive())
+            self.assertFalse(ds.peers()[0]["busy"] or ds._retry.isActive())
 
     def test_refresh_cancels_on_selection_timeout_and_shutdown(self):
         ds = self.service
         ds._running = True
-        ds._remember({**PEER, 'session_port': 40001}, '192.168.1.10')
-        with patch.object(ds, '_send_to_ports') as send:
+        ds._remember({**PEER, "session_port": 40001}, "192.168.1.10")
+        with patch.object(ds, "_send_to_ports") as send:
             ds.confirm_after_close(ds.peers()[0])
-            ds.cancel_other_refresh('other')
+            ds.cancel_other_refresh("other")
             ds._refresh_target()
             self.assertEqual(send.call_count, 1)
             ds.confirm_after_close(ds.peers()[0])
-            with patch('frontend.desktop.discovery.time.monotonic', return_value=ds._target_deadline):
+            with patch(
+                "frontend.desktop.discovery.time.monotonic", return_value=ds._target_deadline
+            ):
                 ds._refresh_target()
-            self.assertEqual(ds.peers()[0]['confirmation'], 'timeout')
+            self.assertEqual(ds.peers()[0]["confirmation"], "timeout")
             self.assertFalse(ds._retry.isActive())
             ds.confirm_after_close(ds.peers()[0])
             ds.stop()
@@ -187,24 +234,25 @@ class DiscoveryTests(unittest.TestCase):
             self.assertFalse(ds._retry.isActive())
 
     def test_roles_and_legacy_addresses(self):
-        self.service._remember({**PEER, 'session_port': 49321}, '192.168.1.11')
-        peer, = self.service.peers()
-        self.assertEqual(peer['roles'], ['host'])
-        self.assertFalse(peer['probe_only'])
-        self.service._remember({**PEER, 'session_port': 49321, 'roles': ['host'],
-                                'probe_only': True}, '192.168.1.10')
-        peer, = self.service.peers()
-        self.assertEqual(len(peer['addresses']), 2)
-        self.assertTrue(peer['probe_only'])
+        self.service._remember({**PEER, "session_port": 49321}, "192.168.1.11")
+        (peer,) = self.service.peers()
+        self.assertEqual(peer["roles"], ["host"])
+        self.assertFalse(peer["probe_only"])
+        self.service._remember(
+            {**PEER, "session_port": 49321, "roles": ["host"], "probe_only": True}, "192.168.1.10"
+        )
+        (peer,) = self.service.peers()
+        self.assertEqual(len(peer["addresses"]), 2)
+        self.assertTrue(peer["probe_only"])
 
-    @unittest.skipUnless(sys.platform == 'win32', '仅 Windows 客户端开放被控监听')
+    @unittest.skipUnless(sys.platform == "win32", "仅 Windows 客户端开放被控监听")
     def test_listener_readiness_and_busy_state_are_announced(self):
         service = DiscoveryService(instance_id="c" * 16)
         service.set_connection(49321, False)
         payload = service._payload("announce")
         self.assertFalse(payload["hosting"])
-        self.assertTrue(payload['probe_only'])
-        self.assertIn('host', payload['roles'])
+        self.assertTrue(payload["probe_only"])
+        self.assertIn("host", payload["roles"])
         self.assertEqual(payload["session_port"], 49321)
         self.assertFalse(payload["busy"])
         service.set_connection(49321, True)
@@ -248,9 +296,12 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(sender[0], source)
             self.assertEqual(json.loads(data)["kind"], "query")
 
-        with socket.socket() as proxy, patch.object(QUdpSocket, "bind", check_bind), patch(
-            "frontend.desktop.discovery.network_interfaces"
-        ) as interfaces, patch("frontend.desktop.discovery.network_candidates", return_value=[]):
+        with (
+            socket.socket() as proxy,
+            patch.object(QUdpSocket, "bind", check_bind),
+            patch("frontend.desktop.discovery.network_interfaces") as interfaces,
+            patch("frontend.desktop.discovery.network_candidates", return_value=[]),
+        ):
             proxy.bind(("127.0.0.1", 0))
             proxy.listen()
             proxy.setblocking(False)
@@ -282,9 +333,12 @@ class DiscoveryTests(unittest.TestCase):
             self.service._update_interfaces()
         self.assertEqual(set(self.service._bindings), {"127.0.0.2"})
         old_socket = self.service._bindings["127.0.0.2"][0]
-        with patch("frontend.desktop.discovery.network_interfaces", return_value=[
-            interface(ip="127.0.0.3", name="Changed adapter"),
-        ]):
+        with patch(
+            "frontend.desktop.discovery.network_interfaces",
+            return_value=[
+                interface(ip="127.0.0.3", name="Changed adapter"),
+            ],
+        ):
             self.service._update_interfaces()
         self.assertEqual(set(self.service._bindings), {"127.0.0.3"})
         self.assertFalse(old_socket.isOpen())
@@ -298,14 +352,18 @@ class DiscoveryTests(unittest.TestCase):
         self.service._bindings = {
             "192.168.1.2": (ethernet, {**interface(), **interface()["addresses"][0]}),
             "10.0.0.2": (wifi, {"can_broadcast": True, "prefix": 24, "broadcast": "10.0.0.255"}),
-            "100.64.0.2": (tunnel, {"can_broadcast": True, "prefix": 32, "broadcast": "100.64.0.2"}),
+            "100.64.0.2": (
+                tunnel,
+                {"can_broadcast": True, "prefix": 32, "broadcast": "100.64.0.2"},
+            ),
         }
         self.service._broadcast(PEER)
         self.assertEqual(ethernet.writeDatagram.call_args.args[1].toString(), "192.168.1.255")
         self.assertEqual(wifi.writeDatagram.call_args.args[1].toString(), "10.0.0.255")
         for sender in (ethernet, wifi):
-            self.assertEqual(tuple(call.args[2] for call in sender.writeDatagram.call_args_list),
-                             DISCOVERY_PORTS)
+            self.assertEqual(
+                tuple(call.args[2] for call in sender.writeDatagram.call_args_list), DISCOVERY_PORTS
+            )
         tunnel.writeDatagram.assert_not_called()
         self.service._bindings.clear()
 
@@ -358,9 +416,13 @@ class DiscoveryTests(unittest.TestCase):
         self.service._bindings.clear()
 
     def test_primary_and_fallback_listeners_discover_each_other(self):
-        if sys.platform != 'win32':
-            self.enterContext(patch('frontend.desktop.discovery.detect',
-                                    return_value=PlatformInfo(Platform.WINDOWS, 'x86_64')))
+        if sys.platform != "win32":
+            self.enterContext(
+                patch(
+                    "frontend.desktop.discovery.detect",
+                    return_value=PlatformInfo(Platform.WINDOWS, "x86_64"),
+                )
+            )
         reservations = [QUdpSocket(), QUdpSocket()]
         for sock in reservations:
             self.assertTrue(sock.bind(QHostAddress("0.0.0.0"), 0))
@@ -374,37 +436,49 @@ class DiscoveryTests(unittest.TestCase):
         self.service._ports = peer._ports = ports
         self.service.set_connection(49321, False)
         peer.set_connection(49322, False)
-        with patch(
-            "frontend.desktop.discovery.network_interfaces",
-            return_value=[interface(ip="127.0.0.1", can_broadcast=False)],
-        ), patch("frontend.desktop.discovery.network_candidates",
-                 return_value=[{"ip": "127.0.0.1", "interface_index": 2}]), patch(
-            "frontend.desktop.discovery._valid_ip", return_value=True,
+        with (
+            patch(
+                "frontend.desktop.discovery.network_interfaces",
+                return_value=[interface(ip="127.0.0.1", can_broadcast=False)],
+            ),
+            patch(
+                "frontend.desktop.discovery.network_candidates",
+                return_value=[{"ip": "127.0.0.1", "interface_index": 2}],
+            ),
+            patch(
+                "frontend.desktop.discovery._valid_ip",
+                return_value=True,
+            ),
         ):
             self.assertTrue(self.service.start())
             self.assertTrue(peer.start())
             self.assertEqual(self.service._socket.localPort(), primary)
             self.assertEqual(peer._socket.localPort(), fallback)
             for service in (self.service, peer):
-                (sender, _), = service._bindings.values()
+                ((sender, _),) = service._bindings.values()
                 self.assertNotIn(sender.localPort(), ports)
                 service._last_targeted_queries.clear()
                 service.refresh()
             deadline = time.monotonic() + 2
             while not (self.service.peers() and peer.peers()) and time.monotonic() < deadline:
                 APP.processEvents()
-                time.sleep(.005)
-            self.assertEqual([(p["id"], p["session_port"]) for p in self.service.peers()],
-                             [(peer.identity, 49322)])
-            self.assertEqual([(p["id"], p["session_port"]) for p in peer.peers()],
-                             [(self.service.identity, 49321)])
+                time.sleep(0.005)
+            self.assertEqual(
+                [(p["id"], p["session_port"]) for p in self.service.peers()],
+                [(peer.identity, 49322)],
+            )
+            self.assertEqual(
+                [(p["id"], p["session_port"]) for p in peer.peers()],
+                [(self.service.identity, 49321)],
+            )
             self.service.set_name("工作电脑")
             deadline = time.monotonic() + 1
             while peer.peers()[0]["name"] != "工作电脑" and time.monotonic() < deadline:
                 APP.processEvents()
-                time.sleep(.005)
-            self.assertEqual([(p["id"], p["name"]) for p in peer.peers()],
-                             [(self.service.identity, "工作电脑")])
+                time.sleep(0.005)
+            self.assertEqual(
+                [(p["id"], p["name"]) for p in peer.peers()], [(self.service.identity, "工作电脑")]
+            )
 
     def test_rename_announcement_updates_display_name_across_multiple_paths(self):
         with patch("frontend.desktop.discovery.time.monotonic", return_value=100):
@@ -412,8 +486,10 @@ class DiscoveryTests(unittest.TestCase):
         with patch("frontend.desktop.discovery.time.monotonic", return_value=101):
             self.service._remember({**PEER, "name": "Renamed"}, "192.168.2.10", "Virtual adapter")
             peers = self.service.peers()
-        self.assertEqual([(peer["id"], peer["name"], peer["ip"]) for peer in peers],
-                         [(PEER["id"], "Renamed", "192.168.1.10")])
+        self.assertEqual(
+            [(peer["id"], peer["name"], peer["ip"]) for peer in peers],
+            [(PEER["id"], "Renamed", "192.168.1.10")],
+        )
 
     def test_candidates_are_queried_once_per_interval_through_matching_interface(self):
         first, second = MagicMock(), MagicMock()
@@ -431,7 +507,9 @@ class DiscoveryTests(unittest.TestCase):
         with patch("frontend.desktop.discovery.time.monotonic", return_value=100):
             self.service._send_query()
         self.assertEqual(
-            [call.args[1].toString() for call in first.writeDatagram.call_args_list].count("192.168.1.10"),
+            [call.args[1].toString() for call in first.writeDatagram.call_args_list].count(
+                "192.168.1.10"
+            ),
             1,
         )
         self.assertEqual(
@@ -441,11 +519,15 @@ class DiscoveryTests(unittest.TestCase):
         with patch("frontend.desktop.discovery.time.monotonic", return_value=102):
             self.service._send_query()
         self.assertEqual(
-            [call.args[1].toString() for call in first.writeDatagram.call_args_list].count("192.168.1.10"),
+            [call.args[1].toString() for call in first.writeDatagram.call_args_list].count(
+                "192.168.1.10"
+            ),
             1,
         )
         self.assertEqual(
-            [call.args[1].toString() for call in second.writeDatagram.call_args_list].count("100.122.191.87"),
+            [call.args[1].toString() for call in second.writeDatagram.call_args_list].count(
+                "100.122.191.87"
+            ),
             1,
         )
         self.service._bindings.clear()

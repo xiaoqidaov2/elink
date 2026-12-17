@@ -9,29 +9,53 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backend.bootstrap import build_capture
 from backend.config.schema import AppConfig
 from backend.control_channel.protocol import EventType, InputEvent
+from backend.input_injection.linux.xtest_inject import (
+    _MOUSE_BUTTON,
+    InjectionError,
+    XTestInjector,
+    _absolute_position,
+    _key_sym,
+)
+from backend.media.device.display import _list_x11_displays
+from backend.media.video.capture.linux.pipewire import CaptureError, X11GrabCapture
+from backend.media.video.codec.probe import resolve_ffmpeg_path
 from backend.platform import Platform
 from frontend.desktop.service import SessionService
-from backend.input_injection.linux.xtest_inject import (
-    InjectionError, XTestInjector, _absolute_position, _key_sym, _MOUSE_BUTTON,
-)
-from backend.media.video.capture.linux.pipewire import CaptureError, X11GrabCapture
-from backend.media.device.display import _list_x11_displays
-from backend.media.video.codec.probe import resolve_ffmpeg_path
 
 
 class LinuxRemoteTests(unittest.TestCase):
+    def test_x11_host_probe_uses_resolved_ffmpeg(self):
+        from backend.platform import _linux_x11_host_session
+
+        with (
+            patch("backend.input_injection.linux.xtest_inject.XTestInjector"),
+            patch(
+                "backend.media.video.codec.probe.resolve_ffmpeg_path",
+                return_value="/venv/bin/ffmpeg",
+            ),
+            patch("subprocess.run") as run,
+        ):
+            run.return_value = Mock(returncode=0, stdout=b"D x11grab")
+            self.assertTrue(_linux_x11_host_session.__wrapped__())
+            self.assertEqual(run.call_args.args[0][0], "/venv/bin/ffmpeg")
+            run.return_value.stdout = b""
+            self.assertFalse(_linux_x11_host_session.__wrapped__())
+
     def test_linux_venv_ffmpeg_only_when_default_missing_from_path(self):
-        with patch.object(sys, 'platform', 'linux'), patch.object(sys, 'prefix', '/venv'), \
-                patch('shutil.which') as which:
-            self.assertEqual(resolve_ffmpeg_path('/custom/ffmpeg'), '/custom/ffmpeg')
+        with (
+            patch.object(sys, "platform", "linux"),
+            patch.object(sys, "prefix", "/venv"),
+            patch("shutil.which") as which,
+        ):
+            self.assertEqual(resolve_ffmpeg_path("/custom/ffmpeg"), "/custom/ffmpeg")
             which.assert_not_called()
-            which.return_value = '/usr/bin/ffmpeg'
-            self.assertEqual(resolve_ffmpeg_path(), 'ffmpeg')
-            which.assert_called_once_with('ffmpeg')
-            which.side_effect = [None, '/venv/bin/ffmpeg', None, None]
-            self.assertEqual(resolve_ffmpeg_path(), '/venv/bin/ffmpeg')
-            which.assert_called_with('ffmpeg', path=str(Path('/venv') / 'bin'))
-            self.assertEqual(resolve_ffmpeg_path(), 'ffmpeg')
+            which.return_value = "/usr/bin/ffmpeg"
+            self.assertEqual(resolve_ffmpeg_path(), "ffmpeg")
+            which.assert_called_once_with("ffmpeg")
+            which.side_effect = [None, "/venv/bin/ffmpeg", None, None]
+            self.assertEqual(resolve_ffmpeg_path(), "/venv/bin/ffmpeg")
+            which.assert_called_with("ffmpeg", path=str(Path("/venv") / "bin"))
+            self.assertEqual(resolve_ffmpeg_path(), "ffmpeg")
 
     def test_xtest_releases_held_keys_and_buttons_on_close(self):
         injector = XTestInjector(region=(0, 0, 640, 480))
@@ -51,7 +75,10 @@ class LinuxRemoteTests(unittest.TestCase):
     def test_x11_failed_switch_keeps_working_capture(self):
         capture = X11GrabCapture((0, 0, 640, 480))
         original = capture._proc = Mock()
-        with patch.object(X11GrabCapture, 'open'), patch.object(X11GrabCapture, 'read', side_effect=CaptureError('EOF')):
+        with (
+            patch.object(X11GrabCapture, "open"),
+            patch.object(X11GrabCapture, "read", side_effect=CaptureError("EOF")),
+        ):
             with self.assertRaises(CaptureError):
                 capture.reconfigure(320, 240, 45)
         self.assertIs(capture._proc, original)
@@ -62,10 +89,11 @@ class LinuxRemoteTests(unittest.TestCase):
 
     def test_x11_short_reads_and_eof(self):
         from io import BytesIO
+
         capture = X11GrabCapture((0, 0, 2, 2))
         capture._proc = Mock(stdout=BytesIO(bytes(23)))
         capture._frame_bytes, capture._width, capture._height = 16, 2, 2
-        with patch('select.select', return_value=([1], [], [])):
+        with patch("select.select", return_value=([1], [], [])):
             self.assertEqual(capture.read().size, 16)
             with self.assertRaises(CaptureError):
                 capture.read()
@@ -73,10 +101,14 @@ class LinuxRemoteTests(unittest.TestCase):
 
     def test_failed_xtest_open_is_not_cached(self):
         from types import SimpleNamespace
-        info = SimpleNamespace(platform=Platform.LINUX, desktop_roles=('host',))
+
+        info = SimpleNamespace(platform=Platform.LINUX, desktop_roles=("host",))
         service = SessionService()
-        with patch('frontend.desktop.service.detect', return_value=info), patch.object(service, '_input_failure'), \
-                patch.object(XTestInjector, 'open', side_effect=InjectionError('unavailable')):
+        with (
+            patch("frontend.desktop.service.detect", return_value=info),
+            patch.object(service, "_input_failure"),
+            patch.object(XTestInjector, "open", side_effect=InjectionError("unavailable")),
+        ):
             self.assertFalse(service._ensure_remote_injector())
             self.assertIsNone(service._injector)
 
@@ -86,8 +118,10 @@ class LinuxRemoteTests(unittest.TestCase):
         config.capture.fps = 45
         config.capture.region = (100, 40, 1280, 720)
         config.encode.ffmpeg_path = "/usr/bin/ffmpeg"
-        with patch("backend.bootstrap.os.name", "posix"), \
-                patch("backend.bootstrap.sys.platform", "linux"):
+        with (
+            patch("backend.bootstrap.os.name", "posix"),
+            patch("backend.bootstrap.sys.platform", "linux"),
+        ):
             capture = build_capture(config)
         self.assertEqual(capture.backend, "x11grab")
         self.assertEqual(capture.region, (100, 40, 1280, 720))
@@ -104,18 +138,25 @@ class LinuxRemoteTests(unittest.TestCase):
 
     def test_mouse_coordinates_map_to_selected_monitor_and_clamp(self):
         region = (100, 50, 1280, 720)
-        self.assertEqual(_absolute_position(0, 0, "normalized", region, (0, 0), (1920, 1080)),
-                         (100, 50))
-        self.assertEqual(_absolute_position(65535, 65535, "normalized", region, (0, 0), (1920, 1080)),
-                         (1379, 769))
-        self.assertEqual(_absolute_position(4, -3, "relative", region, (20, 30), (1920, 1080)),
-                         (24, 27))
-        self.assertEqual(_absolute_position(9999, 9999, "pixels", region, (0, 0), (640, 480)),
-                         (639, 479))
+        self.assertEqual(
+            _absolute_position(0, 0, "normalized", region, (0, 0), (1920, 1080)), (100, 50)
+        )
+        self.assertEqual(
+            _absolute_position(65535, 65535, "normalized", region, (0, 0), (1920, 1080)),
+            (1379, 769),
+        )
+        self.assertEqual(
+            _absolute_position(4, -3, "relative", region, (20, 30), (1920, 1080)), (24, 27)
+        )
+        self.assertEqual(
+            _absolute_position(9999, 9999, "pixels", region, (0, 0), (640, 480)), (639, 479)
+        )
 
     def test_capture_and_injector_refuse_wayland(self):
-        with patch.dict(os.environ, {"DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-0",
-                                     "XDG_SESSION_TYPE": "wayland"}):
+        with patch.dict(
+            os.environ,
+            {"DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-0", "XDG_SESSION_TYPE": "wayland"},
+        ):
             with self.assertRaises(CaptureError):
                 X11GrabCapture().open()
             with self.assertRaises(InjectionError):
@@ -129,11 +170,17 @@ class LinuxRemoteTests(unittest.TestCase):
 
         service = SessionService()
         service._capture_region = (0, 0, 1280, 720)
-        info = SimpleNamespace(platform=Platform.LINUX, desktop_roles=("host", "viewer", "controller"))
-        with patch("frontend.desktop.service.detect", return_value=info), \
-                patch("backend.input_injection.linux.xtest_inject.XTestInjector") as injector_type:
+        info = SimpleNamespace(
+            platform=Platform.LINUX, desktop_roles=("host", "viewer", "controller")
+        )
+        with (
+            patch("frontend.desktop.service.detect", return_value=info),
+            patch("backend.input_injection.linux.xtest_inject.XTestInjector") as injector_type,
+        ):
             injector_type.return_value.inject.return_value = True
-            self.assertTrue(service._inject_remote_input(InputEvent(EventType.MOUSE_MOVE, x=1, y=2)))
+            self.assertTrue(
+                service._inject_remote_input(InputEvent(EventType.MOUSE_MOVE, x=1, y=2))
+            )
             injector_type.assert_called_once_with(region=(0, 0, 1280, 720))
             injector_type.return_value.open.assert_called_once_with()
             injector_type.return_value.inject.assert_called_once()
@@ -146,14 +193,19 @@ DP-1 connected 1920x1080+1920+0 (normal)
 eDP-1 connected primary 1920x1080+0+0 (normal)
 """
         completed = type("Result", (), {"stdout": output})()
-        with patch.dict(os.environ, {"DISPLAY": ":0", "WAYLAND_DISPLAY": ""}), \
-                patch("shutil.which", return_value="/usr/bin/xrandr"), \
-                patch("subprocess.run", return_value=completed):
+        with (
+            patch.dict(os.environ, {"DISPLAY": ":0", "WAYLAND_DISPLAY": ""}),
+            patch("shutil.which", return_value="/usr/bin/xrandr"),
+            patch("subprocess.run", return_value=completed),
+        ):
             displays = _list_x11_displays()
-        self.assertEqual([(item.name, item.region, item.primary) for item in displays], [
-            ("eDP-1", (0, 0, 1920, 1080), True),
-            ("DP-1", (1920, 0, 1920, 1080), False),
-        ])
+        self.assertEqual(
+            [(item.name, item.region, item.primary) for item in displays],
+            [
+                ("eDP-1", (0, 0, 1920, 1080), True),
+                ("DP-1", (1920, 0, 1920, 1080), False),
+            ],
+        )
 
 
 if __name__ == "__main__":

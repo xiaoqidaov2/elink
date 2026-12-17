@@ -26,8 +26,11 @@ class PrivilegeTests(unittest.TestCase):
                 privileges.restart_elevated(Path("out/test-data"))
 
     def test_handoff_waits_and_closes_process_handle(self):
-        api = SimpleNamespace(OpenProcess=Mock(return_value=17), WaitForSingleObject=Mock(return_value=0),
-                              CloseHandle=Mock())
+        api = SimpleNamespace(
+            OpenProcess=Mock(return_value=17),
+            WaitForSingleObject=Mock(return_value=0),
+            CloseHandle=Mock(),
+        )
         with patch.object(ctypes, "WinDLL", return_value=api):
             privileges.wait_for_previous(123)
         api.WaitForSingleObject.assert_called_once_with(17, 30000)

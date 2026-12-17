@@ -135,9 +135,7 @@ class AppConfig:
             allowed = {f for f in default.__dataclass_fields__}
             unknown = set(values) - allowed
             if unknown:
-                raise ConfigError(
-                    f"{type(default).__name__} 存在未知字段: {sorted(unknown)}"
-                )
+                raise ConfigError(f"{type(default).__name__} 存在未知字段: {sorted(unknown)}")
             if "region" in values and values["region"] is not None:
                 values["region"] = tuple(values["region"])
             return type(default)(**values)

@@ -92,6 +92,7 @@ class VideoPipeline:
 
     def request_update(self, picture):
         from concurrent.futures import Future
+
         future = Future()
         self._updates.put_nowait((picture, future))
         return future
@@ -187,7 +188,9 @@ class VideoPipeline:
                 else:
                     if future.set_running_or_notify_cancel():
                         try:
-                            self.capture.reconfigure(picture["width"], picture["height"], picture["fps"])
+                            self.capture.reconfigure(
+                                picture["width"], picture["height"], picture["fps"]
+                            )
                             fps = picture["fps"]
                             interval = 1 / fps
                             for video_filter in self.filters:
@@ -218,7 +221,8 @@ class VideoPipeline:
                 if hasattr(self.capture, "cursor_applied_mode"):
                     self.capture.cursor_state = {
                         "mode": self.capture.cursor_applied_mode,
-                        "visible": self.capture.cursor_visible, "pts": grid_pts,
+                        "visible": self.capture.cursor_visible,
+                        "pts": grid_pts,
                     }
                 elapsed += interval
 

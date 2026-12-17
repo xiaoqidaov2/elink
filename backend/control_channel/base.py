@@ -54,17 +54,14 @@ class ControlChannel(ABC):
 
     # ---- 生命周期 ----
     @abstractmethod
-    def open(self) -> None:
-        ...
+    def open(self) -> None: ...
 
     @abstractmethod
-    def close(self) -> None:
-        ...
+    def close(self) -> None: ...
 
     # ---- 收发 ----
     @abstractmethod
-    def _write(self, data: bytes) -> None:
-        ...
+    def _write(self, data: bytes) -> None: ...
 
     def send_event(self, event: protocol.InputEvent) -> None:
         """发送输入事件（JSON 编码）。"""

@@ -80,9 +80,7 @@ class MediaProjectionCapture:
             self.width = metrics.widthPixels
             self.height = metrics.heightPixels
 
-        self._reader = image_reader.newInstance(
-            self.width, self.height, PIXEL_FORMAT_RGBA_8888, 3
-        )
+        self._reader = image_reader.newInstance(self.width, self.height, PIXEL_FORMAT_RGBA_8888, 3)
         manager = autoclass("android.hardware.display.DisplayManager")
         self._virtual_display = self.projection.createVirtualDisplay(
             "elink-screen",

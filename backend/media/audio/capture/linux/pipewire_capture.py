@@ -12,15 +12,14 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-import time
 from collections import deque
 
+from backend.capture_process import stop_capture_process
 from backend.errors.base import ElinkError, ErrorCode
 from backend.logging.logger import get_logger
 from backend.media.frame import Frame
 from backend.media.stream import MediaType
 from backend.media.timebase import Timebase
-from backend.media.video.codec.base import write_all
 
 logger = get_logger(__name__)
 
@@ -62,9 +61,12 @@ class PipeWireCapture:
             command = [
                 "pw-cat",
                 "--record",
-                "--format", "s16",
-                "--rate", str(self.sample_rate),
-                "--channels", str(self.channels),
+                "--format",
+                "s16",
+                "--rate",
+                str(self.sample_rate),
+                "--channels",
+                str(self.channels),
                 "--raw",
             ]
             if self.target:
@@ -76,11 +78,21 @@ class PipeWireCapture:
             raise AudioCaptureError("既没有 pw-cat 也没有 ffmpeg，无法采集音频")
         self.backend = "ffmpeg-pulse"
         return [
-            ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
-            "-f", "pulse", "-i", self.target or "default",
-            "-f", "s16le",
-            "-ar", str(self.sample_rate),
-            "-ac", str(self.channels),
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-f",
+            "pulse",
+            "-i",
+            self.target or "default",
+            "-f",
+            "s16le",
+            "-ar",
+            str(self.sample_rate),
+            "-ac",
+            str(self.channels),
             "pipe:1",
         ]
 
@@ -102,11 +114,7 @@ class PipeWireCapture:
         proc = self._proc
         if proc is None:
             return
-        try:
-            proc.terminate()
-            proc.wait(timeout=3)
-        except (subprocess.TimeoutExpired, OSError):
-            proc.kill()
+        stop_capture_process(proc)
         self._proc = None
 
     def read(self) -> Frame:

@@ -21,15 +21,46 @@ class InjectionError(ElinkError):
 # Control-channel key codes are Windows virtual-key values. Translate common
 # desktop keys to X keysyms so Windows and Linux controllers share the protocol.
 _VK_KEYSYM = {
-    0x08: 0xFF08, 0x09: 0xFF09, 0x0D: 0xFF0D, 0x1B: 0xFF1B, 0x20: 0x20,
-    0x21: 0xFF55, 0x22: 0xFF56, 0x23: 0xFF57, 0x24: 0xFF50,
-    0x25: 0xFF51, 0x26: 0xFF52, 0x27: 0xFF53, 0x28: 0xFF54,
-    0x2D: 0xFF63, 0x2E: 0xFFFF, 0x10: 0xFFE1, 0x11: 0xFFE3, 0x12: 0xFFE9,
-    0x5B: 0xFFEB, 0x5C: 0xFFEC, 0x5D: 0xFF67,
-    0xA0: 0xFFE1, 0xA1: 0xFFE2, 0xA2: 0xFFE3, 0xA3: 0xFFE4, 0xA4: 0xFFE9, 0xA5: 0xFFEA,
-    0x14: 0xFFE5, 0x90: 0xFF7F,
-    186: 59, 187: 61, 188: 44, 189: 45, 190: 46, 191: 47, 192: 96,
-    219: 91, 220: 92, 221: 93, 222: 39,
+    0x08: 0xFF08,
+    0x09: 0xFF09,
+    0x0D: 0xFF0D,
+    0x1B: 0xFF1B,
+    0x20: 0x20,
+    0x21: 0xFF55,
+    0x22: 0xFF56,
+    0x23: 0xFF57,
+    0x24: 0xFF50,
+    0x25: 0xFF51,
+    0x26: 0xFF52,
+    0x27: 0xFF53,
+    0x28: 0xFF54,
+    0x2D: 0xFF63,
+    0x2E: 0xFFFF,
+    0x10: 0xFFE1,
+    0x11: 0xFFE3,
+    0x12: 0xFFE9,
+    0x5B: 0xFFEB,
+    0x5C: 0xFFEC,
+    0x5D: 0xFF67,
+    0xA0: 0xFFE1,
+    0xA1: 0xFFE2,
+    0xA2: 0xFFE3,
+    0xA3: 0xFFE4,
+    0xA4: 0xFFE9,
+    0xA5: 0xFFEA,
+    0x14: 0xFFE5,
+    0x90: 0xFF7F,
+    186: 59,
+    187: 61,
+    188: 44,
+    189: 45,
+    190: 46,
+    191: 47,
+    192: 96,
+    219: 91,
+    220: 92,
+    221: 93,
+    222: 39,
 }
 _VK_KEYSYM.update({0x70 + i: 0xFFBE + i for i in range(12)})
 _VK_KEYSYM.update({0x60 + i: 0xFFB0 + i for i in range(10)})
@@ -44,8 +75,14 @@ def _key_sym(vk: int) -> int:
     return _VK_KEYSYM.get(vk, 0)
 
 
-def _absolute_position(x: int, y: int, coordinates: str, region: tuple[int, int, int, int],
-                       current: tuple[int, int], screen: tuple[int, int]) -> tuple[int, int]:
+def _absolute_position(
+    x: int,
+    y: int,
+    coordinates: str,
+    region: tuple[int, int, int, int],
+    current: tuple[int, int],
+    screen: tuple[int, int],
+) -> tuple[int, int]:
     ox, oy, width, height = region
     sw, sh = screen
     if coordinates == "normalized":
@@ -75,8 +112,10 @@ class XTestInjector:
         self.injected = 0
 
     def open(self) -> None:
-        if not native_x11() or self.display_name != os.environ.get('DISPLAY'):
-            raise InjectionError("Linux 被控当前仅支持原生 X11 会话；Wayland/XWayland/会话未知时不启用 XTest 控制")
+        if not native_x11() or self.display_name != os.environ.get("DISPLAY"):
+            raise InjectionError(
+                "Linux 被控当前仅支持原生 X11 会话；Wayland/XWayland/会话未知时不启用 XTest 控制"
+            )
         if not self.display_name:
             raise InjectionError("未设置 DISPLAY，无法连接 X11 桌面")
         x11_path, xtst_path = ctypes.util.find_library("X11"), ctypes.util.find_library("Xtst")
@@ -93,25 +132,51 @@ class XTestInjector:
         self._x11.XDisplayHeight.restype = ctypes.c_int
         self._x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
         self._x11.XKeysymToKeycode.restype = ctypes.c_ubyte
-        self._xtst.XTestQueryExtension.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
-                                                   ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
-                                                   ctypes.POINTER(ctypes.c_int)]
+        self._xtst.XTestQueryExtension.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+        ]
         self._xtst.XTestQueryExtension.restype = ctypes.c_int
-        self._xtst.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
-        self._xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
-        self._xtst.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
+        self._xtst.XTestFakeButtonEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_ulong,
+        ]
+        self._xtst.XTestFakeKeyEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_ulong,
+        ]
+        self._xtst.XTestFakeMotionEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_ulong,
+        ]
         self._display = self._x11.XOpenDisplay(self.display_name.encode())
         if not self._display:
             raise InjectionError(f"无法打开 X display: {self.display_name}")
         event_base, error_base, major, minor = (ctypes.c_int() for _ in range(4))
-        if not self._xtst.XTestQueryExtension(self._display, ctypes.byref(event_base),
-                                              ctypes.byref(error_base), ctypes.byref(major),
-                                              ctypes.byref(minor)):
+        if not self._xtst.XTestQueryExtension(
+            self._display,
+            ctypes.byref(event_base),
+            ctypes.byref(error_base),
+            ctypes.byref(major),
+            ctypes.byref(minor),
+        ):
             self._x11.XCloseDisplay(self._display)
             self._display = None
             raise InjectionError("当前 X11 服务未启用 XTest 扩展")
-        self._screen = (max(1, self._x11.XDisplayWidth(self._display, 0)),
-                        max(1, self._x11.XDisplayHeight(self._display, 0)))
+        self._screen = (
+            max(1, self._x11.XDisplayWidth(self._display, 0)),
+            max(1, self._x11.XDisplayHeight(self._display, 0)),
+        )
         x, y, width, height = self.region or (0, 0, *self._screen)
         self.region = (x, y, min(width, self._screen[0]), min(height, self._screen[1]))
         self._position = (x, y)
@@ -144,7 +209,7 @@ class XTestInjector:
             if not (event.extra or {}).get("positioned"):
                 self._move_to_event(event)
             if not self._xtst.XTestFakeButtonEvent(self._display, button, int(event.pressed), 0):
-                raise InjectionError('XTest 鼠标按键发送失败')
+                raise InjectionError("XTest 鼠标按键发送失败")
             (self._held_buttons.add if event.pressed else self._held_buttons.discard)(button)
         elif kind == protocol.EventType.MOUSE_WHEEL:
             self._wheel += event.delta
@@ -153,10 +218,10 @@ class XTestInjector:
             button = 4 if steps > 0 else 5
             for _ in range(min(100, abs(steps))):
                 if not self._xtst.XTestFakeButtonEvent(self._display, button, 1, 0):
-                    raise InjectionError('XTest 滚轮发送失败')
+                    raise InjectionError("XTest 滚轮发送失败")
                 self._held_buttons.add(button)
                 if not self._xtst.XTestFakeButtonEvent(self._display, button, 0, 0):
-                    raise InjectionError('XTest 滚轮释放失败')
+                    raise InjectionError("XTest 滚轮释放失败")
                 self._held_buttons.discard(button)
         elif kind == protocol.EventType.KEY:
             keysym = _key_sym(event.key_code)
@@ -166,7 +231,7 @@ class XTestInjector:
             if not keycode:
                 return False
             if not self._xtst.XTestFakeKeyEvent(self._display, keycode, int(event.pressed), 0):
-                raise InjectionError('XTest 键盘按键发送失败')
+                raise InjectionError("XTest 键盘按键发送失败")
             (self._held_keys.add if event.pressed else self._held_keys.discard)(keycode)
         else:
             return False
@@ -176,10 +241,11 @@ class XTestInjector:
 
     def _move_to_event(self, event: protocol.InputEvent) -> None:
         coordinates = (event.extra or {}).get("coordinates", "pixels")
-        x, y = _absolute_position(event.x, event.y, coordinates, self.region,
-                                  self._position, self._screen)
+        x, y = _absolute_position(
+            event.x, event.y, coordinates, self.region, self._position, self._screen
+        )
         if not self._xtst.XTestFakeMotionEvent(self._display, 0, x, y, 0):
-            raise InjectionError('XTest 鼠标移动失败')
+            raise InjectionError("XTest 鼠标移动失败")
         self._position = (x, y)
 
     def __enter__(self) -> "XTestInjector":

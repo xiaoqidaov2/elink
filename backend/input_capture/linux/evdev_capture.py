@@ -114,9 +114,7 @@ class EvdevCapture:
         events: list[protocol.InputEvent] = []
 
         while len(buffer) >= EVENT_SIZE:
-            seconds, micros, event_type, code, value = EVENT_STRUCT.unpack(
-                buffer[:EVENT_SIZE]
-            )
+            seconds, micros, event_type, code, value = EVENT_STRUCT.unpack(buffer[:EVENT_SIZE])
             del buffer[:EVENT_SIZE]
             timestamp_ms = seconds * 1000 + micros // 1000
 

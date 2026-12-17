@@ -11,8 +11,8 @@ import subprocess
 
 from backend.errors.base import ElinkError, ErrorCode
 from backend.logging.logger import get_logger
+from backend.media.codec_io import write_all
 from backend.media.frame import Frame
-from backend.media.video.codec.base import write_all
 
 logger = get_logger(__name__)
 
@@ -41,9 +41,12 @@ class PipeWirePlayback:
             command = [
                 "pw-cat",
                 "--playback",
-                "--format", "s16",
-                "--rate", str(self.sample_rate),
-                "--channels", str(self.channels),
+                "--format",
+                "s16",
+                "--rate",
+                str(self.sample_rate),
+                "--channels",
+                str(self.channels),
                 "--raw",
             ]
             if self.target:
@@ -55,12 +58,21 @@ class PipeWirePlayback:
             raise AudioPlaybackError("既没有 pw-cat 也没有 ffmpeg，无法播放音频")
         self.backend = "ffmpeg-pulse"
         return [
-            ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
-            "-f", "s16le",
-            "-ar", str(self.sample_rate),
-            "-ac", str(self.channels),
-            "-i", "pipe:0",
-            "-f", "pulse",
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-f",
+            "s16le",
+            "-ar",
+            str(self.sample_rate),
+            "-ac",
+            str(self.channels),
+            "-i",
+            "pipe:0",
+            "-f",
+            "pulse",
             self.target or "default",
         ]
 

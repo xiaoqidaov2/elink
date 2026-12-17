@@ -9,9 +9,9 @@ def _address(entry) -> dict:
     ip = entry.ip().toString()
     prefix = entry.prefixLength()
     broadcast = entry.broadcast().toString()
-    if not broadcast and ':' not in ip and ip and 0 < prefix < 31:
-        broadcast = str(ipaddress.IPv4Interface(f'{ip}/{prefix}').network.broadcast_address)
-    return {'ip': ip, 'prefix': prefix, 'broadcast': broadcast}
+    if not broadcast and ":" not in ip and ip and 0 < prefix < 31:
+        broadcast = str(ipaddress.IPv4Interface(f"{ip}/{prefix}").network.broadcast_address)
+    return {"ip": ip, "prefix": prefix, "broadcast": broadcast}
 
 
 def network_interfaces() -> list[dict]:

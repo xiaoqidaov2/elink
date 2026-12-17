@@ -45,9 +45,7 @@ class AudioRecordCapture:
         timebase: Timebase | None = None,
     ) -> None:
         if autoclass is None:
-            raise AudioCaptureError(
-                "Android 音频采集需要 pyjnius（pip install pyjnius）"
-            )
+            raise AudioCaptureError("Android 音频采集需要 pyjnius（pip install pyjnius）")
         self.sample_rate = sample_rate
         self.channels = channels
         self.frame_ms = frame_ms
@@ -83,9 +81,7 @@ class AudioRecordCapture:
             buffer_size,
         )
         if self._record.getState() != RECORD_STATE_RECORDING:
-            raise PermissionDeniedError(
-                "AudioRecord 初始化失败，通常是缺少 RECORD_AUDIO 权限"
-            )
+            raise PermissionDeniedError("AudioRecord 初始化失败，通常是缺少 RECORD_AUDIO 权限")
 
         self._buffer = byte_buffer.allocateDirect(self.frame_bytes)
         self._buffer.order(autoclass("java.nio.ByteOrder").nativeOrder())

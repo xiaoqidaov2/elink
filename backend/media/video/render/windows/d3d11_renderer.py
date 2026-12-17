@@ -108,14 +108,33 @@ _WNDPROC = ctypes.WINFUNCTYPE(
 user32.DefWindowProcW.restype = ctypes.c_void_p
 user32.CreateWindowExW.restype = wintypes.HWND
 user32.CreateWindowExW.argtypes = [
-    wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
-    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-    wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+    wintypes.DWORD,
+    wintypes.LPCWSTR,
+    wintypes.LPCWSTR,
+    wintypes.DWORD,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.HWND,
+    wintypes.HMENU,
+    wintypes.HINSTANCE,
+    wintypes.LPVOID,
 ]
 gdi32.StretchDIBits.argtypes = [
-    wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-    ctypes.c_void_p, ctypes.POINTER(_BITMAPINFO), wintypes.UINT, wintypes.DWORD,
+    wintypes.HDC,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_void_p,
+    ctypes.POINTER(_BITMAPINFO),
+    wintypes.UINT,
+    wintypes.DWORD,
 ]
 
 
@@ -161,10 +180,14 @@ class WindowPresenter:
             class_name,
             self.title,
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            100, 100,
+            100,
+            100,
             self.width or 640,
             self.height or 360,
-            None, None, instance, None,
+            None,
+            None,
+            instance,
+            None,
         )
         if not self._hwnd:
             raise RenderError("CreateWindowExW 失败", detail=ctypes.get_last_error())
@@ -197,8 +220,14 @@ class WindowPresenter:
         try:
             gdi32.StretchDIBits(
                 device_context,
-                0, 0, client_width, client_height,
-                0, 0, frame.width, frame.height,
+                0,
+                0,
+                client_width,
+                client_height,
+                0,
+                0,
+                frame.width,
+                frame.height,
                 ctypes.c_char_p(bytes(frame.data)),
                 ctypes.byref(info),
                 DIB_RGB_COLORS,

@@ -146,9 +146,8 @@ class CandidatePair:
     @property
     def priority(self) -> int:
         # RFC 8445: 取两端优先级中较小的那个，再按较高者打破平局
-        return (
-            min(self.local.priority, self.remote.priority) << 32
-            + max(self.local.priority, self.remote.priority)
+        return min(self.local.priority, self.remote.priority) << 32 + max(
+            self.local.priority, self.remote.priority
         )
 
     @property

@@ -99,7 +99,12 @@ def encode_json(message: dict[str, Any] | InputEvent | ControlCommand) -> bytes:
     if isinstance(message, InputEvent):
         body = {"kind": "input", **message.to_dict()}
     elif isinstance(message, ControlCommand):
-        body = {"kind": "command", "name": message.name, "args": message.args, "timestamp_ms": message.timestamp_ms}
+        body = {
+            "kind": "command",
+            "name": message.name,
+            "args": message.args,
+            "timestamp_ms": message.timestamp_ms,
+        }
     else:
         body = message
     payload = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")

@@ -67,9 +67,7 @@ class BitrateAllocator:
 
         if budget < self.min_video_kbps:
             video = self.min_video_kbps
-            logger.debug(
-                "可用带宽 %.0fk 不足，视频按下限 %dk 分配", available_kbps, video
-            )
+            logger.debug("可用带宽 %.0fk 不足，视频按下限 %dk 分配", available_kbps, video)
         else:
             video = int(min(self.max_video_kbps, budget))
 

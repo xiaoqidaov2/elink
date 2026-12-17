@@ -16,6 +16,7 @@ import shutil
 import subprocess
 from collections import deque
 
+from backend.capture_process import stop_capture_process
 from backend.control_channel import protocol
 from backend.errors.base import ElinkError, ErrorCode
 from backend.logging.logger import get_logger
@@ -41,9 +42,7 @@ class LibinputCapture:
     def open(self) -> None:
         binary = shutil.which("libinput")
         if not binary:
-            raise CaptureError(
-                "未找到 libinput 命令（Debian/Ubuntu: apt install libinput-tools）"
-            )
+            raise CaptureError("未找到 libinput 命令（Debian/Ubuntu: apt install libinput-tools）")
         try:
             self._proc = subprocess.Popen(
                 [binary, "debug-events"],
@@ -60,11 +59,7 @@ class LibinputCapture:
         proc = self._proc
         if proc is None:
             return
-        try:
-            proc.terminate()
-            proc.wait(timeout=3)
-        except (subprocess.TimeoutExpired, OSError):
-            proc.kill()
+        stop_capture_process(proc)
         self._proc = None
 
     def read(self) -> list[protocol.InputEvent]:

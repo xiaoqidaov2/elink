@@ -4,22 +4,23 @@ from __future__ import annotations
 
 import platform
 import sys
-from backend.platform import detect
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
-    QPushButton,
-    QComboBox,
-    QCheckBox,
     QProgressBar,
+    QPushButton,
     QScrollArea,
     QVBoxLayout,
     QWidget,
 )
+
+from backend.platform import detect
 
 from .. import __version__
 from ..settings import UiSettings
@@ -107,8 +108,8 @@ class SettingsPage(QWidget):
         self.gamepad_backend.setEnabled(detect().is_windows)
         general.add(label("本机手柄注入后端"))
         general.add(self.gamepad_backend)
-        self.clear_access = QPushButton('清除已记住的桌面授权')
-        self.clear_access.setToolTip('清除本机保存的授权和身份核对记录，结束当前自动共享')
+        self.clear_access = QPushButton("清除已记住的桌面授权")
+        self.clear_access.setToolTip("清除本机保存的授权和身份核对记录，结束当前自动共享")
         general.add(self.clear_access)
         content.addWidget(general)
 
@@ -138,7 +139,9 @@ class SettingsPage(QWidget):
         self.version_value = label(__version__, "mono")
         runtime = f"Python {platform.python_version()} · {platform.system()} {platform.release()}"
         self.runtime_value = label(runtime, "muted")
-        self.build_value = label("源码运行" if not getattr(sys, "frozen", False) else "打包版", "muted")
+        self.build_value = label(
+            "源码运行" if not getattr(sys, "frozen", False) else "打包版", "muted"
+        )
         for index, (name, value) in enumerate(
             (
                 ("版本", self.version_value),
@@ -174,7 +177,7 @@ class SettingsPage(QWidget):
         about.add(self.update_status)
         if not detect().is_windows:
             self.startup_row.toggle.setEnabled(False)
-            self.set_update_busy('当前平台暂不支持应用内更新。')
+            self.set_update_busy("当前平台暂不支持应用内更新。")
         content.addWidget(about)
         content.addStretch(1)
 
@@ -182,7 +185,8 @@ class SettingsPage(QWidget):
         self.tray_row.toggle.toggled.connect(self.tray_changed.emit)
         self.admin_row.toggle.toggled.connect(self.admin_changed.emit)
         self.gamepad_backend.currentIndexChanged.connect(
-            lambda: self.gamepad_changed.emit(self.gamepad_backend.currentData()))
+            lambda: self.gamepad_changed.emit(self.gamepad_backend.currentData())
+        )
         self.check_update.clicked.connect(self.check_update_requested.emit)
         self.cancel_update.clicked.connect(self.cancel_update_requested.emit)
         self.update_previews.toggled.connect(self.previews_changed.emit)
@@ -210,9 +214,7 @@ class SettingsPage(QWidget):
     def set_tray_available(self, available: bool) -> None:
         self.tray_row.toggle.setEnabled(available)
         self.tray_row.description.setText(
-            "关闭主窗口时保留会话，从托盘菜单退出"
-            if available
-            else "当前系统没有可用的系统托盘"
+            "关闭主窗口时保留会话，从托盘菜单退出" if available else "当前系统没有可用的系统托盘"
         )
 
     def set_startup_available(self, available: bool) -> None:

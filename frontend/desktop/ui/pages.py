@@ -22,13 +22,14 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QSpinBox,
     QSlider,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from backend.media.video.codec.probe import available_implementations, codec_label
+
 from .. import icons
 from ..service import HostSettings, SessionStats
 from .preview import PreviewFrame
@@ -38,8 +39,8 @@ from .widgets import (
     Card,
     ElidedLabel,
     FormField,
-    MetricStrip,
     MetricsGrid,
+    MetricStrip,
     QuickTile,
     StatusPill,
     ToggleSwitch,
@@ -65,6 +66,7 @@ HOST_METRICS = [
     ("frames", "采集 / 编码"),
     ("injected", "远端输入"),
 ]
+
 
 # --------------------------------------------------------------------------
 # 小工具
@@ -178,7 +180,9 @@ class OverviewPage(QWidget):
     snapshot_requested = Signal()
     preset_selected = Signal(str)
 
-    def __init__(self, display_count: int, control_port: int, parent: QWidget | None = None) -> None:
+    def __init__(
+        self, display_count: int, control_port: int, parent: QWidget | None = None
+    ) -> None:
         super().__init__(parent)
         self._hostname = socket.gethostname() or "本机"
         self._display_count = display_count
@@ -208,8 +212,9 @@ class OverviewPage(QWidget):
 
         root.addWidget(header)
 
-        self.update_environment(platform_text=_platform_text(), display_count=display_count,
-                                control_port=control_port)
+        self.update_environment(
+            platform_text=_platform_text(), display_count=display_count, control_port=control_port
+        )
 
         # ---- 英雄区 ----
         hero = Card()
@@ -308,7 +313,12 @@ class OverviewPage(QWidget):
         status = Card("运行状态", "当前会话的实时指标")
         status.setFixedWidth(320)
         self.metrics = MetricsGrid(
-            [("fps", "当前帧率"), ("bitrate", "码率"), ("frames", "帧数 / 输出"), ("elapsed", "运行时长")]
+            [
+                ("fps", "当前帧率"),
+                ("bitrate", "码率"),
+                ("frames", "帧数 / 输出"),
+                ("elapsed", "运行时长"),
+            ]
         )
         status.add(self.metrics)
         status.add(divider())
@@ -323,14 +333,20 @@ class OverviewPage(QWidget):
 
         root.addLayout(row, 1)
 
-    def update_environment(self, *, platform_text: str, display_count: int, control_port: int) -> None:
+    def update_environment(
+        self, *, platform_text: str, display_count: int, control_port: int
+    ) -> None:
         self._display_count = display_count
         displays = "未检测到显示器" if display_count <= 0 else f"{display_count} 台显示器"
         self.subtitle.setText(f"{platform_text} · {displays} · 控制端口 {control_port}")
 
     def set_state(self, state: str, detail: str) -> None:
-        tone = {"running": "ok", "idle": "idle", "stopping": "busy", "error": "error"}.get(state, "idle")
-        text = {"running": "运行中", "idle": "空闲", "stopping": "停止中", "error": "出错"}.get(state, state)
+        tone = {"running": "ok", "idle": "idle", "stopping": "busy", "error": "error"}.get(
+            state, "idle"
+        )
+        text = {"running": "运行中", "idle": "空闲", "stopping": "停止中", "error": "出错"}.get(
+            state, state
+        )
         self.pill.set(text, tone)
         running = state in {"running", "stopping"}
         self.start_button.setText("打开主机控制台" if running else "开始推流")
@@ -443,7 +459,14 @@ class HostPage(QWidget):
         self.preset.setCurrentText("veryfast")
         self.file_path = QLineEdit("out/host.ts")
         self.file_path.setPlaceholderText("out/host.ts")
-        for widget in (self.display, self.resolution, self.fps, self.bitrate, self.encoder, self.preset):
+        for widget in (
+            self.display,
+            self.resolution,
+            self.fps,
+            self.bitrate,
+            self.encoder,
+            self.preset,
+        ):
             widget.setMinimumWidth(0)
             widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
 
@@ -482,7 +505,9 @@ class HostPage(QWidget):
         switches = QVBoxLayout()
         switches.setSpacing(6)
         switches.addWidget(_switch_line("允许远端键鼠", self.allow_inject, "关闭后只推画面"))
-        switches.addWidget(_switch_line("同步剪贴板", self.clipboard_switch, "仅文本，最多 64000 字符"))
+        switches.addWidget(
+            _switch_line("同步剪贴板", self.clipboard_switch, "仅文本，最多 64000 字符")
+        )
         control_row.addLayout(switches, 1)
         params.body().addLayout(control_row)
         self.clipboard_switch.toggled.connect(self.clipboard_toggled.emit)
@@ -541,7 +566,9 @@ class HostPage(QWidget):
             button.setChecked(profile_key == key)
 
     def settings(self) -> HostSettings:
-        width, height = (int(part) for part in RESOLUTIONS[self.resolution.currentIndex()].split("×"))
+        width, height = (
+            int(part) for part in RESOLUTIONS[self.resolution.currentIndex()].split("×")
+        )
         return HostSettings(
             display_index=self.display.currentIndex(),
             width=width,
@@ -558,8 +585,12 @@ class HostPage(QWidget):
         )
 
     def set_state(self, state: str, detail: str) -> None:
-        tone = {"running": "ok", "idle": "idle", "stopping": "busy", "error": "error"}.get(state, "idle")
-        text = {"running": "运行中", "idle": "空闲", "stopping": "停止中", "error": "出错"}.get(state, state)
+        tone = {"running": "ok", "idle": "idle", "stopping": "busy", "error": "error"}.get(
+            state, "idle"
+        )
+        text = {"running": "运行中", "idle": "空闲", "stopping": "停止中", "error": "出错"}.get(
+            state, state
+        )
         self.pill.set(text, tone)
 
     def set_running(self, running: bool) -> None:

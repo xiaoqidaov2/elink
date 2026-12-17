@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 from backend.logging.logger import get_logger
+
 from .paths import bundle_dir
 
 logger = get_logger(__name__)

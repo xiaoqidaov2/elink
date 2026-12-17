@@ -140,9 +140,7 @@ class H264RtpPacketizer:
         for nal_index, nal in enumerate(nals):
             is_last_nal = nal_index == len(nals) - 1
             if len(nal) <= self.max_payload:
-                output.append(
-                    self._build(nal, timestamp, marker=is_last_nal)
-                )
+                output.append(self._build(nal, timestamp, marker=is_last_nal))
                 continue
             output.extend(self._fragment(nal, timestamp, marker=is_last_nal))
         return output
@@ -174,9 +172,7 @@ class H264RtpPacketizer:
             end = 0x40 if index == len(chunks) - 1 else 0x00
             fu_header = bytes([start | end | nal_type])
             is_last = index == len(chunks) - 1
-            fragments.append(
-                self._build(header + fu_header + chunk, timestamp, marker and is_last)
-            )
+            fragments.append(self._build(header + fu_header + chunk, timestamp, marker and is_last))
         return fragments
 
 
@@ -268,9 +264,10 @@ def packetize_video(codec, data, limit=1200):
             step = limit - 3
             for offset in range(0, len(body), step):
                 flags = (0x80 if offset == 0 else 0) | (0x40 if offset + step >= len(body) else 0)
-                yield header + bytes((flags | ((nal[0] >> 1) & 63),)) + body[offset:offset + step]
+                yield header + bytes((flags | ((nal[0] >> 1) & 63),)) + body[offset : offset + step]
     else:
         from backend.media.video.codec.framing import sized_av1_obus
+
         for kind, body, raw in sized_av1_obus(data):
             if kind in (2, 8, 15):
                 continue
@@ -278,9 +275,12 @@ def packetize_video(codec, data, limit=1200):
             obu = bytes((raw[0] & ~2,)) + raw[1:header_size] + body
             step = limit - 1
             for offset in range(0, len(obu), step):
-                flags = ((0x80 if offset else 0) | (0x40 if offset + step < len(obu) else 0)
-                         | (8 if kind == 1 and not offset else 0))
-                yield bytes((0x10 | flags,)) + obu[offset:offset + step]
+                flags = (
+                    (0x80 if offset else 0)
+                    | (0x40 if offset + step < len(obu) else 0)
+                    | (8 if kind == 1 and not offset else 0)
+                )
+                yield bytes((0x10 | flags,)) + obu[offset : offset + step]
 
 
 def depacketize_video(codec, data):
@@ -307,11 +307,11 @@ def depacketize_video(codec, data):
     while offset < len(data):
         if len(data) - offset < 2:
             raise ValueError("Missing RTP payload length")
-        size = int.from_bytes(data[offset:offset + 2], "big")
+        size = int.from_bytes(data[offset : offset + 2], "big")
         offset += 2
         if not size or offset + size > len(data):
             raise ValueError("Invalid RTP payload length")
-        payload = data[offset:offset + size]
+        payload = data[offset : offset + size]
         offset += size
         if codec == "hevc":
             if len(payload) < 2:
@@ -393,7 +393,7 @@ class RtpSessionState:
         if sequence == self.expected_sequence:
             self.expected_sequence = (sequence + 1) & 0xFFFF
         elif ((sequence - self.expected_sequence) & 0xFFFF) < 0x8000:
-            self.lost += ((sequence - self.expected_sequence) & 0xFFFF)
+            self.lost += (sequence - self.expected_sequence) & 0xFFFF
             self.expected_sequence = (sequence + 1) & 0xFFFF
         else:
             self.received -= 1  # 迟到包，不计入

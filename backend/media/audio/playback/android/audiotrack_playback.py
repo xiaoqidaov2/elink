@@ -33,9 +33,7 @@ class AudioTrackPlayback:
 
     def __init__(self, sample_rate: int = 48_000, channels: int = 2) -> None:
         if autoclass is None:
-            raise AudioPlaybackError(
-                "Android 音频播放需要 pyjnius（pip install pyjnius）"
-            )
+            raise AudioPlaybackError("Android 音频播放需要 pyjnius（pip install pyjnius）")
         self.sample_rate = sample_rate
         self.channels = channels
         self._track = None
@@ -57,7 +55,8 @@ class AudioTrackPlayback:
         builder = audio_track_cls.Builder()
         builder.setAudioAttributes(attributes)
         builder.setAudioFormat(
-            autoclass("android.media.AudioFormat").Builder()
+            autoclass("android.media.AudioFormat")
+            .Builder()
             .setEncoding(ENCODING_PCM_16BIT)
             .setSampleRate(self.sample_rate)
             .setChannelMask(channel_mask)

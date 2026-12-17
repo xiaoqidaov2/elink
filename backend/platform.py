@@ -101,24 +101,32 @@ def _is_android() -> bool:
 
 
 def native_x11() -> bool:
-    if (not os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
-            or os.environ.get("XDG_SESSION_TYPE", "").lower() != "x11"
-            or os.environ.get("QT_QPA_PLATFORM", "").lower() in {"offscreen", "minimal"}
-            or os.environ.get("ELINK_SELF_TEST") == "1"):
+    if (
+        not os.environ.get("DISPLAY")
+        or os.environ.get("WAYLAND_DISPLAY")
+        or os.environ.get("XDG_SESSION_TYPE", "").lower() != "x11"
+        or os.environ.get("QT_QPA_PLATFORM", "").lower() in {"offscreen", "minimal"}
+        or os.environ.get("ELINK_SELF_TEST") == "1"
+    ):
         return False
-    display = os.environ['DISPLAY']
-    return display.startswith(':') and all(part.isdigit() for part in display[1:].split('.', 1))
+    display = os.environ["DISPLAY"]
+    return display.startswith(":") and all(part.isdigit() for part in display[1:].split(".", 1))
 
 
 @functools.lru_cache(maxsize=1)
 def _linux_x11_host_session() -> bool:
     # Probe capabilities without capturing pixels or sending events.
     import subprocess
-    from backend.input_injection.linux.xtest_inject import XTestInjector, InjectionError
+
+    from backend.input_injection.linux.xtest_inject import InjectionError, XTestInjector
+    from backend.media.video.codec.probe import resolve_ffmpeg_path
+
     try:
         with XTestInjector():
-            result = subprocess.run(['ffmpeg', '-hide_banner', '-devices'], capture_output=True, timeout=3)
-            return result.returncode == 0 and b'x11grab' in result.stdout
+            result = subprocess.run(
+                [resolve_ffmpeg_path(), "-hide_banner", "-devices"], capture_output=True, timeout=3
+            )
+            return result.returncode == 0 and b"x11grab" in result.stdout
     except (OSError, AttributeError, InjectionError, subprocess.SubprocessError):
         return False
 
@@ -166,30 +174,35 @@ class PlatformInfo:
 
     @property
     def portal_mode(self) -> str:
-        if (self.platform is not Platform.LINUX or native_x11()
-                or os.environ.get('XDG_SESSION_TYPE', '').lower() != 'wayland'
-                or os.environ.get('QT_QPA_PLATFORM', '').lower() in {'offscreen', 'minimal'}
-                or os.environ.get('ELINK_SELF_TEST') == '1'):
-            return 'none'
+        if (
+            self.platform is not Platform.LINUX
+            or native_x11()
+            or os.environ.get("XDG_SESSION_TYPE", "").lower() != "wayland"
+            or os.environ.get("QT_QPA_PLATFORM", "").lower() in {"offscreen", "minimal"}
+            or os.environ.get("ELINK_SELF_TEST") == "1"
+        ):
+            return "none"
         from pathlib import Path
-        display = os.environ.get('WAYLAND_DISPLAY')
-        runtime = os.environ.get('XDG_RUNTIME_DIR')
+
+        display = os.environ.get("WAYLAND_DISPLAY")
+        runtime = os.environ.get("XDG_RUNTIME_DIR")
         if not display or not runtime or not (Path(runtime) / display).is_socket():
-            return 'none'
+            return "none"
         from backend.media.video.capture.linux.portal import probe
+
         return probe()
 
     @property
     def desktop_roles(self) -> tuple[str, ...]:
         """Only advertise roles wired into the desktop session, not theoretical OS support."""
         if self.is_windows:
-            return ('host', 'viewer', 'controller')
+            return ("host", "viewer", "controller")
         if self.platform is Platform.LINUX:
-            if not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+            if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
                 return ()
-            roles = ['viewer', 'controller']
-            if (native_x11() and _linux_x11_host_session()) or self.portal_mode != 'none':
-                roles.insert(0, 'host')
+            roles = ["viewer", "controller"]
+            if (native_x11() and _linux_x11_host_session()) or self.portal_mode != "none":
+                roles.insert(0, "host")
             return tuple(roles)
         return ()
 
@@ -211,9 +224,7 @@ def detect() -> PlatformInfo:
     interactive = True
     if target is Platform.WINDOWS:
         # 会话 0 隔离：服务里拿不到桌面，采集/注入都会失败
-        interactive = bool(os.environ.get("SESSIONNAME")) or bool(
-            os.environ.get("USERNAME")
-        )
+        interactive = bool(os.environ.get("SESSIONNAME")) or bool(os.environ.get("USERNAME"))
     return PlatformInfo(
         platform=target,
         arch=detect_arch(),

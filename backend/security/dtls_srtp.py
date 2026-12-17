@@ -105,9 +105,7 @@ def derive_key_material(
     size = min(len(local_fingerprint), len(remote_fingerprint))
     if size == 0:
         raise SrtpError("缺少证书指纹，无法派生密钥")
-    xor_seed = bytes(
-        a ^ b for a, b in zip(local_fingerprint[:size], remote_fingerprint[:size])
-    )
+    xor_seed = bytes(a ^ b for a, b in zip(local_fingerprint[:size], remote_fingerprint[:size]))
 
     derived = _prf(master_secret, _EXTRACTOR_LABEL, total, xor_seed)
     client_key = derived[:key_len]

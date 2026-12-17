@@ -29,12 +29,17 @@ class _ControlQueue(queue.Queue):
     """Only adjacent motion in the same capture epoch may be combined."""
 
     def _put(self, item):
-        if (isinstance(item, protocol.InputEvent)
-                and item.event_type is protocol.EventType.MOUSE_MOVE and self.queue):
+        if (
+            isinstance(item, protocol.InputEvent)
+            and item.event_type is protocol.EventType.MOUSE_MOVE
+            and self.queue
+        ):
             previous = self.queue[-1]
-            if (isinstance(previous, protocol.InputEvent)
-                    and previous.event_type is protocol.EventType.MOUSE_MOVE
-                    and previous.extra == item.extra):
+            if (
+                isinstance(previous, protocol.InputEvent)
+                and previous.event_type is protocol.EventType.MOUSE_MOVE
+                and previous.extra == item.extra
+            ):
                 if item.extra.get("coordinates") == "relative":
                     x, y = previous.x + item.x, previous.y + item.y
                     if -32767 <= x <= 32767 and -32767 <= y <= 32767:
@@ -84,7 +89,9 @@ class TcpControlChannel(ControlChannel):
             if self.server_side:
                 self._open_server()
             else:
-                self._socket = socket.create_connection((self.host, self.port), timeout=self.timeout_s)
+                self._socket = socket.create_connection(
+                    (self.host, self.port), timeout=self.timeout_s
+                )
                 if self.tls_context is not None:
                     self._socket = self.tls_context.wrap_socket(
                         self._socket, server_hostname=self.host
@@ -165,7 +172,10 @@ class TcpControlChannel(ControlChannel):
     def send_event(self, event: protocol.InputEvent) -> None:
         if self.state != ChannelState.OPEN or self._socket is None:
             raise TransportClosedError("控制通道未连接")
-        if self.motion is not None and event.event_type in (protocol.EventType.MOUSE_MOVE, protocol.EventType.GAMEPAD):
+        if self.motion is not None and event.event_type in (
+            protocol.EventType.MOUSE_MOVE,
+            protocol.EventType.GAMEPAD,
+        ):
             self.motion.send_event(event)
             return
         self.send_reliable_event(event)
@@ -189,7 +199,7 @@ class TcpControlChannel(ControlChannel):
     def _write_loop(self) -> None:
         while True:
             try:
-                data = self._outbox.get(timeout=.2)
+                data = self._outbox.get(timeout=0.2)
             except queue.Empty:
                 if self._stopping.is_set():
                     break

@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import json
-import platform
 import queue
 import sys
 import threading
@@ -25,90 +24,54 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, timezone
 from pathlib import Path
 
-from . import __version__
-
-from PySide6.QtCore import QObject, Signal, Qt
+from PySide6.QtCore import QObject, Qt, Signal
 
 from backend import clipboard as clipboard_backend
-from backend.platform import detect
 from backend.bootstrap import build_receive_resources, build_send_resources, prepare_environment
 from backend.config.schema import AppConfig
-from backend.control_channel.protocol import ControlCommand, EventType, InputEvent
 from backend.control_channel.base import ChannelState
+from backend.control_channel.protocol import ControlCommand, EventType, InputEvent
 from backend.control_channel.tcp import TcpControlChannel
-from backend.input_injection.session import InputSession
 from backend.input_capture.mouse import mouse_mode
+from backend.input_injection.session import InputSession
+from backend.logging.logger import get_logger
 from backend.media.device.display import DisplayInfo, list_displays
 from backend.media.device.enumerate import DeviceKind, enumerate_devices
 from backend.media.frame import Frame
 from backend.media.video.codec.probe import probe_video_codecs, public_capabilities, verify_backend
 from backend.media.video.filter.pixel_format import BaseVideoFilter
 from backend.media.video.filter.scaler import Scaler
-from backend.logging.logger import get_logger
+from backend.platform import detect
 from backend.qos.stats import VideoMetrics
 
-from .paths import resource_dir
 from .error_report import error_details, remember, save_error
+from .paths import resource_dir
+from .performance import build_report
+from .settings import PICTURE_KEYS, HostSettings, ViewerSettings
 
 logger = get_logger(__name__)
 
 
-@dataclass
-class HostSettings:
-    """主机（被控）模式的界面参数。"""
-
-    display_index: int = 0
-    capture_backend: str = "auto"
-    width: int = 1920
-    height: int = 1080
-    fps: float = 30.0
-    bitrate_kbps: int = 4000
-    encoder: str = "libx264"
-    codec: str = "h264"
-    preset: str = "veryfast"
-    transport: str = "file"
-    file_path: str = "out/host.ts"
-    control_port: int = 7000
-    allow_inject: bool = True
-    clipboard_enabled: bool = True
-    gamepad_enabled: bool = True
-    ffmpeg_path: str = "ffmpeg"
-    session_token: str = ""
-    motion_port: int = 0
-    gamepad_backend: str = "vigem"
-
-
-@dataclass
-class ViewerSettings:
-    """观看（控制）模式的界面参数。"""
-
-    transport: str = "webrtc"
-    file_path: str = "out/host.ts"
-    control_host: str = "127.0.0.1"
-    control_port: int = 7000
-    control_enabled: bool = False
-    mouse_mode: str = "smart"
-    mouse_sensitivity: float = 0.0
-    stats_visible: bool = False
-    stream_width: int = 1920
-    stream_height: int = 1080
-    stream_fps: float = 30.0
-    stream_bitrate_kbps: int = 4000
-    stream_codec: str = "h264"
-    decoder: str = "auto"
-    codec_preferences: dict = field(default_factory=dict)
-    picture_preferences: dict = field(default_factory=dict)
-    capture_preferences: dict = field(default_factory=dict)
-    clipboard_enabled: bool = True
-    gamepad_enabled: bool = True
-    scale_percent: int = 100
-    ffmpeg_path: str = "ffmpeg"
-    session_token: str = ""
-    motion_port: int = 0
-    volume: int = 100
+def _diagnostic_settings(settings: HostSettings | ViewerSettings) -> dict:
+    """只记录复现媒体配置所需字段，不复制运行时凭据和设备偏好。"""
+    if isinstance(settings, HostSettings):
+        mode = "host"
+        keys = (*PICTURE_KEYS, "codec", "encoder", "preset", "capture_backend")
+    else:
+        mode = "viewer"
+        keys = (
+            *(f"stream_{key}" for key in PICTURE_KEYS),
+            "stream_codec",
+            "decoder",
+            "control_enabled",
+        )
+    return {
+        "mode": mode,
+        "transport": settings.transport,
+        **{key: getattr(settings, key) for key in keys},
+    }
 
 
 @dataclass
@@ -167,7 +130,7 @@ class _QtRenderer:
         with self._condition:
             if not self._closed:
                 if self.metrics and self._pending is not None:
-                    self.metrics.record(counts={'preview_replaced': 1})
+                    self.metrics.record(counts={"preview_replaced": 1})
                 self._pending = frame, time.perf_counter()
                 self._condition.notify()
         return True
@@ -253,12 +216,12 @@ class ClipboardBridge:
 class SessionService(QObject):
     """一次会话的生命周期 + 信号。"""
 
-    frame_ready = Signal(object)          # Frame
-    state_changed = Signal(str, str)      # (idle/running/stopping/error, 说明)
-    log = Signal(str, str)                # (消息, level)
-    stats_changed = Signal(object)        # SessionStats
-    control_changed = Signal(str)         # 控制通道状态描述
-    devices_changed = Signal(list)        # list[dict]
+    frame_ready = Signal(object)  # Frame
+    state_changed = Signal(str, str)  # (idle/running/stopping/error, 说明)
+    log = Signal(str, str)  # (消息, level)
+    stats_changed = Signal(object)  # SessionStats
+    control_changed = Signal(str)  # 控制通道状态描述
+    devices_changed = Signal(list)  # list[dict]
     host_prepared = Signal()
     input_available = Signal(bool)
     cursor_changed = Signal(object)
@@ -325,6 +288,7 @@ class SessionService(QObject):
         self._rtc_runtime = None
         self._live_worker = None
         from backend.control_channel.udp_motion import MotionSender
+
         self._motion_sender = MotionSender()
 
     def refresh_codecs(self, ffmpeg_path="ffmpeg", *, refresh=False):
@@ -340,8 +304,9 @@ class SessionService(QObject):
 
         def run():
             try:
-                snapshot = probe_video_codecs(ffmpeg_path, refresh=refresh, cancel=cancel,
-                                              on_demand_keyframes=True)
+                snapshot = probe_video_codecs(
+                    ffmpeg_path, refresh=refresh, cancel=cancel, on_demand_keyframes=True
+                )
                 if not cancel.is_set():
                     self.codec_capabilities = public_capabilities(snapshot)
             except Exception as exc:
@@ -350,7 +315,10 @@ class SessionService(QObject):
             finally:
                 if not cancel.is_set():
                     self.capabilities_changed.emit()
-        self._capability_worker = threading.Thread(target=run, name="codec-capabilities", daemon=True)
+
+        self._capability_worker = threading.Thread(
+            target=run, name="codec-capabilities", daemon=True
+        )
         self._capability_worker.start()
 
     def validate_codec(self, revision, kind, selection, picture, ffmpeg_path="ffmpeg"):
@@ -358,26 +326,46 @@ class SessionService(QObject):
         cancel = self._validation_cancel = threading.Event()
 
         def run():
-            from backend.registry.codec_registry import build_default_registry
-            from backend.media.stream import CodecId, StreamInfo
             from backend.config.schema import VideoEncodeConfig
+            from backend.media.stream import CodecId, StreamInfo
+            from backend.registry.codec_registry import build_default_registry
+
             try:
                 registry = build_default_registry(ffmpeg_path)
-                width, height = ((picture["width"], picture["height"]) if kind == "encoder" else (320, 240))
+                width, height = (
+                    (picture["width"], picture["height"]) if kind == "encoder" else (320, 240)
+                )
                 config = VideoEncodeConfig(
-                    codec=selection["codec"], encoder=selection["encoder"], decoder=selection["decoder"],
-                    ffmpeg_path=ffmpeg_path, bitrate_kbps=picture["bitrate_kbps"],
-                    preset="ultrafast", realtime=True, on_demand_keyframes=True)
-                stream = StreamInfo(codec=CodecId(selection["codec"]), width=width, height=height,
-                                    framerate=picture["fps"])
+                    codec=selection["codec"],
+                    encoder=selection["encoder"],
+                    decoder=selection["decoder"],
+                    ffmpeg_path=ffmpeg_path,
+                    bitrate_kbps=picture["bitrate_kbps"],
+                    preset="ultrafast",
+                    realtime=True,
+                    on_demand_keyframes=True,
+                )
+                stream = StreamInfo(
+                    codec=CodecId(selection["codec"]),
+                    width=width,
+                    height=height,
+                    framerate=picture["fps"],
+                )
                 create = registry.create_encoder if kind == "encoder" else registry.create_decoder
                 adapter = create(selection["codec"], selection[kind], stream, config)
-                reason = verify_backend(adapter, width=width, height=height, cancel=cancel,
-                                        on_demand_keyframes=True, cross_period=False)
+                reason = verify_backend(
+                    adapter,
+                    width=width,
+                    height=height,
+                    cancel=cancel,
+                    on_demand_keyframes=True,
+                    cross_period=False,
+                )
             except Exception as exc:
                 reason = str(exc)
             if not cancel.is_set():
                 self.codec_validated.emit(revision, reason or "")
+
         threading.Thread(target=run, name="codec-preflight", daemon=True).start()
 
     def cancel_codec_validation(self, *, include_probe=False):
@@ -400,12 +388,13 @@ class SessionService(QObject):
                 if generation != self._frame_generation or self._stop.is_set():
                     return
                 if self._latest_frame is not None:
-                    self._video_metrics.record(counts={'ui_replaced': 1})
+                    self._video_metrics.record(counts={"ui_replaced": 1})
                 self._latest_frame = (frame, time.perf_counter())
                 if self._frame_notified:
                     return
                 self._frame_notified = True
             self._frame_pending.emit(generation)
+
         return submit
 
     def _deliver_frame(self, generation: int) -> None:
@@ -420,20 +409,24 @@ class SessionService(QObject):
         if latest is not None:
             frame, entered = latest
             self._stats.extra["delivery_ms"] = (time.perf_counter() - entered) * 1000
-            metrics.record('submitted', frame.pts, ui_queue_ms=self._stats.extra['delivery_ms'])
+            metrics.record("submitted", frame.pts, ui_queue_ms=self._stats.extra["delivery_ms"])
             self.frame_ready.emit(frame)
 
     def frame_presented(self) -> None:
         preview = self.sender()
-        paint = getattr(preview, 'last_paint', None)
+        paint = getattr(preview, "last_paint", None)
         with self._frame_lock:
-            if (paint is None or self._submitted_frame is None or self._stop.is_set()
-                    or getattr(preview, '_drawn_frame', None) is not self._submitted_frame):
+            if (
+                paint is None
+                or self._submitted_frame is None
+                or self._stop.is_set()
+                or getattr(preview, "_drawn_frame", None) is not self._submitted_frame
+            ):
                 return
             self._submitted_frame = None
             self._presented += 1
             pts, elapsed, total = paint
-            self._video_metrics.record('drawn', pts, paint_ms=elapsed, submit_to_draw_ms=total)
+            self._video_metrics.record("drawn", pts, paint_ms=elapsed, submit_to_draw_ms=total)
 
     # ---- 查询 ----
     @property
@@ -492,28 +485,39 @@ class SessionService(QObject):
 
     # ---- 启动 ----
     def start_host(self, settings: HostSettings, *, preferred_capture=False, portal=None) -> None:
-        if 'host' not in detect().desktop_roles:
-            self.log.emit('当前平台不支持本机推流', 'warn')
+        if "host" not in detect().desktop_roles:
+            self.log.emit("当前平台不支持本机推流", "warn")
             return
         if self.running:
             self.log.emit("已有会话在运行，请先停止", "warn")
             return
         if not detect().is_windows:
-            settings = replace(settings, capture_backend='auto', clipboard_enabled=False, gamepad_enabled=False)
+            settings = replace(
+                settings, capture_backend="auto", clipboard_enabled=False, gamepad_enabled=False
+            )
         if portal is not None:
-            if (detect().portal_mode == 'none' or not portal.size or not portal.poll()
-                    or settings.transport != 'webrtc' or settings.allow_inject and not portal.control):
-                raise ValueError('系统共享权限与会话不匹配')
-        elif detect().portal_mode != 'none':
-            raise ValueError('Wayland 共享需先在本机确认远端请求')
+            if (
+                detect().portal_mode == "none"
+                or not portal.size
+                or not portal.poll()
+                or settings.transport != "webrtc"
+                or settings.allow_inject
+                and not portal.control
+            ):
+                raise ValueError("系统共享权限与会话不匹配")
+        elif detect().portal_mode != "none":
+            raise ValueError("Wayland 共享需先在本机确认远端请求")
         config, filters = _host_config(settings, portal.size if portal else None)
         self._portal = portal
-        self._settings_snapshot = {"mode": "host", **asdict(settings)}
+        self._settings_snapshot = _diagnostic_settings(settings)
         self._preferred_capture = preferred_capture
         self._host_live = settings
         self._begin("host")
-        settings = replace(settings, width=config.encode.width or settings.width,
-                           height=config.encode.height or settings.height)
+        settings = replace(
+            settings,
+            width=config.encode.width or settings.width,
+            height=config.encode.height or settings.height,
+        )
         self._host_live = settings
         self._worker = threading.Thread(
             target=self._run_rtc if settings.transport == "webrtc" else self._run_host,
@@ -524,12 +528,14 @@ class SessionService(QObject):
         self._worker.start()
 
     def start_viewer(self, settings: ViewerSettings) -> None:
-        if 'viewer' not in detect().desktop_roles:
-            self.log.emit('当前平台不支持观看', 'warn')
+        if "viewer" not in detect().desktop_roles:
+            self.log.emit("当前平台不支持观看", "warn")
             return
         roles = detect().desktop_roles
-        if 'controller' not in roles:
-            settings = replace(settings, control_enabled=False, clipboard_enabled=False, gamepad_enabled=False)
+        if "controller" not in roles:
+            settings = replace(
+                settings, control_enabled=False, clipboard_enabled=False, gamepad_enabled=False
+            )
         elif detect().platform.value == "linux":
             # Linux keyboard/mouse input is supported, while clipboard and gamepad
             # transports remain Windows-only in this release.
@@ -537,7 +543,7 @@ class SessionService(QObject):
         if self.running:
             self.log.emit("已有会话在运行，请先停止", "warn")
             return
-        self._settings_snapshot = {"mode": "viewer", **asdict(settings)}
+        self._settings_snapshot = _diagnostic_settings(settings)
         self._viewer_live = settings
         self._begin("viewer")
         config = _viewer_config(settings)
@@ -621,7 +627,8 @@ class SessionService(QObject):
 
     def record_failure(self, error: BaseException | str) -> None:
         context = {
-            **self.error_context, "role": self._mode,
+            **self.error_context,
+            "role": self._mode,
             "settings": self._settings_snapshot,
             "codec": getattr(self._pipeline, "process_diagnostics", None),
         }
@@ -629,7 +636,6 @@ class SessionService(QObject):
         if not self.failure_message:
             self.failure_message = str(error)
             self.failure_details = error_details(error)
-
 
     def _stats_loop(self, source, *, is_host: bool) -> None:
         """每秒把管线统计搬到界面（读取失败不影响主流程）。"""
@@ -642,32 +648,51 @@ class SessionService(QObject):
                     continue
                 if is_host:
                     self._stats.frames_in = getattr(stats, "frames_captured", self._stats.frames_in)
-                    self._stats.frames_out = getattr(stats, "frames_encoded", self._stats.frames_out)
+                    self._stats.frames_out = getattr(
+                        stats, "frames_encoded", self._stats.frames_out
+                    )
                     self._stats.bytes_out = getattr(stats, "bytes_written", self._stats.bytes_out)
                     self._stats.key_frames = stats.keyframes
                 else:
                     self._stats.frames_in = getattr(stats, "packets_read", self._stats.frames_in)
-                    self._stats.frames_out = getattr(stats, "frames_decoded", self._stats.frames_out)
+                    self._stats.frames_out = getattr(
+                        stats, "frames_decoded", self._stats.frames_out
+                    )
                     self._stats.key_frames = stats.keyframes
                     self._stats.bytes_out = stats.bytes_read
                 now = time.monotonic()
                 interval = max(0.001, now - previous_time)
                 frames = self._stats.frames_out if is_host else self._presented
                 self._stats.fps = (frames - previous_frames) / interval
-                self._stats.bitrate_kbps = (self._stats.bytes_out - previous_bytes) * 8 / interval / 1000
+                self._stats.bitrate_kbps = (
+                    (self._stats.bytes_out - previous_bytes) * 8 / interval / 1000
+                )
                 previous_time, previous_frames, previous_bytes = now, frames, self._stats.bytes_out
                 self._stats.extra["sampled_at"] = now
-                self._stats.extra["encoder" if is_host else "decoder"] = stats.extra.get("encoder" if is_host else "decoder", "--")
+                self._stats.extra["encoder" if is_host else "decoder"] = stats.extra.get(
+                    "encoder" if is_host else "decoder", "--"
+                )
                 self._stats.extra["codec"] = source.stream.codec.value if source.stream else "--"
                 inprocess = "decode_call_ms" in stats.extra
-                values = list(stats.extra.get("decode_call_ms" if inprocess else "decode_output_ms", []))
+                values = list(
+                    stats.extra.get("decode_call_ms" if inprocess else "decode_output_ms", [])
+                )
                 self._stats.extra["decode_label"] = "解码" if inprocess else "输出等待"
                 if values:
                     self._stats.extra["decode_ms"] = sum(values[-120:]) / len(values[-120:])
-                if is_host and self._control is not None and self._control.state == ChannelState.OPEN:
-                    self._control.send_command(ControlCommand("host_stats", {
-                        "encoder": stats.extra.get("encoder", "--"),
-                    }))
+                if (
+                    is_host
+                    and self._control is not None
+                    and self._control.state == ChannelState.OPEN
+                ):
+                    self._control.send_command(
+                        ControlCommand(
+                            "host_stats",
+                            {
+                                "encoder": stats.extra.get("encoder", "--"),
+                            },
+                        )
+                    )
                 self._stats.media_seconds = round(getattr(stats, "media_seconds", 0.0), 2)
                 self._stats.elapsed_s = round(time.monotonic() - self._started_at, 1)
                 self.stats_changed.emit(replace(self._stats, extra=dict(self._stats.extra)))
@@ -684,7 +709,9 @@ class SessionService(QObject):
 
     def _run_rtc(self, config, filters, settings):
         import asyncio
+
         from backend.transport.webrtc.peer_connection import RtcSession
+
         self._capture_region = config.capture.clamped_region()
         runtime = None
 
@@ -693,8 +720,10 @@ class SessionService(QObject):
             renderer = _QtRenderer(self._frame_sink()) if self._mode == "viewer" else None
             runtime = RtcSession(self, config, settings, renderer)
             self._rtc_runtime = runtime
-            if detect().is_windows and ((self._mode == "host" and settings.allow_inject)
-                    or (self._mode == "viewer" and settings.control_enabled)):
+            if detect().is_windows and (
+                (self._mode == "host" and settings.allow_inject)
+                or (self._mode == "viewer" and settings.control_enabled)
+            ):
                 self._start_clipboard()
                 self._start_gamepad_host() if self._mode == "host" else self._start_gamepad_viewer()
             try:
@@ -702,12 +731,14 @@ class SessionService(QObject):
             finally:
                 if not runtime._closing:
                     await runtime.close()
+
         try:
             asyncio.run(run())
         except Exception as exc:
             # Runtime failures set the stop event to wake its loop.
             if not self._expected_stop.is_set() and (
-                    runtime is not None and runtime._failure or not self._stop.is_set()):
+                runtime is not None and runtime._failure or not self._stop.is_set()
+            ):
                 self.record_failure(exc)
                 self.log.emit(f"WebRTC 会话失败：{exc}", "error")
                 self.state_changed.emit("error", str(exc))
@@ -788,25 +819,26 @@ class SessionService(QObject):
     @property
     def capture_backends(self):
         from backend.config.schema import WINDOWS_CAPTURE_BACKENDS
+
         info = detect()
-        if 'host' not in info.desktop_roles:
+        if "host" not in info.desktop_roles:
             return ()
-        return ('auto', *WINDOWS_CAPTURE_BACKENDS) if info.is_windows else ('auto',)
+        return ("auto", *WINDOWS_CAPTURE_BACKENDS) if info.is_windows else ("auto",)
 
     @property
     def actual_capture(self):
-        return getattr(getattr(self._pipeline, 'capture', None), 'backend', '')
+        return getattr(getattr(self._pipeline, "capture", None), "backend", "")
 
     def update_live(self, revision, picture, selection, viewer=None, *, capture_backend=None):
         if self._live_worker is not None and self._live_worker.is_alive():
             raise RuntimeError("正在应用上一组设置")
         runtime, pipeline = self._rtc_runtime, self._pipeline
         mode = self._mode
-        snapshot = {key: picture[key] for key in ("width", "height", "fps", "bitrate_kbps")}
+        snapshot = {key: picture[key] for key in PICTURE_KEYS}
         if capture_backend is not None:
-            if mode != 'host' or runtime is None or capture_backend not in self.capture_backends:
-                raise ValueError('当前会话不支持此采集方式')
-            snapshot['capture_backend'] = capture_backend
+            if mode != "host" or runtime is None or capture_backend not in self.capture_backends:
+                raise ValueError("当前会话不支持此采集方式")
+            snapshot["capture_backend"] = capture_backend
 
         def wait(future):
             try:
@@ -816,7 +848,7 @@ class SessionService(QObject):
                         future.cancel()
                         raise RuntimeError("会话已结束")
                     try:
-                        return future.result(timeout=.1)
+                        return future.result(timeout=0.1)
                     except TimeoutError:
                         if future.done():
                             raise
@@ -829,26 +861,43 @@ class SessionService(QObject):
             reason = ""
             try:
                 if mode == "host":
-                    unchanged = (self._host_live is not None
-                                 and all(getattr(self._host_live, k) == v for k, v in snapshot.items())
-                                 and self._host_live.encoder == selection["encoder"])
+                    unchanged = (
+                        self._host_live is not None
+                        and all(getattr(self._host_live, k) == v for k, v in snapshot.items())
+                        and self._host_live.encoder == selection["encoder"]
+                    )
                     if unchanged:
                         pass
                     elif runtime is not None:
                         import asyncio
-                        wait(asyncio.run_coroutine_threadsafe(runtime.reconfigure(snapshot, selection), runtime.loop))
+
+                        wait(
+                            asyncio.run_coroutine_threadsafe(
+                                runtime.reconfigure(snapshot, selection), runtime.loop
+                            )
+                        )
                     else:
                         previous = self._host_live
                         old = {k: getattr(previous, k) for k in snapshot}
-                        capture_changed = any(old[k] != snapshot[k] for k in ("width", "height", "fps"))
+                        capture_changed = any(
+                            old[k] != snapshot[k] for k in ("width", "height", "fps")
+                        )
                         try:
                             if capture_changed:
                                 wait(pipeline.request_update(snapshot))
                             stream = pipeline.stream.copy_with(
-                                width=snapshot["width"], height=snapshot["height"], framerate=snapshot["fps"])
-                            config = replace(pipeline.encode_config, width=snapshot["width"],
-                                             height=snapshot["height"], framerate=snapshot["fps"],
-                                             bitrate_kbps=snapshot["bitrate_kbps"], encoder=selection["encoder"])
+                                width=snapshot["width"],
+                                height=snapshot["height"],
+                                framerate=snapshot["fps"],
+                            )
+                            config = replace(
+                                pipeline.encode_config,
+                                width=snapshot["width"],
+                                height=snapshot["height"],
+                                framerate=snapshot["fps"],
+                                bitrate_kbps=snapshot["bitrate_kbps"],
+                                encoder=selection["encoder"],
+                            )
                             wait(pipeline.encoder.request_update(stream, config))
                         except Exception:
                             if capture_changed:
@@ -856,16 +905,26 @@ class SessionService(QObject):
                             raise
                         pipeline.stream, pipeline.encode_config = stream, config
                         pipeline.stats.extra["encoder"] = selection["encoder"]
-                        self._host_live = replace(previous, **snapshot, encoder=selection["encoder"])
+                        self._host_live = replace(
+                            previous, **snapshot, encoder=selection["encoder"]
+                        )
                 else:
                     current = self._viewer_live
                     if selection["decoder"] != current.decoder:
                         from backend.registry.codec_registry import build_default_registry
+
                         registry = build_default_registry(current.ffmpeg_path)
-                        decoder = (runtime._receiver_cleanup.decoder if runtime is not None else pipeline._decoder)
+                        decoder = (
+                            runtime._receiver_cleanup.decoder
+                            if runtime is not None
+                            else pipeline._decoder
+                        )
                         config = replace(decoder.config, decoder=selection["decoder"])
-                        future = decoder.request_switch(lambda: registry.create_decoder(
-                            current.stream_codec, selection["decoder"], decoder.stream, config))
+                        future = decoder.request_switch(
+                            lambda: registry.create_decoder(
+                                current.stream_codec, selection["decoder"], decoder.stream, config
+                            )
+                        )
                         if runtime is not None:
                             runtime._receiver_cleanup.request_keyframe()
                         wait(future)
@@ -879,6 +938,7 @@ class SessionService(QObject):
             if pipeline is self._pipeline and not self._stop.is_set():
                 self._live_worker = None
                 self.live_updated.emit(revision, reason)
+
         self._live_worker = threading.Thread(target=run, name="session-settings", daemon=True)
         self._live_worker.start()
 
@@ -889,35 +949,60 @@ class SessionService(QObject):
                     "0.0.0.0", settings.control_port, server_side=True, timeout_s=30.0
                 )
                 self._control = channel
-                self._input_session = InputSession(self._inject_remote_input, notify=channel.send_command)
-                channel.on_message(lambda message: self._on_remote_input(message, settings)
-                                   if self._control is channel and not self._stop.is_set() else None)
+                self._input_session = InputSession(
+                    self._inject_remote_input, notify=channel.send_command
+                )
+                channel.on_message(
+                    lambda message: self._on_remote_input(message, settings)
+                    if self._control is channel and not self._stop.is_set()
+                    else None
+                )
                 self.control_changed.emit(f"等待控制端连接 :{settings.control_port}")
                 channel.open()
                 if settings.motion_port and settings.session_token:
                     from backend.control_channel.udp_motion import UdpMotionChannel
-                    motion = UdpMotionChannel("0.0.0.0", settings.motion_port, settings.session_token,
-                                              lambda event: self._on_remote_input(event, settings),
-                                              server=True,
-                                              peer=self.error_context.get("peer") or None)
+
+                    motion = UdpMotionChannel(
+                        "0.0.0.0",
+                        settings.motion_port,
+                        settings.session_token,
+                        lambda event: self._on_remote_input(event, settings),
+                        server=True,
+                        peer=self.error_context.get("peer") or None,
+                    )
                     motion.open()
                     channel.motion = motion
                 self.control_changed.emit(f"控制端已接入 :{settings.control_port}")
                 while not self._stop.wait(0.05) and channel.state == ChannelState.OPEN:
                     try:
                         capture = getattr(self._pipeline, "capture", None)
-                        channel.send_command(ControlCommand("cursor", getattr(capture, "cursor_state", {
-                            "mode": getattr(capture, "cursor_mode", "smart"),
-                            "visible": getattr(capture, "cursor_visible", None),
-                        })))
+                        channel.send_command(
+                            ControlCommand(
+                                "cursor",
+                                getattr(
+                                    capture,
+                                    "cursor_state",
+                                    {
+                                        "mode": getattr(capture, "cursor_mode", "smart"),
+                                        "visible": getattr(capture, "cursor_visible", None),
+                                    },
+                                ),
+                            )
+                        )
                         if self._input_session is not None:
                             self._input_session.watchdog()
                     except Exception as exc:
                         self._input_failure(exc)
             except Exception as exc:
                 if not self._stop.is_set():
-                    save_error(exc, context={**self.error_context, "stage": "control",
-                                             "settings": self._settings_snapshot})
+                    save_error(
+                        exc,
+                        context={
+                            **self.error_context,
+                            "stage": "control",
+                            "settings": self._settings_snapshot,
+                        },
+                    )
                     self.log.emit(f"控制通道异常：{exc}", "warn")
                     self.control_changed.emit("控制通道未连接")
             finally:
@@ -935,8 +1020,11 @@ class SessionService(QObject):
                         settings.control_host, settings.control_port, timeout_s=2.0
                     )
                     self._control = channel
-                    channel.on_message(lambda message: self._on_remote_event(message, settings)
-                                       if self._control is channel and not self._stop.is_set() else None)
+                    channel.on_message(
+                        lambda message: self._on_remote_event(message, settings)
+                        if self._control is channel and not self._stop.is_set()
+                        else None
+                    )
                     try:
                         channel.open()
                         break
@@ -949,20 +1037,35 @@ class SessionService(QObject):
                     return
                 if settings.motion_port and settings.session_token:
                     from backend.control_channel.udp_motion import UdpMotionChannel
-                    motion = UdpMotionChannel(settings.control_host, settings.motion_port,
-                                              settings.session_token, lambda _: None)
+
+                    motion = UdpMotionChannel(
+                        settings.control_host,
+                        settings.motion_port,
+                        settings.session_token,
+                        lambda _: None,
+                    )
                     motion.open()
                     channel.motion = motion
-                self.control_changed.emit(f"已连接控制通道 {settings.control_host}:{settings.control_port}")
+                self.control_changed.emit(
+                    f"已连接控制通道 {settings.control_host}:{settings.control_port}"
+                )
                 self.input_available.emit(True)
-                channel.send_command(ControlCommand("mouse_mode", {"mode": mouse_mode(settings.mouse_mode)}))
+                channel.send_command(
+                    ControlCommand("mouse_mode", {"mode": mouse_mode(settings.mouse_mode)})
+                )
                 while not self._stop.wait(0.5) and channel.state == ChannelState.OPEN:
                     if not self.input_heartbeat(channel):
                         channel.send_ping()
             except Exception as exc:
                 if not self._stop.is_set():
-                    save_error(exc, context={**self.error_context, "stage": "control",
-                                             "settings": self._settings_snapshot})
+                    save_error(
+                        exc,
+                        context={
+                            **self.error_context,
+                            "stage": "control",
+                            "settings": self._settings_snapshot,
+                        },
+                    )
                     self.log.emit(f"控制通道连接失败：{exc}", "warn")
                     self.control_changed.emit("控制通道未连接")
             finally:
@@ -973,9 +1076,10 @@ class SessionService(QObject):
         self._control_worker.start()
 
     def set_control_enabled(self, enabled: bool, settings: ViewerSettings) -> None:
-        enabled = enabled and 'controller' in detect().desktop_roles
+        enabled = enabled and "controller" in detect().desktop_roles
         settings.control_enabled = enabled
-        self._viewer_live = settings
+        if self._viewer_live is not None:
+            self._viewer_live.control_enabled = enabled
         if not enabled:
             self.set_input_focus(False)
 
@@ -1002,33 +1106,46 @@ class SessionService(QObject):
         self._stall_pending = False
 
     def _input_progress(self, progress):
-        if not isinstance(progress, dict) or not all(type(progress.get(k)) is int
-                                                     for k in ('epoch', 'seq', 'beats')):
+        if not isinstance(progress, dict) or not all(
+            type(progress.get(k)) is int for k in ("epoch", "seq", "beats")
+        ):
             return
         with self._input_lock:
             self._progress_supported = True
             self._last_report = now = time.monotonic()
-            self._stats.extra['input_remote'] = progress
-            if self._input_captured and progress['epoch'] == self._input_epoch:
-                if (self._recovering and progress.get('active') is True and progress['beats'] > 0
-                        and progress['seq'] == 0):
-                    self.input_recovery.emit(self._control, ControlCommand('input_ready', {
-                        'epoch': self._input_epoch, 'source': 'progress', 'received_at': now}))
-                if progress['beats'] > self._last_beat:
-                    self._last_beat, self._beat_at = progress['beats'], now
-                if self._last_seq < progress['seq'] <= self._moves_sent:
-                    self._last_seq, self._motion_at = progress['seq'], now
+            self._stats.extra["input_remote"] = progress
+            if self._input_captured and progress["epoch"] == self._input_epoch:
+                if (
+                    self._recovering
+                    and progress.get("active") is True
+                    and progress["beats"] > 0
+                    and progress["seq"] == 0
+                ):
+                    self.input_recovery.emit(
+                        self._control,
+                        ControlCommand(
+                            "input_ready",
+                            {"epoch": self._input_epoch, "source": "progress", "received_at": now},
+                        ),
+                    )
+                if progress["beats"] > self._last_beat:
+                    self._last_beat, self._beat_at = progress["beats"], now
+                if self._last_seq < progress["seq"] <= self._moves_sent:
+                    self._last_seq, self._motion_at = progress["seq"], now
 
     def _input_stall(self, now):
         if not self._progress_supported:
             return None
         if now - self._last_report >= 2:
-            return '进度回传中断'
+            return "进度回传中断"
         if now - self._beat_at >= 2:
-            return '心跳无进展'
-        if (self._moves_sent - self._last_seq >= 3 and now - self._last_motion < .5
-                and now - self._motion_at >= 1):
-            return '移动无进展'
+            return "心跳无进展"
+        if (
+            self._moves_sent - self._last_seq >= 3
+            and now - self._last_motion < 0.5
+            and now - self._motion_at >= 1
+        ):
+            return "移动无进展"
 
     def input_heartbeat(self, channel) -> bool:
         with self._input_lock:
@@ -1040,29 +1157,41 @@ class SessionService(QObject):
                     self._end_recovery(channel)
                     return False
                 if now >= self._retry_at:
-                    self._retry_at = now + (.1 if now - self._recovery_started < .2 else .5)
-                    self.input_recovery.emit(channel, ControlCommand('input_retry', {'epoch': self._input_epoch}))
+                    self._retry_at = now + (0.1 if now - self._recovery_started < 0.2 else 0.5)
+                    self.input_recovery.emit(
+                        channel, ControlCommand("input_retry", {"epoch": self._input_epoch})
+                    )
                 return True
             reason = self._input_stall(now)
             if reason and not self._stall_pending:
                 self._stall_pending = True
-                self.input_recovery.emit(channel, ControlCommand('input_stalled', {'epoch': self._input_epoch}))
+                self.input_recovery.emit(
+                    channel, ControlCommand("input_stalled", {"epoch": self._input_epoch})
+                )
                 return True
-            channel.send_command(ControlCommand('input_focus', {
-                'active': True, 'epoch': self._input_epoch}))
+            channel.send_command(
+                ControlCommand("input_focus", {"active": True, "epoch": self._input_epoch})
+            )
             return True
 
     def _end_recovery(self, channel):
         self.set_input_focus(False)
-        self.log.emit('输入恢复超时，已释放控制。点击画面可重新接管。', 'warn')
-        self.input_recovery.emit(channel, ControlCommand('input_timeout', {'epoch': self._input_epoch}))
+        self.log.emit("输入恢复超时，已释放控制。点击画面可重新接管。", "warn")
+        self.input_recovery.emit(
+            channel, ControlCommand("input_timeout", {"epoch": self._input_epoch})
+        )
 
     def recover_input(self, channel, message, allowed: bool) -> None:
         # The UI may have released capture or switched peers since the signal was queued.
         with self._input_lock:
-            if (channel is not self._control or not self._input_captured or self._stop.is_set()
-                    or channel.state != ChannelState.OPEN or self._mode != 'viewer'
-                    or message.args['epoch'] != self._input_epoch):
+            if (
+                channel is not self._control
+                or not self._input_captured
+                or self._stop.is_set()
+                or channel.state != ChannelState.OPEN
+                or self._mode != "viewer"
+                or message.args["epoch"] != self._input_epoch
+            ):
                 return
             if not allowed or not self._viewer_live or not self._viewer_live.control_enabled:
                 self.set_input_focus(False)
@@ -1071,48 +1200,59 @@ class SessionService(QObject):
             if self._recovering and now >= self._recover_until:
                 self._end_recovery(channel)
                 return
-            if message.name == 'input_ready':
+            if message.name == "input_ready":
                 if self._recovering:
-                    received = message.args.get('received_at', now)
-                    self._stats.extra['input_recovery'] = dict(
-                        epoch=self._input_epoch, attempts=self._recovery_attempts,
-                        source=message.args.get('source', 'ready'),
+                    received = message.args.get("received_at", now)
+                    self._stats.extra["input_recovery"] = dict(
+                        epoch=self._input_epoch,
+                        attempts=self._recovery_attempts,
+                        source=message.args.get("source", "ready"),
                         wait_ms=round((received - self._recovery_started) * 1000, 2),
-                        ui_ms=round((now - received) * 1000, 2))
+                        ui_ms=round((now - received) * 1000, 2),
+                    )
                     self._recovering = False
                     self._beat_at = self._motion_at = self._last_report = now
                     latest, self._pending_position = self._pending_position, None
-                    logger.info('输入恢复成功 epoch=%d', self._input_epoch)
+                    logger.info("输入恢复成功 epoch=%d", self._input_epoch)
                     if latest is not None:
                         self.send_input(latest)
                 return
-            if message.name == 'input_retry':
+            if message.name == "input_retry":
                 if not self._recovering:
                     return
             else:
                 if self._recovering:
                     return
-                reason = self._input_stall(now) if message.name == 'input_stalled' else '心跳超时'
+                reason = self._input_stall(now) if message.name == "input_stalled" else "心跳超时"
                 self._stall_pending = False
                 if not reason:
                     return
-                logger.info('重新申请接管 原因=%s 失效epoch=%d 已发移动=%d', reason, self._input_epoch, self._moves_sent)
+                logger.info(
+                    "重新申请接管 原因=%s 失效epoch=%d 已发移动=%d",
+                    reason,
+                    self._input_epoch,
+                    self._moves_sent,
+                )
                 latest = self._motion_sender.latest
-                if (latest and latest.extra.get('epoch') == self._input_epoch
-                        and latest.extra.get('coordinates') == 'normalized' and self._moves_sent > self._last_seq):
+                if (
+                    latest
+                    and latest.extra.get("epoch") == self._input_epoch
+                    and latest.extra.get("coordinates") == "normalized"
+                    and self._moves_sent > self._last_seq
+                ):
                     self._pending_position = latest
                 self._input_epoch += 1
                 self._reset_input_progress()
                 self._recovering = True
                 self._recovery_started = now
                 self._recover_until = now + 2
-                self._retry_at = now + (.05 if message.name == 'input_expired' else .125)
+                self._retry_at = now + (0.05 if message.name == "input_expired" else 0.125)
             try:
                 self._recovery_attempts += 1
-                args = {'active': True, 'epoch': self._input_epoch, 'recover': True}
+                args = {"active": True, "epoch": self._input_epoch, "recover": True}
                 if self._recovery_attempts > 1:
-                    args['retry'] = True
-                channel.send_command(ControlCommand('input_focus', args))
+                    args["retry"] = True
+                channel.send_command(ControlCommand("input_focus", args))
             except Exception as exc:
                 self.set_input_focus(False)
                 self._input_failure(exc)
@@ -1121,26 +1261,40 @@ class SessionService(QObject):
     def set_input_focus(self, active: bool) -> bool:
         with self._input_lock:
             channel = self._control
-            if active and (self._mode != "viewer" or self._viewer_live is None
-                           or not self._viewer_live.control_enabled or channel is None
-                           or channel.state != ChannelState.OPEN):
+            if active and (
+                self._mode != "viewer"
+                or self._viewer_live is None
+                or not self._viewer_live.control_enabled
+                or channel is None
+                or channel.state != ChannelState.OPEN
+            ):
                 return False
             if active == self._input_captured:
                 return True
             if not active:
-                logger.info('主控释放 epoch=%d 已发移动=%d', self._input_epoch, self._moves_sent)
+                logger.info("主控释放 epoch=%d 已发移动=%d", self._input_epoch, self._moves_sent)
             self._reset_input_progress()
             self._recovering = False
             self._pending_position = None
             self._input_captured = active
             self._input_epoch += 1
             if active:
-                logger.info('主控接管 epoch=%d', self._input_epoch)
+                logger.info("主控接管 epoch=%d", self._input_epoch)
             try:
-                if channel is not None and channel.state == ChannelState.OPEN and self._mode == "viewer":
-                    channel.send_command(ControlCommand("input_focus", {
-                        "active": active, "epoch": self._input_epoch,
-                    }))
+                if (
+                    channel is not None
+                    and channel.state == ChannelState.OPEN
+                    and self._mode == "viewer"
+                ):
+                    channel.send_command(
+                        ControlCommand(
+                            "input_focus",
+                            {
+                                "active": active,
+                                "epoch": self._input_epoch,
+                            },
+                        )
+                    )
             except Exception as exc:
                 self._input_captured = False
                 self._input_failure(exc)
@@ -1154,7 +1308,10 @@ class SessionService(QObject):
             if event.event_type == EventType.MOUSE_MOVE:
                 self._received_moves += 1
             if self._recovering:
-                if event.event_type == EventType.MOUSE_MOVE and event.extra.get('coordinates') == 'normalized':
+                if (
+                    event.event_type == EventType.MOUSE_MOVE
+                    and event.extra.get("coordinates") == "normalized"
+                ):
                     self._merged_moves += int(self._pending_position is not None)
                     self._pending_position = event
                 return True
@@ -1163,50 +1320,61 @@ class SessionService(QObject):
                 send = self._control.send_event
                 if event.event_type == EventType.MOUSE_MOVE:
                     now = time.monotonic()
-                    if self._moves_sent == self._last_seq or now - self._last_motion >= .5:
+                    if self._moves_sent == self._last_seq or now - self._last_motion >= 0.5:
                         self._motion_at = now
                     self._last_motion = now
                     event = self._motion_sender.prepare(event)
                     # The first absolute position must not overtake input_focus.
-                    if event.extra['motion_seq'] == 1 and event.extra.get('coordinates') == 'normalized':
-                        send = getattr(self._control, 'send_reliable_event', send)
+                    if (
+                        event.extra["motion_seq"] == 1
+                        and event.extra.get("coordinates") == "normalized"
+                    ):
+                        send = getattr(self._control, "send_reliable_event", send)
                 elif event.event_type in {EventType.MOUSE_BUTTON, EventType.MOUSE_WHEEL}:
                     latest = self._motion_sender.latest
                     if latest is not None and latest.extra.get("epoch") == self._input_epoch:
-                        reliable = getattr(self._control, "send_reliable_event", self._control.send_event)
+                        reliable = getattr(
+                            self._control, "send_reliable_event", self._control.send_event
+                        )
                         reliable(latest)
                 send(event)
                 self._moves_sent += event.event_type == EventType.MOUSE_MOVE
                 return True
             except Exception as exc:
-                logger.warning('输入发送失败 epoch=%d 已发移动=%d', self._input_epoch, self._moves_sent)
+                logger.warning(
+                    "输入发送失败 epoch=%d 已发移动=%d", self._input_epoch, self._moves_sent
+                )
                 self._input_captured = False
                 self._input_failure(exc)
                 self.input_available.emit(False)
                 return False
 
     def _input_failure(self, exc: Exception) -> None:
-        self._input_error_id = save_error(exc, fault_id=self._input_error_id,
-                                         context={**self.error_context, "stage": "input"})
+        self._input_error_id = save_error(
+            exc, fault_id=self._input_error_id, context={**self.error_context, "stage": "input"}
+        )
         self.log.emit(f"远控输入失败：{exc}", "warn")
 
     def _ensure_remote_injector(self) -> bool:
         if self._injector is not None:
             return True
-        if 'host' not in detect().desktop_roles:
+        if "host" not in detect().desktop_roles:
             return False
         try:
             if detect().platform.value == "linux":
                 if self._portal is not None:
                     from backend.input_injection.linux.portal_input import PortalInjector
+
                     self._injector = PortalInjector(self._portal)
                 else:
                     from backend.input_injection.linux.xtest_inject import XTestInjector
+
                     injector = XTestInjector(region=self._capture_region)
                     injector.open()
                     self._injector = injector
             else:
                 from backend.input_injection.windows.send_input import SendInputInjector
+
                 self._injector = SendInputInjector(region=self._capture_region)
             return True
         except Exception as exc:
@@ -1232,8 +1400,8 @@ class SessionService(QObject):
     def _on_remote_input(self, message, settings: HostSettings) -> None:
         if self._host_live is not None:
             settings = self._host_live
-        capture = getattr(self._pipeline, 'capture', None)
-        wake = getattr(capture, 'wake', None)
+        capture = getattr(self._pipeline, "capture", None)
+        wake = getattr(capture, "wake", None)
         if isinstance(message, ControlCommand):
             if message.name == "mouse_mode":
                 capture = getattr(self._pipeline, "capture", None)
@@ -1242,14 +1410,26 @@ class SessionService(QObject):
                     if wake:
                         wake()
                 return
-            if (message.name == "input_focus" and isinstance(message.args, dict)
-                    and message.args.get("active") is True and settings.allow_inject
-                    and detect().platform.value == "linux" and not self._ensure_remote_injector()):
+            if (
+                message.name == "input_focus"
+                and isinstance(message.args, dict)
+                and message.args.get("active") is True
+                and settings.allow_inject
+                and detect().platform.value == "linux"
+                and not self._ensure_remote_injector()
+            ):
                 return
-            if (self._input_session is not None and isinstance(message.args, dict)
-                    and (settings.allow_inject or not message.args.get("active"))):
+            if (
+                self._input_session is not None
+                and isinstance(message.args, dict)
+                and (settings.allow_inject or not message.args.get("active"))
+            ):
                 try:
-                    if self._input_session.receive(message) and message.args.get('recover') and wake:
+                    if (
+                        self._input_session.receive(message)
+                        and message.args.get("recover")
+                        and wake
+                    ):
                         wake()
                 except Exception as exc:
                     self._input_failure(exc)
@@ -1313,17 +1493,22 @@ class SessionService(QObject):
 
     def _on_remote_event(self, message, settings: ViewerSettings) -> None:
         if isinstance(message, ControlCommand):
-            if message.name in {'input_expired', 'input_ready'}:
-                if isinstance(message.args, dict) and type(message.args.get('epoch')) is int:
-                    self.input_recovery.emit(self._control, ControlCommand(message.name, {
-                        'epoch': message.args['epoch'], 'received_at': time.monotonic()}))
+            if message.name in {"input_expired", "input_ready"}:
+                if isinstance(message.args, dict) and type(message.args.get("epoch")) is int:
+                    self.input_recovery.emit(
+                        self._control,
+                        ControlCommand(
+                            message.name,
+                            {"epoch": message.args["epoch"], "received_at": time.monotonic()},
+                        ),
+                    )
             elif message.name == "cursor":
-                self._input_progress(message.args.get('input_progress'))
+                self._input_progress(message.args.get("input_progress"))
                 self.cursor_changed.emit(message.args)
             elif message.name == "host_stats":
                 self._stats.extra["encoder"] = str(message.args.get("encoder", "--"))
-                if isinstance(message.args.get('video'), dict):
-                    self._stats.extra['host_video'] = message.args['video']
+                if isinstance(message.args.get("video"), dict):
+                    self._stats.extra["host_video"] = message.args["video"]
                 self._stats.extra["host_sampled_at"] = time.monotonic()
                 rtt = message.args.get("rtt_ms")
                 if isinstance(rtt, (int, float)) and rtt >= 0:
@@ -1339,7 +1524,9 @@ class SessionService(QObject):
             poller = self._pad_poll
             if poller is not None and "left" in extra and "right" in extra:
                 try:
-                    poller.set_rumble(int(extra.get("index", 0)), int(extra["left"]), int(extra["right"]))
+                    poller.set_rumble(
+                        int(extra.get("index", 0)), int(extra["left"]), int(extra["right"])
+                    )
                 except Exception:
                     pass
 
@@ -1356,9 +1543,13 @@ class SessionService(QObject):
         try:
             if self._host_live is not None and self._host_live.gamepad_backend == "elinkpad":
                 from backend.input_injection.windows.elinkpad import ElinkPads
+
                 self._pads = ElinkPads(
-                    feedback=lambda value: self._gamepad_feedback(value["index"], value["left"], value["right"]),
-                    notify=lambda message: self.log.emit(message, "info"))
+                    feedback=lambda value: self._gamepad_feedback(
+                        value["index"], value["left"], value["right"]
+                    ),
+                    notify=lambda message: self.log.emit(message, "info"),
+                )
                 self.log.emit("手柄注入使用 ElinkPad 实验后端（单手柄）", "info")
                 return
             from backend.input_injection.windows.vigem import VirtualPads
@@ -1402,7 +1593,7 @@ class SessionService(QObject):
                 pass
 
     def set_gamepad_enabled(self, enabled: bool, settings: ViewerSettings | HostSettings) -> None:
-        if enabled and 'controller' in detect().desktop_roles:
+        if enabled and "controller" in detect().desktop_roles:
             if self._mode == "viewer":
                 self._start_gamepad_viewer()
             elif self._mode == "host":
@@ -1467,47 +1658,21 @@ class SessionService(QObject):
 
     # ---- 性能报告 ----
     def performance_report(self) -> dict:
-        pipeline = self._pipeline
-        pipeline_stats = getattr(pipeline, "stats", None)
-        extra = getattr(pipeline_stats, "extra", {}) if pipeline_stats is not None else {}
-        stages = {}
-        for name in ("capture_ms", "queue_ms", "encode_ms", "decode_feed_ms", "decode_output_ms",
-                     "decode_queue_ms", "decode_call_ms", "pixel_convert_ms", "display_prepare_ms", "render_ms"):
-            values = [float(value) for value in list(extra.get(name, [])) if value >= 0]
-            if values:
-                stages[name.removesuffix("_ms")] = {
-                    "samples": len(values),
-                    "p50_ms": round(_percentile(values, 50), 3),
-                    "p95_ms": round(_percentile(values, 95), 3),
-                    "p99_ms": round(_percentile(values, 99), 3),
-                    "min_ms": round(min(values), 3),
-                    "max_ms": round(max(values), 3),
-                }
+        pipeline_stats = getattr(self._pipeline, "stats", None)
+        audio = self._session_audio
         channel = self._control
-        return {
-            "app": "elink",
-            "version": __version__,
-            "generated_at": datetime.now(timezone.utc).isoformat(),
-            "mode": self._mode or "idle",
-            "environment": {
-                "platform": platform.platform(),
-                "python": platform.python_version(),
-                "frozen": bool(getattr(sys, "frozen", False)),
-                "processor": platform.processor(),
-            },
-            "settings": self._settings_snapshot,
-            "session": asdict(self._stats),
-            "stages": stages,
-            "audio": ({"packets": self._session_audio.packets,
-                       "frames": self._session_audio.frames,
-                       "failure": self._session_audio.failure}
-                      if self._session_audio is not None else {}),
-            "control_channel": channel.stats() if channel is not None else {},
-            "limitations": [
-                "stage timings cover pipeline encode/decode/render only, not network RTT",
-                "samples come from the current or most recent session and are capped at 4096",
-            ],
-        }
+        return build_report(
+            mode=self._mode,
+            settings=self._settings_snapshot,
+            session=asdict(self._stats),
+            extra=getattr(pipeline_stats, "extra", {}),
+            audio=(
+                {"packets": audio.packets, "frames": audio.frames, "failure": audio.failure}
+                if audio is not None
+                else {}
+            ),
+            control=channel.stats() if channel is not None else {},
+        )
 
     def export_performance(self, path: Path) -> Path:
         report = self.performance_report()
@@ -1517,21 +1682,14 @@ class SessionService(QObject):
         return path
 
 
-def _percentile(values: list[float], percent: float) -> float:
-    if not values:
-        return 0.0
-    ordered = sorted(values)
-    index = max(0, min(len(ordered) - 1, int(round((percent / 100.0) * (len(ordered) - 1)))))
-    return ordered[index]
-
-
 # ---- 配置构造 ----
 def _display_region(index: int) -> tuple[int, int, int, int] | None:
     if not detect().is_windows:
         from backend.media.device.display import _list_x11_displays
+
         displays = _list_x11_displays()
         if not 0 <= index < len(displays):
-            raise RuntimeError('无法获取所选 X11 屏幕，请检查显示器连接')
+            raise RuntimeError("无法获取所选 X11 屏幕，请检查显示器连接")
         return displays[index].region
     displays = list_displays()
     if not displays:
@@ -1545,12 +1703,17 @@ def _host_config(settings: HostSettings, portal_size=None) -> tuple[AppConfig, l
     config = AppConfig(mode="send")
     config.capture.backend = settings.capture_backend
     from .paths import data_dir
-    config.capture.preference_file = str(data_dir() / 'config' / 'capture-preference.json')
+
+    config.capture.preference_file = str(data_dir() / "config" / "capture-preference.json")
     config.capture.region = region
     config.capture.fps = settings.fps
     config.encode.encoder = settings.encoder
     config.encode.codec = settings.codec
-    config.encode.preset = "ultrafast" if settings.transport != "file" and settings.preset == "veryfast" else settings.preset
+    config.encode.preset = (
+        "ultrafast"
+        if settings.transport != "file" and settings.preset == "veryfast"
+        else settings.preset
+    )
     config.encode.realtime = settings.transport != "file"
     config.encode.bitrate_kbps = settings.bitrate_kbps
     config.encode.ffmpeg_path = settings.ffmpeg_path

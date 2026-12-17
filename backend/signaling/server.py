@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 
 from backend.errors.network import NetworkError
 from backend.logging.logger import get_logger
-from backend.security.auth import AuthError, Authenticator
+from backend.security.auth import Authenticator, AuthError
 from backend.signaling import messages as msg
 
 logger = get_logger(__name__)
@@ -84,7 +84,9 @@ class SignalingServer:
         thread = threading.Thread(target=server.serve_forever, name="signaling-server", daemon=True)
         thread.start()
         address = server.server_address
-        logger.info("信令服务已启动: %s:%d (TLS=%s)", address[0], address[1], bool(self.tls_context))
+        logger.info(
+            "信令服务已启动: %s:%d (TLS=%s)", address[0], address[1], bool(self.tls_context)
+        )
         return address[0], address[1]
 
     def stop(self) -> None:
@@ -158,7 +160,10 @@ class SignalingServer:
             peer.send(msg.Pong(nonce=message.nonce))
             return
 
-        if isinstance(message, (msg.Offer, msg.Answer, msg.IceCandidate, msg.CapabilityOffer, msg.CapabilityAnswer)):
+        if isinstance(
+            message,
+            (msg.Offer, msg.Answer, msg.IceCandidate, msg.CapabilityOffer, msg.CapabilityAnswer),
+        ):
             self.relay(peer, message)
             return
 

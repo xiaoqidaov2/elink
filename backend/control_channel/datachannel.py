@@ -27,7 +27,9 @@ logger = get_logger(__name__)
 class DataChannelControlChannel(ControlChannel):
     kind = "datachannel"
 
-    def __init__(self, channel, *, bus: EventBus | None = None, loop: asyncio.AbstractEventLoop | None = None) -> None:
+    def __init__(
+        self, channel, *, bus: EventBus | None = None, loop: asyncio.AbstractEventLoop | None = None
+    ) -> None:
         super().__init__(bus)
         self.channel = channel
         self._loop = loop
@@ -36,9 +38,7 @@ class DataChannelControlChannel(ControlChannel):
     def open(self) -> None:
         attach = getattr(self.channel, "on", None) or getattr(self.channel, "set_listener", None)
         if attach is None:
-            raise TransportClosedError(
-                "DataChannel 后端缺少消息回调接口（需要 on/set_listener）"
-            )
+            raise TransportClosedError("DataChannel 后端缺少消息回调接口（需要 on/set_listener）")
         attach("message", self._on_channel_message)
         self.state = ChannelState.OPEN
         logger.info("DataChannel 控制通道已就绪")
@@ -120,9 +120,10 @@ class RtcControlChannel(ControlChannel):
         self._pending = 0
         self._latest_move = None
         self._motion_stats = {}
-        self._submitted = {'control': 0, 'motion': 0}
-        self._received = {'control': 0, 'motion': 0}
+        self._submitted = {"control": 0, "motion": 0}
+        self._received = {"control": 0, "motion": 0}
         from .udp_motion import GamepadOrder
+
         self.order = GamepadOrder()
 
     def attach(self, channel):
@@ -135,8 +136,7 @@ class RtcControlChannel(ControlChannel):
         self.open()
 
     def open(self):
-        if (len(self.channels) == 2
-                and all(c.readyState == "open" for c in self.channels.values())):
+        if len(self.channels) == 2 and all(c.readyState == "open" for c in self.channels.values()):
             self.state = ChannelState.OPEN
 
     def _message(self, data, label):
@@ -151,29 +151,39 @@ class RtcControlChannel(ControlChannel):
 
     def snapshot(self):
         with self._lock:
-            return dict(self._motion_stats, pending=self._pending,
-                        tx=self._submitted.copy(), rx=self._received.copy(),
-                        buffered={k: v.bufferedAmount for k, v in self.channels.items()})
+            return dict(
+                self._motion_stats,
+                pending=self._pending,
+                tx=self._submitted.copy(),
+                rx=self._received.copy(),
+                buffered={k: v.bufferedAmount for k, v in self.channels.items()},
+            )
 
     def _send(self, label, data, *, move=None):
         if self.state != ChannelState.OPEN:
             raise TransportClosedError("WebRTC 控制通道未连接")
         with self._lock:
             stats = None
-            absolute = move is not None and label == 'motion' and move.extra.get('coordinates') == 'normalized'
+            absolute = (
+                move is not None
+                and label == "motion"
+                and move.extra.get("coordinates") == "normalized"
+            )
             if move is not None:
-                epoch = move.extra.get('epoch')
-                if self._motion_stats.get('epoch', -1) != epoch:
-                    self._motion_stats = dict(epoch=epoch, queued=0, merged=0, submitted=0, dropped=0)
+                epoch = move.extra.get("epoch")
+                if self._motion_stats.get("epoch", -1) != epoch:
+                    self._motion_stats = dict(
+                        epoch=epoch, queued=0, merged=0, submitted=0, dropped=0
+                    )
                 stats = self._motion_stats
                 if absolute and self._latest_move is not None and self._latest_move[0] is stats:
                     self._latest_move[1] = data
-                    stats['merged'] += 1
+                    stats["merged"] += 1
                     return
             if self._pending >= 512:
                 raise TransportClosedError("可靠控制消息积压超限")
             if stats is not None:
-                stats['queued'] += 1
+                stats["queued"] += 1
             # Do not merge movements across a reliable button/focus boundary.
             self._latest_move = [stats, data] if absolute else None
             slot = self._latest_move
@@ -193,19 +203,20 @@ class RtcControlChannel(ControlChannel):
                 if channel.bufferedAmount > 256 * 1024:
                     if label == "motion":
                         if stats is not None:
-                            stats['dropped'] += 1
+                            stats["dropped"] += 1
                         return
                     raise TransportClosedError("可靠控制缓冲超限")
                 channel.send(payload)
                 self._submitted[label] += 1
                 if stats is not None:
-                    stats['submitted'] += 1
+                    stats["submitted"] += 1
             except Exception as exc:
                 self.state = ChannelState.FAILED
                 self.failure(exc)
             finally:
                 with self._lock:
                     self._pending -= 1
+
         self.loop.call_soon_threadsafe(send)
 
     def _write(self, data):
@@ -216,16 +227,28 @@ class RtcControlChannel(ControlChannel):
         # An ordered SCTP stream may hold every retry behind a missing message.
         # Only duplicate epoch-checked retries, never an ordinary focus change.
         args = command.args
-        if (command.name == 'input_focus' and isinstance(args, dict) and type(args.get('epoch')) is int
-                and args.get('retry') is True and args.get('recover') is True and args.get('active') is True):
-            self._send('motion', protocol.encode_json(command))
+        if (
+            command.name == "input_focus"
+            and isinstance(args, dict)
+            and type(args.get("epoch")) is int
+            and args.get("retry") is True
+            and args.get("recover") is True
+            and args.get("active") is True
+        ):
+            self._send("motion", protocol.encode_json(command))
 
     def send_event(self, event):
         event = self.order.prepare(event)
-        label = ("motion" if event.event_type in (protocol.EventType.MOUSE_MOVE, protocol.EventType.GAMEPAD)
-                 else "control")
-        self._send(label, protocol.encode_json(event),
-                   move=event if event.event_type == protocol.EventType.MOUSE_MOVE else None)
+        label = (
+            "motion"
+            if event.event_type in (protocol.EventType.MOUSE_MOVE, protocol.EventType.GAMEPAD)
+            else "control"
+        )
+        self._send(
+            label,
+            protocol.encode_json(event),
+            move=event if event.event_type == protocol.EventType.MOUSE_MOVE else None,
+        )
 
     def send_reliable_event(self, event):
         self._send("control", protocol.encode_json(event), move=event)

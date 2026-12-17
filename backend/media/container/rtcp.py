@@ -109,9 +109,7 @@ class RtcpPacket:
         )
 
 
-def build_receiver_report(
-    reporter_ssrc: int, blocks: list[ReportBlock]
-) -> list[RtcpPacket]:
+def build_receiver_report(reporter_ssrc: int, blocks: list[ReportBlock]) -> list[RtcpPacket]:
     """构造 RR + SDES，返回可直接拼接发送的报文列表。"""
     body = struct.pack("!I", reporter_ssrc & 0xFFFFFFFF)
     for block in blocks:
@@ -176,4 +174,6 @@ class RtcpReporter:
     def build(self, now: float | None = None) -> bytes:
         current = time.monotonic() if now is None else now
         self._last_sent = current
-        return b"".join(packet.pack() for packet in build_receiver_report(self.local_ssrc, self.blocks))
+        return b"".join(
+            packet.pack() for packet in build_receiver_report(self.local_ssrc, self.blocks)
+        )

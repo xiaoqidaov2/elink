@@ -3,15 +3,19 @@
 import struct
 import time
 
-from shiboken6 import VoidPtr
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QPainter, QSurfaceFormat
 from PySide6.QtOpenGL import (
-    QOpenGLBuffer, QOpenGLPixelTransferOptions, QOpenGLShader,
-    QOpenGLShaderProgram, QOpenGLTexture, QOpenGLVertexArrayObject,
+    QOpenGLBuffer,
+    QOpenGLPixelTransferOptions,
+    QOpenGLShader,
+    QOpenGLShaderProgram,
+    QOpenGLTexture,
+    QOpenGLVertexArrayObject,
 )
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QWidget
+from shiboken6 import VoidPtr
 
 VERTEX = """#version 120
 attribute vec2 position;
@@ -46,9 +50,12 @@ def color_parameters(frame):
     if space not in (1, 2, 5, 6):
         raise ValueError(f"Unsupported YUV matrix: {space}")
     full = int(frame.color_range) == 2
-    coefficients = ((1.5748, -.187324, -.468124, 1.8556) if space == 1
-                    else (1.402, -.344136, -.714136, 1.772))
-    return (0., 1., 1., coefficients) if full else (16 / 255, 255 / 219, 255 / 224, coefficients)
+    coefficients = (
+        (1.5748, -0.187324, -0.468124, 1.8556)
+        if space == 1
+        else (1.402, -0.344136, -0.714136, 1.772)
+    )
+    return (0.0, 1.0, 1.0, coefficients) if full else (16 / 255, 255 / 219, 255 / 224, coefficients)
 
 
 class VideoOverlay(QWidget):
@@ -91,8 +98,10 @@ class YuvSurface(QOpenGLWidget):
         try:
             self.context().aboutToBeDestroyed.connect(self.cleanup)
             self.program = QOpenGLShaderProgram(self)
-            for kind, source in ((QOpenGLShader.ShaderTypeBit.Vertex, VERTEX),
-                                 (QOpenGLShader.ShaderTypeBit.Fragment, FRAGMENT)):
+            for kind, source in (
+                (QOpenGLShader.ShaderTypeBit.Vertex, VERTEX),
+                (QOpenGLShader.ShaderTypeBit.Fragment, FRAGMENT),
+            ):
                 if not self.program.addShaderFromSourceCode(kind, source):
                     raise RuntimeError(self.program.log())
             self.program.bindAttributeLocation("position", 0)
@@ -133,8 +142,11 @@ class YuvSurface(QOpenGLWidget):
             for index, plane in enumerate(frame.planes):
                 two = frame.format.name == "nv12" and index == 1
                 texture = QOpenGLTexture(QOpenGLTexture.Target.Target2D)
-                texture.setFormat(QOpenGLTexture.TextureFormat.RG8_UNorm if two
-                                  else QOpenGLTexture.TextureFormat.R8_UNorm)
+                texture.setFormat(
+                    QOpenGLTexture.TextureFormat.RG8_UNorm
+                    if two
+                    else QOpenGLTexture.TextureFormat.R8_UNorm
+                )
                 texture.setSize(plane.width, plane.height)
                 texture.setMipLevels(1)
                 texture.allocateStorage()
@@ -147,8 +159,12 @@ class YuvSurface(QOpenGLWidget):
             transfer = QOpenGLPixelTransferOptions()
             transfer.setAlignment(1)
             transfer.setRowLength(plane.line_size // (2 if two else 1))
-            texture.setData(QOpenGLTexture.PixelFormat.RG if two else QOpenGLTexture.PixelFormat.Red,
-                            QOpenGLTexture.PixelType.UInt8, VoidPtr(plane.buffer_ptr, plane.buffer_size), transfer)
+            texture.setData(
+                QOpenGLTexture.PixelFormat.RG if two else QOpenGLTexture.PixelFormat.Red,
+                QOpenGLTexture.PixelType.UInt8,
+                VoidPtr(plane.buffer_ptr, plane.buffer_size),
+                transfer,
+            )
 
     def paintGL(self):
         if self.broken or self.frame is None or self.program is None:
@@ -164,15 +180,21 @@ class YuvSurface(QOpenGLWidget):
                 self.upload()
             rect = self.preview._target_rect()
             ratio = self.devicePixelRatioF()
-            gl.glViewport(round(rect.x() * ratio), round((self.height() - rect.bottom() - 1) * ratio),
-                          round(rect.width() * ratio), round(rect.height() * ratio))
+            gl.glViewport(
+                round(rect.x() * ratio),
+                round((self.height() - rect.bottom() - 1) * ratio),
+                round(rect.width() * ratio),
+                round(rect.height() * ratio),
+            )
             self.program.bind()
             for index, texture in enumerate(self.textures):
                 texture.bind(index)
             for name, index in (("ytex", 0), ("utex", 1), ("vtex", 2)):
                 gl.glUniform1i(self.program.uniformLocation(name), index)
             offset, gain, cgain, coefficients = color_parameters(self.frame)
-            gl.glUniform1i(self.program.uniformLocation("semiplanar"), int(self.frame.format.name == "nv12"))
+            gl.glUniform1i(
+                self.program.uniformLocation("semiplanar"), int(self.frame.format.name == "nv12")
+            )
             gl.glUniform1f(self.program.uniformLocation("yoffset"), offset)
             gl.glUniform1f(self.program.uniformLocation("ygain"), gain)
             gl.glUniform1f(self.program.uniformLocation("cgain"), cgain)

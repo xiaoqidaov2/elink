@@ -17,7 +17,6 @@ import os
 import sys
 import time
 import traceback
-from backend.platform import detect
 from pathlib import Path
 
 from backend.config.schema import MuxConfig, VideoEncodeConfig
@@ -26,6 +25,7 @@ from backend.media.frame import Frame, PixelFormat
 from backend.media.stream import CodecId, MediaType, StreamInfo
 from backend.media.timebase import Timebase
 from backend.media.video.codec.probe import probe_ffmpeg
+from backend.platform import detect
 
 WIDTH, HEIGHT, FPS = 320, 240, 30
 
@@ -90,7 +90,9 @@ def _media_roundtrip(frames: int = 12) -> dict:
 
     stream = _stream()
     registry = build_default_registry()
-    encoder = registry.create_encoder("h264", "libx264", stream, VideoEncodeConfig(bitrate_kbps=800, gop=6))
+    encoder = registry.create_encoder(
+        "h264", "libx264", stream, VideoEncodeConfig(bitrate_kbps=800, gop=6)
+    )
     encoder.open()
     packets = []
     for index in range(frames):
@@ -127,10 +129,13 @@ def _media_roundtrip(frames: int = 12) -> dict:
 
     from backend.media.video.codec.inprocess import InprocessDecoder
     from backend.media.video.codec.probe import verify_backend
+
     inprocess = {}
     for codec in ("h264", "hevc", "av1"):
-        adapter = InprocessDecoder(StreamInfo(codec=CodecId(codec), width=320, height=240),
-                                   VideoEncodeConfig(realtime=True))
+        adapter = InprocessDecoder(
+            StreamInfo(codec=CodecId(codec), width=320, height=240),
+            VideoEncodeConfig(realtime=True),
+        )
         reason = verify_backend(adapter)
         if reason:
             raise RuntimeError(f"{adapter.name}: {reason}")
@@ -155,8 +160,15 @@ def _ui_report(window, app, pixmap_path: Path) -> dict:
     pixmap = window.grab()
     saved = pixmap.save(str(pixmap_path), "PNG")
     required_icons = (
-        "monitor", "log-out", "ellipsis-vertical", "info", "search",
-        "arrow-right", "eye", "folder-up", "layout-grid",
+        "monitor",
+        "log-out",
+        "ellipsis-vertical",
+        "info",
+        "search",
+        "arrow-right",
+        "eye",
+        "folder-up",
+        "layout-grid",
     )
     families = QFontDatabase.families()
     return {
@@ -178,6 +190,7 @@ def _ui_report(window, app, pixmap_path: Path) -> dict:
 def _native_preview_report(app, output: Path) -> dict:
     import av
     import numpy as np
+
     from .ui.preview import PreviewWidget
 
     preview = PreviewWidget()
@@ -196,14 +209,18 @@ def _native_preview_report(app, output: Path) -> dict:
             preview.set_frame(Frame.from_av(image, native=True))
             for _ in range(8):
                 app.processEvents()
-                time.sleep(.01)
+                time.sleep(0.01)
             shot = preview.grab().toImage()
             rect = preview._target_rect()
-            colors = [shot.pixelColor(rect.left() + rect.width() * n // 4, rect.center().y())
-                      for n in (1, 3)]
-            valid = all(abs(actual - expected) <= 6
-                        for color, expected_rgb in zip(colors, ((220, 40, 30), (30, 190, 70)))
-                        for actual, expected in zip(color.getRgb()[:3], expected_rgb))
+            colors = [
+                shot.pixelColor(rect.left() + rect.width() * n // 4, rect.center().y())
+                for n in (1, 3)
+            ]
+            valid = all(
+                abs(actual - expected) <= 6
+                for color, expected_rgb in zip(colors, ((220, 40, 30), (30, 190, 70)))
+                for actual, expected in zip(color.getRgb()[:3], expected_rgb)
+            )
             if preview._gpu_failed or not valid:
                 raise RuntimeError(f"原生 YUV 画面渲染失败：{[c.name() for c in colors]}")
             results.append({"size": [width, height], "colors": [c.name() for c in colors]})
@@ -263,15 +280,18 @@ def run_self_test(output: Path) -> int:
         report["media"] = _media_roundtrip()
         report["packages"] = _package_versions()
         report["runtime_imports"] = _runtime_imports()
-        report['desktop_roles'] = list(detect().desktop_roles)
-        report['qt_platform'] = app.platformName()
+        report["desktop_roles"] = list(detect().desktop_roles)
+        report["qt_platform"] = app.platformName()
         if app.platformName() not in {"offscreen", "minimal"}:
             report["native_preview"] = _native_preview_report(
-                app, output.with_name(output.stem + "-video.png"))
+                app, output.with_name(output.stem + "-video.png")
+            )
 
         ui_ok = (
-            report["ui"]["pages"] >= 4 and report["ui"]["grab"][0] > 0
-            and report["ui"]["icons_loaded"] and report["ui"]["device_views"] == 2
+            report["ui"]["pages"] >= 4
+            and report["ui"]["grab"][0] > 0
+            and report["ui"]["icons_loaded"]
+            and report["ui"]["device_views"] == 2
             and report["ui"]["device_cover_loaded"]
         )
         media_ok = report["media"]["decoded_frames"] > 0
@@ -309,8 +329,18 @@ def _package_versions() -> dict:
     import importlib.metadata
 
     wanted = (
-        "PySide6", "pyinstaller", "av", "aiortc", "aioice", "pylibsrtp",
-        "pyOpenSSL", "cryptography", "dxcam", "soundcard", "sounddevice", "numpy",
+        "PySide6",
+        "pyinstaller",
+        "av",
+        "aiortc",
+        "aioice",
+        "pylibsrtp",
+        "pyOpenSSL",
+        "cryptography",
+        "dxcam",
+        "soundcard",
+        "sounddevice",
+        "numpy",
     )
     versions = {}
     for name in wanted:
@@ -330,19 +360,26 @@ def _package_versions() -> dict:
 
 def _runtime_imports() -> dict:
     import importlib
-    libraries = ["av", "aiortc", "aioice", "pylibsrtp",
-                 "PySide6.QtOpenGLWidgets"]
+
+    libraries = ["av", "aiortc", "aioice", "pylibsrtp", "PySide6.QtOpenGLWidgets"]
     if detect().is_windows:
         # comtypes requires STA; soundcard can reuse an existing COM apartment.
         libraries.insert(0, "dxcam")
-        libraries.extend(('soundcard', 'sounddevice', 'backend.media.video.capture.windows.wgc_capture',
-                          'backend.media.video.codec.d3d11_encoder'))
+        libraries.extend(
+            (
+                "soundcard",
+                "sounddevice",
+                "backend.media.video.capture.windows.wgc_capture",
+                "backend.media.video.codec.d3d11_encoder",
+            )
+        )
     for library in libraries:
         importlib.import_module(library)
-    if detect().is_windows and getattr(sys, 'frozen', False):
+    if detect().is_windows and getattr(sys, "frozen", False):
         from backend.media.video.codec.d3d11_encoder import load_bridge
+
         load_bridge()
-        libraries.append('elink_d3d11.dll')
+        libraries.append("elink_d3d11.dll")
     return dict.fromkeys(libraries, "ok")
 
 

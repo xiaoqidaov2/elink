@@ -42,10 +42,7 @@ class GainFilter:
         factor = self._factor
         clamped = array.array(
             "h",
-            (
-                max(-32768, min(32767, int(value * factor)))
-                for value in samples
-            ),
+            (max(-32768, min(32767, int(value * factor))) for value in samples),
         )
         if sys.byteorder == "big":
             clamped.byteswap()

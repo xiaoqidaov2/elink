@@ -34,20 +34,13 @@ def _png_chunk(tag: bytes, data: bytes) -> bytes:
     )
 
 
-def write_png(
-    path: str | Path, width: int, height: int, rgb: bytes, level: int = 1
-) -> Path:
+def write_png(path: str | Path, width: int, height: int, rgb: bytes, level: int = 1) -> Path:
     """写 8bit RGB 的 PNG（每行滤波类型 0）。"""
     line_size = width * 3
     if len(rgb) < line_size * height:
-        raise RenderError(
-            "RGB 数据长度不足", detail=f"{len(rgb)} < {line_size * height}"
-        )
+        raise RenderError("RGB 数据长度不足", detail=f"{len(rgb)} < {line_size * height}")
 
-    raw = b"".join(
-        b"\x00" + rgb[row * line_size : (row + 1) * line_size]
-        for row in range(height)
-    )
+    raw = b"".join(b"\x00" + rgb[row * line_size : (row + 1) * line_size] for row in range(height))
     header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
 
     target = Path(path)

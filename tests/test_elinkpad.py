@@ -18,7 +18,7 @@ class PadTests(unittest.TestCase):
             pads.update(2, (1, 2, 3, 4, 5, 6, 7))
             deadline = time.monotonic() + 2
             while not feedback and time.monotonic() < deadline:
-                time.sleep(.01)
+                time.sleep(0.01)
             self.assertTrue(feedback)
             self.assertEqual(feedback[0], {"type": "rumble", "index": 2, "left": 123, "right": 456})
             with self.assertRaisesRegex(RuntimeError, "一个手柄"):
@@ -35,7 +35,7 @@ class PadTests(unittest.TestCase):
             pads.update(0, (0,) * 7)
             deadline = time.monotonic() + 2
             while not pads.error and time.monotonic() < deadline:
-                time.sleep(.01)
+                time.sleep(0.01)
             self.assertIn("missing device", pads.error)
             with self.assertRaises(RuntimeError):
                 pads.update(0, (1,) * 7)

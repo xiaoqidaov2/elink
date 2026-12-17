@@ -28,9 +28,7 @@ def _s16_to_f32(data: bytes) -> bytes:
 def _f32_to_s16(data: bytes) -> bytes:
     samples = array.array("f")
     samples.frombytes(data)
-    out = array.array(
-        "h", (max(-32768, min(32767, int(value * _INT16_MAX))) for value in samples)
-    )
+    out = array.array("h", (max(-32768, min(32767, int(value * _INT16_MAX))) for value in samples))
     if sys.byteorder == "big":
         out.byteswap()
     return out.tobytes()
@@ -63,10 +61,7 @@ def _f32_to_s32(data: bytes) -> bytes:
     samples.frombytes(data)
     out = array.array(
         "i",
-        (
-            max(-2147483648, min(2147483647, int(value * _INT32_MAX)))
-            for value in samples
-        ),
+        (max(-2147483648, min(2147483647, int(value * _INT32_MAX))) for value in samples),
     )
     return out.tobytes()
 

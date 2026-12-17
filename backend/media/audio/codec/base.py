@@ -22,11 +22,11 @@ from collections import deque
 
 from backend.errors.codec import CodecOpenError, DecodeError, EncodeError
 from backend.logging.logger import get_logger
+from backend.media.codec_io import drain_packets, finish_input, write_all
 from backend.media.frame import Frame
 from backend.media.packet import Packet
 from backend.media.stream import CodecId, MediaType, StreamInfo
 from backend.media.timebase import Timebase
-from backend.media.video.codec.base import write_all
 
 logger = get_logger(__name__)
 
@@ -45,16 +45,13 @@ class AudioEncoder(ABC):
         self._opened = False
 
     @abstractmethod
-    def open(self) -> None:
-        ...
+    def open(self) -> None: ...
 
     @abstractmethod
-    def encode(self, frame: Frame) -> list[Packet]:
-        ...
+    def encode(self, frame: Frame) -> list[Packet]: ...
 
     @abstractmethod
-    def flush(self) -> list[Packet]:
-        ...
+    def flush(self) -> list[Packet]: ...
 
     def close(self) -> None:
         self._opened = False
@@ -71,16 +68,13 @@ class AudioDecoder(ABC):
         self._opened = False
 
     @abstractmethod
-    def open(self) -> None:
-        ...
+    def open(self) -> None: ...
 
     @abstractmethod
-    def decode(self, packet: Packet) -> list[Frame]:
-        ...
+    def decode(self, packet: Packet) -> list[Frame]: ...
 
     @abstractmethod
-    def flush(self) -> list[Frame]:
-        ...
+    def flush(self) -> list[Frame]: ...
 
     def close(self) -> None:
         self._opened = False
@@ -131,18 +125,29 @@ class FfmpegAudioEncoderBase(AudioEncoder):
         cmd = [
             self.ffmpeg_path,
             "-hide_banner",
-            "-loglevel", "error",
+            "-loglevel",
+            "error",
             "-nostdin",
-            "-probesize", "32",
-            "-analyzeduration", "0",
-            "-f", self.sample_format,
-            "-ar", str(stream.sample_rate),
-            "-ac", str(stream.channels),
-            "-i", "pipe:0",
-            "-c:a", self.ffmpeg_encoder,
-            "-b:a", f"{self.bitrate_kbps}k",
-            "-flush_packets", "1",
-            "-f", self.output_format,
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "0",
+            "-f",
+            self.sample_format,
+            "-ar",
+            str(stream.sample_rate),
+            "-ac",
+            str(stream.channels),
+            "-i",
+            "pipe:0",
+            "-c:a",
+            self.ffmpeg_encoder,
+            "-b:a",
+            f"{self.bitrate_kbps}k",
+            "-flush_packets",
+            "1",
+            "-f",
+            self.output_format,
             "pipe:1",
         ]
         logger.debug("启动音频编码后端(%s): %s", self.name, " ".join(cmd))
@@ -208,13 +213,7 @@ class FfmpegAudioEncoderBase(AudioEncoder):
         proc = self._proc
         if proc is None:
             return []
-        try:
-            if proc.stdin and not proc.stdin.closed:
-                proc.stdin.close()
-        except (BrokenPipeError, OSError):
-            pass
-        if self._reader is not None:
-            self._reader.join(timeout=10)
+        finish_input(proc.stdin, self._reader)
 
         output = self._drain()
         if self._buffer:
@@ -230,13 +229,7 @@ class FfmpegAudioEncoderBase(AudioEncoder):
 
     # ---- 内部 ----
     def _drain(self) -> list[Packet]:
-        output: list[Packet] = []
-        while True:
-            try:
-                output.append(self._out.get_nowait())
-            except queue.Empty:
-                break
-        return output
+        return drain_packets(self._out)
 
     def _read_loop(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None
@@ -327,15 +320,22 @@ class FfmpegAudioDecoderBase(AudioDecoder):
         cmd = [
             self.ffmpeg_path,
             "-hide_banner",
-            "-loglevel", "error",
+            "-loglevel",
+            "error",
             "-nostdin",
-            "-probesize", "32",
-            "-analyzeduration", "0",
-            "-f", self.input_format,
-            "-i", "pipe:0",
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "0",
+            "-f",
+            self.input_format,
+            "-i",
+            "pipe:0",
             *decode_args,
-            "-flush_packets", "1",
-            "-f", self.output_format,
+            "-flush_packets",
+            "1",
+            "-f",
+            self.output_format,
             "pipe:1",
         ]
         logger.debug("启动音频解码后端(%s): %s", self.name, " ".join(cmd))
@@ -376,13 +376,7 @@ class FfmpegAudioDecoderBase(AudioDecoder):
         proc = self._proc
         if proc is None:
             return []
-        try:
-            if proc.stdin and not proc.stdin.closed:
-                proc.stdin.close()
-        except (BrokenPipeError, OSError):
-            pass
-        if self._reader is not None:
-            self._reader.join(timeout=10)
+        finish_input(proc.stdin, self._reader)
         frames = self._drain(wait=None)
         if self._reader_error:
             raise DecodeError(self._reader_error, detail=self._stderr_text())

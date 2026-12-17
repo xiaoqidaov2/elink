@@ -25,7 +25,12 @@ from backend.media.stream import CodecId  # noqa: E402
 from backend.media.sync.jitter_buffer import JitterBuffer  # noqa: E402
 from backend.media.timebase import Timebase  # noqa: E402
 from backend.qos.fec import XorFecDecoder, XorFecEncoder  # noqa: E402
-from backend.signaling.sdp import SdpSession, build_answer, build_offer, negotiate_codecs  # noqa: E402
+from backend.signaling.sdp import (  # noqa: E402
+    SdpSession,
+    build_answer,
+    build_offer,
+    negotiate_codecs,
+)
 
 
 def _nal(nal_type: int, size: int) -> bytes:

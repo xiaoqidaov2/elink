@@ -26,10 +26,10 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from backend.logging.logger import get_logger, setup_logging
 
 from . import __version__, icons
+from .error_report import install_recent_logs, save_error
 from .paths import APP_NAME, data_dir, ensure_dirs, log_file, resource_dir
 from .theme import apply_theme
 from .ui.window import MainWindow
-from .error_report import install_recent_logs, save_error
 
 logger = get_logger(__name__)
 
@@ -40,8 +40,11 @@ def _configure_logging(level: str = "INFO") -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         root = logging.getLogger("elink")
-        if not any(isinstance(handler, logging.FileHandler)
-                   and Path(handler.baseFilename) == path.resolve() for handler in root.handlers):
+        if not any(
+            isinstance(handler, logging.FileHandler)
+            and Path(handler.baseFilename) == path.resolve()
+            for handler in root.handlers
+        ):
             setup_logging(level, log_file=str(path))
     except OSError:
         logger.warning("无法写入日志文件: %s", path, exc_info=True)
@@ -49,8 +52,9 @@ def _configure_logging(level: str = "INFO") -> None:
 
     def thread_exception(args):
         save_error(args.exc_value, context={"thread": args.thread.name if args.thread else ""})
-        logger.error("未捕获的后台线程异常",
-                     exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+        logger.error(
+            "未捕获的后台线程异常", exc_info=(args.exc_type, args.exc_value, args.exc_traceback)
+        )
 
     threading.excepthook = thread_exception
 
@@ -79,6 +83,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if "--elevated-restart" in argv:
         from .privileges import wait_for_previous
+
         index = argv.index("--elevated-restart")
         os.environ["ELINK_DATA_DIR"] = str(Path(argv[index + 2]).resolve())
         wait_for_previous(int(argv[index + 1]))
@@ -87,6 +92,7 @@ def main(argv: list[str] | None = None) -> int:
     _configure_logging(os.environ.get("ELINK_LOG_LEVEL", "INFO"))
 
     from PySide6.QtGui import QSurfaceFormat
+
     from .ui.video_surface import video_surface_format
 
     QSurfaceFormat.setDefaultFormat(video_surface_format())
@@ -106,6 +112,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     from . import settings
     from .privileges import is_elevated, restart_elevated
+
     if sys.platform == "win32" and settings.load_ui().admin_startup and not is_elevated():
         try:
             restart_elevated(root)

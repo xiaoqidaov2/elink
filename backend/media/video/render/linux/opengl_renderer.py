@@ -17,8 +17,8 @@ from collections import deque
 
 from backend.errors.base import ElinkError, ErrorCode
 from backend.logging.logger import get_logger
+from backend.media.codec_io import write_all
 from backend.media.frame import Frame, PixelFormat
-from backend.media.video.codec.base import write_all
 
 logger = get_logger(__name__)
 
@@ -60,9 +60,7 @@ class OpenGLRenderer:
 
     def open(self) -> None:
         if not sdl_available(self.ffmpeg_path):
-            raise RenderError(
-                "当前 ffmpeg 未启用 SDL 输出，无法开窗渲染；请改用写图渲染端"
-            )
+            raise RenderError("当前 ffmpeg 未启用 SDL 输出，无法开窗渲染；请改用写图渲染端")
         logger.info("等待首帧以确定窗口尺寸…")
 
     def render(self, frame: Frame) -> bool:
@@ -86,12 +84,20 @@ class OpenGLRenderer:
         self._width, self._height = width, height
         command = [
             self.ffmpeg_path,
-            "-hide_banner", "-loglevel", "error", "-nostdin",
-            "-f", "rawvideo",
-            "-pix_fmt", "bgra",
-            "-video_size", f"{width}x{height}",
-            "-i", "pipe:0",
-            "-f", "sdl",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgra",
+            "-video_size",
+            f"{width}x{height}",
+            "-i",
+            "pipe:0",
+            "-f",
+            "sdl",
             self.title,
         ]
         try:

@@ -1,12 +1,13 @@
 """Windows ElinkPad v1 IOCTL client and bounded input worker. No installer."""
+
 from __future__ import annotations
 
 import ctypes as c
-from ctypes import wintypes as w
 import struct
 import threading
 import time
 import uuid
+from ctypes import wintypes as w
 
 VERSION = 1
 QUERY, CLAIM, UPDATE, POLL, RELEASE = (0x83376000, 0x8337E004, 0x8337E008, 0x8337E00C, 0x8337E010)
@@ -16,8 +17,13 @@ FEEDBACK = struct.Struct("<IIIHH")
 
 
 class Overlapped(c.Structure):
-    _fields_ = [("internal", c.c_size_t), ("internal_high", c.c_size_t),
-                ("offset", w.DWORD), ("offset_high", w.DWORD), ("event", w.HANDLE)]
+    _fields_ = [
+        ("internal", c.c_size_t),
+        ("internal_high", c.c_size_t),
+        ("offset", w.DWORD),
+        ("offset_high", w.DWORD),
+        ("event", w.HANDLE),
+    ]
 
 
 class Device:
@@ -26,20 +32,43 @@ class Device:
         self.sequence = 0
         self.kernel = c.WinDLL("kernel32", use_last_error=True)
         signatures = {
-            "CreateFileW": ([w.LPCWSTR, w.DWORD, w.DWORD, c.c_void_p, w.DWORD, w.DWORD, w.HANDLE], w.HANDLE),
+            "CreateFileW": (
+                [w.LPCWSTR, w.DWORD, w.DWORD, c.c_void_p, w.DWORD, w.DWORD, w.HANDLE],
+                w.HANDLE,
+            ),
             "CloseHandle": ([w.HANDLE], w.BOOL),
             "CreateEventW": ([c.c_void_p, w.BOOL, w.BOOL, w.LPCWSTR], w.HANDLE),
-            "DeviceIoControl": ([w.HANDLE, w.DWORD, c.c_void_p, w.DWORD, c.c_void_p, w.DWORD, c.POINTER(w.DWORD), c.POINTER(Overlapped)], w.BOOL),
-            "GetOverlappedResultEx": ([w.HANDLE, c.POINTER(Overlapped), c.POINTER(w.DWORD), w.DWORD, w.BOOL], w.BOOL),
+            "DeviceIoControl": (
+                [
+                    w.HANDLE,
+                    w.DWORD,
+                    c.c_void_p,
+                    w.DWORD,
+                    c.c_void_p,
+                    w.DWORD,
+                    c.POINTER(w.DWORD),
+                    c.POINTER(Overlapped),
+                ],
+                w.BOOL,
+            ),
+            "GetOverlappedResultEx": (
+                [w.HANDLE, c.POINTER(Overlapped), c.POINTER(w.DWORD), w.DWORD, w.BOOL],
+                w.BOOL,
+            ),
             "CancelIoEx": ([w.HANDLE, c.POINTER(Overlapped)], w.BOOL),
-            "GetOverlappedResult": ([w.HANDLE, c.POINTER(Overlapped), c.POINTER(w.DWORD), w.BOOL], w.BOOL),
+            "GetOverlappedResult": (
+                [w.HANDLE, c.POINTER(Overlapped), c.POINTER(w.DWORD), w.BOOL],
+                w.BOOL,
+            ),
         }
         for name, (arguments, result) in signatures.items():
             function = getattr(self.kernel, name)
             function.argtypes, function.restype = arguments, result
         paths = self.paths()
         if len(paths) != 1:
-            raise RuntimeError("ElinkPad 实验设备未就绪或存在多个设备；需在测试系统加载驱动，并只保留一个 ElinkPadDevice。")
+            raise RuntimeError(
+                "ElinkPad 实验设备未就绪或存在多个设备；需在测试系统加载驱动，并只保留一个 ElinkPadDevice。"
+            )
         handle = self.kernel.CreateFileW(paths[0], 0xC0000000, 3, None, 3, 0x40000000, None)
         if handle == c.c_void_p(-1).value:
             raise c.WinError(c.get_last_error())
@@ -57,7 +86,9 @@ class Device:
     @staticmethod
     def paths():
         manager = c.WinDLL("cfgmgr32")
-        guid = c.create_string_buffer(uuid.UUID("654cd75a-921d-434f-94bb-807daa86b076").bytes_le, 16)
+        guid = c.create_string_buffer(
+            uuid.UUID("654cd75a-921d-434f-94bb-807daa86b076").bytes_le, 16
+        )
         size_fn = manager.CM_Get_Device_Interface_List_SizeW
         size_fn.argtypes = [c.POINTER(w.ULONG), c.c_void_p, w.LPCWSTR, w.ULONG]
         size_fn.restype = w.ULONG
@@ -85,21 +116,33 @@ class Device:
             raise c.WinError(c.get_last_error())
         operation = Overlapped(event=event)
         try:
-            ok = self.kernel.DeviceIoControl(self.handle, code, incoming, len(data), outgoing,
-                                            output_size, c.byref(count), c.byref(operation))
+            ok = self.kernel.DeviceIoControl(
+                self.handle,
+                code,
+                incoming,
+                len(data),
+                outgoing,
+                output_size,
+                c.byref(count),
+                c.byref(operation),
+            )
             if not ok:
                 error = c.get_last_error()
                 if error != 997:
                     raise c.WinError(error)
-                if not self.kernel.GetOverlappedResultEx(self.handle, c.byref(operation), c.byref(count), 500, False):
+                if not self.kernel.GetOverlappedResultEx(
+                    self.handle, c.byref(operation), c.byref(count), 500, False
+                ):
                     error = c.get_last_error()
                     self.kernel.CancelIoEx(self.handle, c.byref(operation))
                     # Keep buffers/OVERLAPPED alive until WDF acknowledges cancellation.
-                    self.kernel.GetOverlappedResult(self.handle, c.byref(operation), c.byref(count), True)
+                    self.kernel.GetOverlappedResult(
+                        self.handle, c.byref(operation), c.byref(count), True
+                    )
                     raise c.WinError(error)
             if count.value > output_size:
                 raise RuntimeError("ElinkPad 返回长度无效。")
-            return outgoing.raw[:count.value] if outgoing is not None else b""
+            return outgoing.raw[: count.value] if outgoing is not None else b""
         finally:
             self.kernel.CloseHandle(event)
 
@@ -127,6 +170,7 @@ class Device:
 
 class ElinkPads:
     """Single target; slow device operations never run on the media event loop."""
+
     def __init__(self, feedback, notify=lambda message: None, *, device_factory=Device):
         self.feedback, self.notify, self.device_factory = feedback, notify, device_factory
         self.lock = threading.Lock()

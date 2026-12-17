@@ -68,9 +68,7 @@ class D3D12Texture:
                 "帧不在 D3D12 域，不能当成纹理使用", detail=f"domain={frame.domain.value}"
             )
         handle, width, height, state = struct.unpack("<QIII", bytes(frame.data)[:20])
-        return cls(
-            TextureDesc(width=width, height=height, shared_handle=handle, state=state)
-        )
+        return cls(TextureDesc(width=width, height=height, shared_handle=handle, state=state))
 
     def describe(self) -> str:
         return (
