@@ -1086,12 +1086,13 @@ class SessionService(QObject):
     def set_host_control(self, enabled: bool) -> None:
         if self._host_live is not None:
             self._host_live.allow_inject = enabled
-            self._host_live.gamepad_enabled = enabled and detect().is_windows
-            self._host_live.clipboard_enabled = enabled and detect().is_windows
-            if enabled and detect().is_windows:
+            desktop_extras = enabled and detect().is_windows and not self._host_live.mobile_session
+            self._host_live.gamepad_enabled = desktop_extras
+            self._host_live.clipboard_enabled = desktop_extras
+            if desktop_extras:
                 self._start_clipboard()
                 self._start_gamepad_host()
-            else:
+            elif not enabled:
                 self._release_remote_input()
                 self._stop_clipboard()
                 self._stop_gamepad()
@@ -1402,6 +1403,11 @@ class SessionService(QObject):
             settings = self._host_live
         capture = getattr(self._pipeline, "capture", None)
         wake = getattr(capture, "wake", None)
+        if settings.mobile_session:
+            if not settings.allow_inject:
+                return
+            if isinstance(message, ControlCommand) and message.name != "input_focus":
+                return
         if isinstance(message, ControlCommand):
             if message.name == "mouse_mode":
                 capture = getattr(self._pipeline, "capture", None)
@@ -1709,6 +1715,7 @@ def _host_config(settings: HostSettings, portal_size=None) -> tuple[AppConfig, l
     config.capture.fps = settings.fps
     config.encode.encoder = settings.encoder
     config.encode.codec = settings.codec
+    config.encode.h264_baseline_31 = settings.mobile_session
     config.encode.preset = (
         "ultrafast"
         if settings.transport != "file" and settings.preset == "veryfast"
@@ -1723,13 +1730,21 @@ def _host_config(settings: HostSettings, portal_size=None) -> tuple[AppConfig, l
         config.encode.gop = max(1, int(settings.fps * 2))
     config.transport.kind = settings.transport
     config.transport.path = settings.file_path
-    config.audio.enabled = detect().is_windows and settings.transport != "file"
+    config.audio.enabled = (
+        detect().is_windows and settings.transport != "file" and not settings.mobile_session
+    )
     config.validate()
 
     filters: list = []
     if region is not None:
         width = min(settings.width, region[2]) & ~1
         height = min(settings.height, region[3]) & ~1
+        if settings.mobile_session:
+            # Keep the entire monitor in the negotiated box, including 4:3 and portrait screens.
+            scale = min(width / region[2], height / region[3])
+            width, height = (round(side * scale) & ~1 for side in region[2:])
+            if width < 320 or height < 240:
+                raise ValueError("所选屏幕比例超出移动会话支持范围")
         config.encode.width, config.encode.height = width, height
         config.capture.width, config.capture.height = width, height
         if detect().is_windows and (width, height) != (region[2], region[3]):

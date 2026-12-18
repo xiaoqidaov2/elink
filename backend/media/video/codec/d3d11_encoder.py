@@ -19,6 +19,8 @@ def available(config):
         sys.platform == "win32"
         and config.encoder == "h264_nvenc"
         and config.codec == "h264"
+        # The native bridge always produces High profile.
+        and not config.h264_baseline_31
         and library_path().is_file()
     )
 

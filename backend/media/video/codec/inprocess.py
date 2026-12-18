@@ -182,7 +182,10 @@ class InprocessEncoder(BaseEncoder):
             rate = max(300000, round(2 * self.target_bitrate / float(context.framerate)))
             options = {"maxrate": str(self.target_bitrate), "bufsize": str(rate)}
             if self.codec == "h264":
-                options.update(profile="high", level="5.2")
+                if self.config.h264_baseline_31:
+                    options.update(profile="baseline", level="3.1")
+                else:
+                    options.update(profile="high", level="5.2")
             if self.name.endswith("_nvenc"):
                 options.update(
                     preset="p1",

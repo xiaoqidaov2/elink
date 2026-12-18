@@ -1,5 +1,6 @@
 package com.elink.client
 
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -13,6 +14,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -39,11 +41,18 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun Devices(local: String) {
+    var session by remember { mutableStateOf<RemoteSession?>(null) }
+    var status by remember { mutableStateOf("") }
+    val activity = LocalContext.current
+    session?.let {
+        RemoteScreen(it)
+        return
+    }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val context = LocalContext.current.applicationContext
     var refresh by remember { mutableIntStateOf(0) }
     var peers by remember { mutableStateOf(emptyList<Peer>()) }
     var pending by remember { mutableStateOf<Peer?>(null) }
-    var status by remember { mutableStateOf("") }
     var discoveryError by remember { mutableStateOf("") }
 
     LaunchedEffect(lifecycle, refresh) {
@@ -51,7 +60,7 @@ private fun Devices(local: String) {
             peers = emptyList()
             discoveryError = ""
             try {
-                DiscoveryClient(local).discover { peers = it }
+                DiscoveryClient(local, context).discover { peers = it }
             } catch (e: SecurityException) {
                 discoveryError = "未获局域网访问权限"
             } catch (e: IOException) {
@@ -115,14 +124,32 @@ private fun Devices(local: String) {
             }
             LazyColumn {
                 items(peers, key = { it.id }) { peer ->
-                    ListItem(
-                        headlineContent = { Text(peer.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        supportingContent = { Text("${peer.address}\n${peer.unavailable ?: "在线"}") },
-                        trailingContent = {
+                    val reason = peer.remoteError ?: if (Build.VERSION.SDK_INT < 31) "远控需要 Android 12 或更高版本" else null
+                    Column(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(peer.name, style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${peer.address} · ${reason ?: "在线"}", style = MaterialTheme.typography.bodySmall)
+                            }
                             TextButton(enabled = pending == null && peer.unavailable == null,
                                 onClick = { status = ""; pending = peer }) { Text("验证连接") }
                         }
-                    )
+                        if (reason == null) {
+                            fun open(control: Boolean) {
+                                if (pending != null || session != null) return
+                                status = ""
+                                session = RemoteSession(activity, local, peer, control) { result ->
+                                    status = result
+                                    session = null
+                                }
+                            }
+                            Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                OutlinedButton({ open(false) }, Modifier.weight(1f), enabled = pending == null) { Text("仅观看") }
+                                Button({ open(true) }, Modifier.weight(1f), enabled = pending == null) { Text("远程控制") }
+                            }
+                        }
+                    }
                     HorizontalDivider()
                 }
             }

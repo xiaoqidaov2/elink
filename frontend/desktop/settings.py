@@ -20,7 +20,7 @@ from .paths import data_dir, settings_file
 logger = get_logger(__name__)
 
 PICTURE_KEYS = ("width", "height", "fps", "bitrate_kbps")
-_SESSION_FIELDS = frozenset({"session_token", "motion_port"})
+_SESSION_FIELDS = frozenset({"session_token", "motion_port", "mobile_session"})
 
 
 @dataclass
@@ -46,6 +46,7 @@ class HostSettings:
     session_token: str = ""
     motion_port: int = 0
     gamepad_backend: str = "vigem"
+    mobile_session: bool = False
 
 
 @dataclass

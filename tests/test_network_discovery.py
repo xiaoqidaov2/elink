@@ -38,6 +38,16 @@ PEER = {
     "srt_port": 9000,
     "control_port": 7000,
 }
+ANDROID_QUERY = {
+    "proto": PROTOCOL,
+    "kind": "query",
+    "id": "c" * 16,
+    "name": "Android client",
+    "platform": "Android",
+    "hosting": False,
+    "session_port": 0,
+    "roles": [],
+}
 
 
 def interface(ip="192.168.1.2", prefix=24, broadcast="192.168.1.255", **extra):
@@ -161,6 +171,19 @@ class DiscoveryTests(unittest.TestCase):
             service._remember(PEER, "192.0.2.9")
             self.assertFalse(service.peers()[0]["desktop_tls"])
             grant.assert_not_called()
+
+    def test_mobile_requires_windows_host_with_listener(self):
+        for platform in (Platform.WINDOWS, Platform.LINUX):
+            with patch(
+                "frontend.desktop.discovery.detect", return_value=PlatformInfo(platform, "x86_64")
+            ):
+                service = DiscoveryService(instance_id="bbbbbbbb")
+                self.assertFalse(service._payload("announce")["mobile_session_v1"])
+                service.set_connection(49321, False)
+                self.assertEqual(
+                    service._payload("announce")["mobile_session_v1"], platform == Platform.WINDOWS
+                )
+                service.deleteLater()
 
     def test_obsolete_capability_is_neither_cached_nor_announced(self):
         service = DiscoveryService(instance_id="bbbbbbbb")
@@ -414,6 +437,74 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(len(self.service.peers()), 1)
         self.assertEqual(self.service.peers()[0]["interface"], "Ethernet")
         self.service._bindings.clear()
+
+    def test_windows_answers_android_loopback_query_without_registering_peer(self):
+        windows = PlatformInfo(Platform.WINDOWS, "x86_64")
+        self.enterContext(patch("frontend.desktop.discovery.detect", return_value=windows))
+        loopback = QHostAddress("127.0.0.1")
+        client = QUdpSocket()
+        self.addCleanup(client.close)
+        self.assertTrue(client.bind(loopback, 0))
+        listener = self.service._socket
+        self.assertTrue(listener.bind(QHostAddress("0.0.0.0"), 0))
+        self.addCleanup(listener.close)
+        query = json.dumps(ANDROID_QUERY).encode()
+        for port, busy in ((49321, False), (49322, True), (0, False)):
+            self.service.set_connection(port, busy)
+            self.assertEqual(
+                client.writeDatagram(query, loopback, listener.localPort()), len(query)
+            )
+            deadline = time.monotonic() + 2
+            while not client.hasPendingDatagrams() and time.monotonic() < deadline:
+                APP.processEvents()
+                time.sleep(0.005)
+            self.assertTrue(client.hasPendingDatagrams(), "missing Android discovery reply")
+            data, address, source_port = client.readDatagram(client.pendingDatagramSize())
+            self.assertEqual((address, source_port), (loopback, listener.localPort()))
+            reply = json.loads(bytes(data))
+            self.assertEqual(reply["kind"], "announce")
+            self.assertEqual(reply["id"], self.service.identity)
+            self.assertEqual(reply["session_port"], port)
+            self.assertEqual(reply["busy"], busy)
+            self.assertEqual(reply["probe_only"], bool(port))
+            self.assertEqual("host" in reply["roles"], bool(port))
+            self.assertFalse(client.hasPendingDatagrams())
+            self.assertEqual(self.service._peers, {})
+
+    def test_loopback_exception_is_limited_to_android_queries_on_windows_listener(self):
+        listener = MagicMock()
+        self.enterContext(patch.object(self.service, "_socket", listener))
+
+        def check(data, ip="127.0.0.1", port=51234, platform=Platform.WINDOWS, receiver=listener):
+            receiver.hasPendingDatagrams.side_effect = [True, False]
+            receiver.pendingDatagramSize.return_value = len(data)
+            receiver.readDatagram.return_value = data, QHostAddress(ip), port
+            info = PlatformInfo(platform, "x86_64")
+            with patch("frontend.desktop.discovery.detect", return_value=info):
+                self.service._read_datagrams(receiver)
+            receiver.writeDatagram.assert_not_called()
+            self.assertEqual(self.service._peers, {})
+
+        for change in (
+            {"kind": "announce"},
+            {"id": self.service.identity},
+            {"id": "bad"},
+            {"platform": "Windows"},
+            {"hosting": True},
+            {"session_port": 49321},
+            {"roles": ["host"]},
+            {"session_port": False},
+        ):
+            with self.subTest(change=change):
+                check(json.dumps({**ANDROID_QUERY, **change}).encode())
+        for invalid in (b"not json", b"\xff", b"x" * 2049):
+            check(invalid)
+        query = json.dumps(ANDROID_QUERY).encode()
+        check(query, platform=Platform.LINUX)
+        check(query, receiver=MagicMock())
+        check(query, port=0)
+        check(query, ip="::1")
+        check(query, ip="0.0.0.0")
 
     def test_primary_and_fallback_listeners_discover_each_other(self):
         if sys.platform != "win32":

@@ -28,6 +28,19 @@ class WireTests(unittest.TestCase):
                 self.assertEqual(msg, case["message"])
                 self.assertEqual(msg.get("probe_only", False), case["result"] == "probe")
 
+    def test_mobile_messages(self):
+        cases = CASES["mobile"]
+        self.assertTrue(wire.valid_discovery(cases["announcement"]))
+        self.assertFalse(wire.valid_discovery(dict(cases["announcement"], mobile_session_v1=1)))
+        for message in cases.values():
+            if isinstance(message, dict) and message.get("proto") == wire.SESSION_PROTOCOL:
+                self.assertEqual(
+                    list(wire.session_messages(bytearray(), wire.encode_session(**message))),
+                    [message],
+                )
+        self.assertNotEqual(cases["wrong_session"]["session"], cases["request"]["session"])
+        self.assertLess(cases["stale"]["revision"], cases["select"]["revision"])
+
     def test_stream(self):
         msgs = CASES["session"]
         valid = [m for key, m in msgs.items() if key != "invalid"]

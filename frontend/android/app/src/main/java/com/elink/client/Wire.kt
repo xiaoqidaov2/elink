@@ -9,14 +9,15 @@ import kotlinx.serialization.json.*
 internal data class Peer(
     val id: String, val name: String, val address: String, val port: Int,
     val platform: String, val host: Boolean, val busy: Boolean, val probe: Boolean,
-    val online: Boolean = true
+    val online: Boolean = true, val mobile: Boolean = false
 ) {
-    val unavailable: String? get() = when {
+    val unavailable: String? get() = commonError ?: if (!probe) "对端版本不支持连接验证" else null
+    val remoteError: String? get() = commonError ?: if (!mobile) "电脑端暂不支持手机远控" else null
+    private val commonError: String? get() = when {
         !online -> "已离线"
         busy -> "设备正在使用中"
         !host || port == 0 -> "未开放桌面共享"
         !platform.startsWith("Windows", ignoreCase = true) -> "仅支持 Windows 被控端"
-        !probe -> "对端版本不支持连接验证"
         else -> null
     }
 }
@@ -74,7 +75,8 @@ internal object Wire {
         val host = if ("roles" in m) "host" in m.roles() else port > 0
         val busy = "busy" in m && m.flag("busy")
         val probe = "probe_only" in m && m.flag("probe_only")
-        return if (kind == "query") null else Peer(id, name, source, port, platform, host, busy, probe)
+        val mobile = "mobile_session_v1" in m && m.flag("mobile_session_v1") && m["desktop_tls"] == JsonPrimitive(true)
+        return if (kind == "query") null else Peer(id, name, source, port, platform, host, busy, probe, mobile = mobile)
     }
 
     fun message(kind: String, sender: String, target: String, session: String): ByteArray {

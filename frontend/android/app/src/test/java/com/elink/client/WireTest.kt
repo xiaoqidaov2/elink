@@ -27,6 +27,22 @@ class WireTest {
         assertNull(Wire.announcement(Wire.query("bbbbbbbb"), "127.0.0.1"))
     }
 
+    @Test fun mobileRequiresExplicitTlsAndDoesNotDependOnProbe() {
+        fun read(m: Map<String, JsonElement>) = Wire.announcement(
+            JsonObject(m).toString().encodeToByteArray(), "192.0.2.1"
+        )!!
+        val ad = sample("announcement")
+        assertNull(read(ad - "probe_only").remoteError)
+        assertNotNull(read(ad - "desktop_tls").remoteError)
+        assertNotNull(read(ad - "mobile_session_v1").remoteError)
+        assertNull(read(ad - "mobile_session_v1").unavailable)
+        assertThrows(IllegalArgumentException::class.java) { read(ad + ("mobile_session_v1" to JsonPrimitive("true"))) }
+        for (key in listOf("denied", "closed", "active", "enabled", "bye")) {
+            val message = sample(key)
+            assertEquals(message, Wire.read((message.toString() + "\n").byteInputStream()))
+        }
+    }
+
     @Test fun framingAndIdentifiers() {
         val stream = (line("watch") + line("ack") + line("closed")).inputStream()
         assertEquals(session["watch"], Wire.read(stream))

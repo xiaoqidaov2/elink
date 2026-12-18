@@ -48,6 +48,9 @@ class TextureEncoderTests(unittest.TestCase):
             self.assertFalse(bridge.available(config))
             library.return_value.is_file.return_value = True
             self.assertTrue(bridge.available(config))
+            config.h264_baseline_31 = True
+            self.assertFalse(bridge.available(config))
+            config.h264_baseline_31 = False
             for encoder in ("h264_qsv", "h264_amf", "libx264"):
                 config.encoder = encoder
                 self.assertFalse(bridge.available(config))
@@ -645,6 +648,24 @@ class RuntimeTests(unittest.TestCase):
 
 
 class LiveSelectionTests(unittest.TestCase):
+    def test_mobile_h264_bitstream_uses_constrained_baseline_level_31(self):
+        from backend.media.video.codec.inprocess import InprocessEncoder
+
+        stream = StreamInfo(width=1280, height=720, framerate=30)
+        config = VideoEncodeConfig(
+            encoder="libx264", realtime=True, on_demand_keyframes=True, h264_baseline_31=True
+        )
+        encoder = InprocessEncoder(stream, config)
+        encoder.open()
+        try:
+            frame = Frame(data=bytes(1280 * 720 * 4), width=1280, height=720)
+            data = encoder.encode(frame)[0].data
+            index = data.index(b"\x00\x00\x01\x67") + 4
+            profile, constraints, level = data[index : index + 3]
+            self.assertEqual((profile, constraints & 0x40, level), (66, 0x40, 31))
+        finally:
+            encoder.close()
+
     def test_same_format_encoder_switch_keeps_monotonic_pts(self):
         from dataclasses import replace
 

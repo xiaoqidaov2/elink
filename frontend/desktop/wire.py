@@ -34,6 +34,7 @@ def valid_discovery(message) -> bool:
         and isinstance(message.get("hosting"), bool)
         and isinstance(message.get("busy", False), bool)
         and isinstance(message.get("probe_only", False), bool)
+        and isinstance(message.get("mobile_session_v1", False), bool)
         and isinstance(roles, list)
         and all(isinstance(role, str) for role in roles)
     )

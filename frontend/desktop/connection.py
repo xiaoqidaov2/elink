@@ -64,6 +64,8 @@ class DesktopConnection(QObject):
         self._picture: dict = {}
         self._previous: dict | None = None
         self._control = True
+        self._mobile = False
+        self._mobile_answered = False
         self._approval = None
         self.access = AccessStore(user_settings.data_dir())
         self._tls = None
@@ -206,7 +208,7 @@ class DesktopConnection(QObject):
                 "capabilities",
                 capabilities=local,
                 **({"capture_backends": self.capture_choices} if self.capture_choices else {}),
-                live_settings=hasattr(self.service, "update_live"),
+                live_settings=not self._mobile and hasattr(self.service, "update_live"),
             )
         elif self.role == "viewer" and self.phase == "negotiating" and self._peer_caps is not None:
             self._begin_choices()
@@ -394,6 +396,8 @@ class DesktopConnection(QObject):
         self._approval = None
         self._tls = None
         self._incoming_format = None
+        self._mobile = False
+        self._mobile_answered = False
         self._remember = self._automatic = False
         self._visitor = ""
         self._control_granted = False
@@ -544,6 +548,8 @@ class DesktopConnection(QObject):
                 values.setdefault("source", self.identity)
             if self._codec_enabled:
                 values.setdefault("revision", self._revision)
+            if self._mobile and self._visitor:
+                values.setdefault("target", self._visitor)
             data = self._encode(kind, id=self.identity, session=self._session_id, **values)
             if self._tls is None:
                 self.socket.write(data)
@@ -688,6 +694,31 @@ class DesktopConnection(QObject):
             self.phase = "probing"
             self._send("probe_ack", target=self._probe_peer, roles=list(detect().desktop_roles))
             return
+        if self._mobile and (
+            message.get("id") != self._visitor
+            or message.get("session") != self._session_id
+            or message.get("target") != self.identity
+        ):
+            raise ValueError("移动会话标识不匹配")
+        if self._mobile:
+            if kind not in {
+                "select",
+                "rtc",
+                "active",
+                "mode",
+                "bye",
+                "bye_ack",
+                "ping",
+                "pong",
+                "error",
+            }:
+                raise ValueError("移动会话不支持该消息")
+            if kind in {"rtc", "active", "mode"} and (
+                type(message.get("revision")) is not int or message["revision"] != self._revision
+            ):
+                return
+            if kind == "select" and self.phase != "negotiating":
+                return
         if self._session_id and message.get("session", self._session_id) != self._session_id:
             return
         if kind == "live_applied" and (
@@ -739,6 +770,17 @@ class DesktopConnection(QObject):
         if kind == "rtc":
             if self.phase not in {"preparing", "receiving", "active"}:
                 raise ValueError("WebRTC 信令与当前会话不匹配")
+            if self._mobile:
+                description = message.get("description")
+                if (
+                    self._mobile_answered
+                    or not isinstance(description, dict)
+                    or description.get("type") != "answer"
+                    or not isinstance(description.get("sdp"), str)
+                    or not 0 < len(description["sdp"]) <= 100000
+                ):
+                    raise ValueError("移动端 WebRTC 应答无效")
+                self._mobile_answered = True
             self.service.receive_rtc(message["description"])
             return
         if kind == "error":
@@ -782,6 +824,20 @@ class DesktopConnection(QObject):
             self._live_enabled = message.get("live_settings") is True and hasattr(
                 self.service, "update_live"
             )
+            mobile = message.get("mobile_session_v1", False)
+            if type(mobile) is not bool or (
+                mobile
+                and not (
+                    detect().is_windows
+                    and self._tls
+                    and self._tls.fingerprint
+                    and message.get("codec_selection") is True
+                    and hasattr(self.service, "refresh_codecs")
+                    and not self._live_enabled
+                )
+            ):
+                raise ValueError("移动会话需要加密连接与编解码协商")
+            self._mobile = mobile
             self._picture = picture_settings(message["picture"])
             if not isinstance(message.get("control"), bool):
                 raise ValueError("会话模式无效")
@@ -816,8 +872,13 @@ class DesktopConnection(QObject):
                 saved = self.access.lookup("host", self._visitor)
                 if saved is not None and saved["fingerprint"] != self._tls.fingerprint:
                     raise ValueError("主控端身份已变化，请核实后重置授权")
-                if saved and (
-                    saved["mode"] == "control" or (saved["mode"] == "view" and not self._control)
+                if (
+                    saved
+                    and (not mobile or message.get("pinned") is True)
+                    and (
+                        saved["mode"] == "control"
+                        or (saved["mode"] == "view" and not self._control)
+                    )
                 ):
                     self._automatic = True
                     self.answer_share(token, saved["mode"])
@@ -926,6 +987,17 @@ class DesktopConnection(QObject):
             selection = codec_options(message["selection"])
             preference = codec_options(message["preference"])
             peer_caps = checked_capabilities(message["capabilities"])
+            if self._mobile and (
+                selection["codec"] != "h264" or selection["decoder"] != "h264_mediacodec"
+            ):
+                raise ValueError("移动会话仅支持 H.264")
+            if self._mobile and (
+                picture["width"] > 1280
+                or picture["height"] > 720
+                or picture["fps"] > 30
+                or picture["bitrate_kbps"] > 4000
+            ):
+                raise ValueError("超出移动会话画面范围")
             self._legacy_hevc = message["selection"].get("decoder") == "hevc_pyav"
             if self.capture_choices:
                 capture = message.get("capture_backend", "auto")
@@ -1061,7 +1133,12 @@ class DesktopConnection(QObject):
             self.connected.emit(self._viewer)
             self.changed.emit()
         elif self.role == "host" and kind == "active" and self.phase == "preparing":
+            if self._mobile and not self._mobile_answered:
+                raise ValueError("移动端尚未完成 WebRTC 应答")
             self.phase = "active"
+            if self._mobile and self._control_granted:
+                self.service.set_host_control(True)
+                self._send("mode", control=True)
             if self._remember:
                 self._remember = False
                 if self._save_access("host", self._visitor):
@@ -1144,6 +1221,7 @@ class DesktopConnection(QObject):
     def _start_host(self) -> None:
         if self._approval or (self._control and not self._control_granted):
             raise ValueError("未获本机控制授权")
+        self._mobile_answered = False
         self.phase = "preparing"
         self._started = time.monotonic()
         settings = replace(
@@ -1153,10 +1231,12 @@ class DesktopConnection(QObject):
             capture_backend=self._starting_capture
             if self.capture_choices
             else self.host.capture_backend,
-            allow_inject=self._control,
+            # A mobile viewer may take focus only after its first rendered frame.
+            mobile_session=self._mobile,
+            allow_inject=self._control and not self._mobile,
             session_token=self._session_id,
-            clipboard_enabled=self._control and detect().is_windows,
-            gamepad_enabled=self._control and detect().is_windows,
+            clipboard_enabled=self._control and not self._mobile and detect().is_windows,
+            gamepad_enabled=self._control and not self._mobile and detect().is_windows,
             **(
                 {"codec": self._selection["codec"], "encoder": self._selection["encoder"]}
                 if self._selection
@@ -1195,13 +1275,22 @@ class DesktopConnection(QObject):
                 selection = dict(selection, decoder="hevc_pyav")
             self._send(
                 "ready",
+                **(
+                    {
+                        "mobile_session_v1": True,
+                        "control": self._control_granted,
+                        "text_input": self._control_granted,
+                    }
+                    if self._mobile
+                    else {}
+                ),
                 srt_port=9000,
                 control_port=7000,
                 transport="webrtc",
                 **({"capture_fallback": True} if fallback else {}),
                 **self._capture_status(),
                 picture=self._picture,
-                live_settings=hasattr(self.service, "update_live"),
+                live_settings=not self._mobile and hasattr(self.service, "update_live"),
                 **(
                     {"selection": selection, "revision": self._revision, "rollback": self._rollback}
                     if self._codec_enabled
@@ -1572,6 +1661,8 @@ class DesktopConnection(QObject):
         self.changed.emit()
 
     def _end_share(self):
+        if self._mobile and self._control_granted:
+            self.service.set_host_control(False)
         self._approval = None
         self._control_granted = False
         portal, self._portal = self._portal, None
@@ -1626,6 +1717,7 @@ class DesktopConnection(QObject):
         self.changed.emit()
 
     def _release_socket(self) -> None:
+        self._mobile = self._mobile_answered = False
         self._tls = None
         self._remember = self._automatic = False
         sock, self.socket = self.socket, None

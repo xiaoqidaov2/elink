@@ -17,7 +17,10 @@ def _integer(value, low: int, high: int) -> bool:
 
 
 class InputSession:
-    def __init__(self, inject, *, timeout_s: float = 2.0, notify=None) -> None:
+    def __init__(
+        self, inject, *, timeout_s: float = 2.0, notify=None, allow_text: bool = False
+    ) -> None:
+        self._allow_text = allow_text
         self._inject = inject
         self._notify = notify
         self._expired = False
@@ -72,7 +75,11 @@ class InputSession:
             kind = message.event_type
             if kind == EventType.MOUSE_MOVE:
                 self._received += 1
-            if not self.active or message.extra.get("epoch") != self.epoch:
+            if (
+                not self.active
+                or type(message.extra.get("epoch")) is not int
+                or message.extra.get("epoch") != self.epoch
+            ):
                 self._stale += kind == EventType.MOUSE_MOVE
                 return False
             key = None
@@ -90,6 +97,18 @@ class InputSession:
                     message.scan_code,
                     message.extra.get("extended", False),
                 )
+            elif kind == EventType.TEXT:
+                text = message.text
+                if not (
+                    self._allow_text
+                    and isinstance(text, str)
+                    and 1 <= len(text) <= 256
+                    and all(
+                        not (ord(c) < 32 or 127 <= ord(c) <= 159 or 0xD800 <= ord(c) <= 0xDFFF)
+                        for c in text
+                    )
+                ):
+                    return False
             elif kind == EventType.MOUSE_BUTTON:
                 if not _integer(message.button, 1, 3) or type(message.pressed) is not bool:
                     return False

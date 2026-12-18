@@ -272,18 +272,33 @@ class DiscoveryService(QObject):
                 message = decode_discovery(bytes(data))
             except (UnicodeDecodeError, ValueError):
                 continue
+            if message["id"] == self._id:
+                continue
             ip = sender.toString()
             if not _valid_ip(ip):
+                # Windows 上模拟器的查询可能来自回环地址。只回复，不登记为设备路径。
+                if (
+                    receiver is self._socket
+                    and sender.protocol() == QAbstractSocket.NetworkLayerProtocol.IPv4Protocol
+                    and sender.isLoopback()
+                    and 0 < source_port <= 65535
+                    and detect().is_windows
+                    and message["kind"] == "query"
+                    and message.get("platform") == "Android"
+                    and not message["hosting"]
+                    and message.get("session_port") == 0
+                    and message.get("roles") == []
+                ):
+                    receiver.writeDatagram(
+                        discovery_bytes(self._payload("announce")), sender, source_port
+                    )
                 continue
-            identifier = message["id"]
-            if identifier == self._id:
-                continue
-            interface = self._bindings.get(receiver.localAddress().toString())
-            source = interface[1]["name"] if interface else self._source_for(ip)
-            if message.get("kind") == "query":
+            if message["kind"] == "query":
                 reply = discovery_bytes(self._payload("announce"))
                 receiver.writeDatagram(reply, sender, source_port)
             else:
+                interface = self._bindings.get(receiver.localAddress().toString())
+                source = interface[1]["name"] if interface else self._source_for(ip)
                 self._remember(message, ip, source)
             self._publish()
 
@@ -337,6 +352,7 @@ class DiscoveryService(QObject):
             "roles": list(roles),
             "probe_only": "host" in roles and self._session_port > 0,
             "desktop_tls": "host" in roles and self._session_port > 0,
+            "mobile_session_v1": detect().is_windows and "host" in roles and self._session_port > 0,
             "busy": self._busy,
         }
         payload.update(extra)

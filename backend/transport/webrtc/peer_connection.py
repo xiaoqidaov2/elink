@@ -432,6 +432,7 @@ class RtcSession:
         self.service._control = self.control
         if host:
             from backend.input_injection.session import InputSession
+            from backend.platform import detect
             from backend.qos.congestion_control import VideoAdaptation
             from backend.qos.stats import HostResources
 
@@ -440,7 +441,9 @@ class RtcSession:
             self._effective_fps = self.settings.fps
             self._adaptation = VideoAdaptation(self.settings.fps, self.settings.bitrate_kbps)
             self.service._input_session = InputSession(
-                self.service._inject_remote_input, notify=self.control.send_command
+                self.service._inject_remote_input,
+                notify=self.control.send_command,
+                allow_text=self.settings.mobile_session and detect().is_windows,
             )
             self.control.on_message(
                 lambda event: self.service._on_remote_input(event, self.settings)
@@ -453,7 +456,6 @@ class RtcSession:
                 capture = PortalCapture(self.service._portal, self.config.capture)
             else:
                 capture = build_capture(self.config)
-            from backend.platform import detect
 
             if detect().is_windows:
                 from backend.media.video.codec.d3d11_encoder import available
@@ -482,7 +484,7 @@ class RtcSession:
             sender = self.pc.addTrack(video)
             sender._RTCRtpSender__encoder = SelectedEncoder(self.encoder, stats, self.fail, video)
             self._encode_ahead = EncodeAhead(sender)
-            if detect().is_windows:
+            if detect().is_windows and not self.settings.mobile_session:
                 self.tracks.append(
                     LoopbackTrack(
                         lambda exc: self.service.log.emit(f"系统声音采集不可用：{exc}", "warn")
@@ -527,7 +529,17 @@ class RtcSession:
                     for c in RTCRtpSender.getCapabilities("video").codecs
                     if c.mimeType.lower() == mime
                 ]
-                preferences.sort(key=lambda c: c.parameters.get("profile-level-id") != "640034")
+                if host and self.config.encode.h264_baseline_31:
+                    preferences = [
+                        c
+                        for c in preferences
+                        if c.parameters.get("profile-level-id") == "42e01f"
+                        and str(c.parameters.get("packetization-mode")) == "1"
+                    ]
+                    if not preferences:
+                        raise NetworkError("当前 WebRTC 不支持移动端 H.264 Baseline 3.1")
+                else:
+                    preferences.sort(key=lambda c: c.parameters.get("profile-level-id") != "640034")
                 transceiver.setCodecPreferences(preferences)
         stats.extra["encoder" if host else "decoder"] = (
             self.settings.encoder if host else self.settings.decoder

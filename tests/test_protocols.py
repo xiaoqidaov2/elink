@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import time
 from pathlib import Path
@@ -175,6 +176,18 @@ def test_hevc_and_av1_rtp_fragment_roundtrip() -> None:
             pass
         else:
             raise AssertionError("truncated RTP access unit accepted")
+
+
+def test_mobile_control_frame() -> None:
+    path = Path(__file__).resolve().parents[1] / "protocol/fixtures/v1.json"
+    mobile = json.loads(path.read_text(encoding="utf-8"))["mobile"]
+    frame = bytes.fromhex(mobile["focus_hex"])
+    assert protocol.encode_json(mobile["focus"]) == frame
+    [(kind, payload)] = protocol.FrameDecoder().push(frame)
+    assert kind == protocol.FrameType.JSON
+    assert protocol.decode_json(payload) == protocol.ControlCommand(
+        "input_focus", {"active": True, "epoch": 1}
+    )
 
 
 def main() -> int:

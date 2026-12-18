@@ -34,3 +34,8 @@ Windows 发布包在 `ffmpeg/` 中携带 ffmpeg（含 `libx264` 与 `libsrt`）�
 
 Windows 安装包由 [Inno Setup](https://jrsoftware.org/) 生成；安装器本身不随
 应用分发。构建时使用的简体中文语言文件来自 Inno Setup 官方仓库。
+
+## Android WebRTC
+
+Android 原生客户端使用 `io.github.webrtc-sdk:android:125.6422.07`（BSD 3-Clause），
+提供 WebRTC 视频接收、渲染及数据通道。依赖由 Gradle 引入，不包含在桌面安装包中。

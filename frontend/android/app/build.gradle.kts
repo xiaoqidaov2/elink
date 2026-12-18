@@ -11,8 +11,8 @@ android {
         applicationId = "com.elink.client"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.7.3-prototype"
+        versionCode = 2
+        versionName = "0.7.7"
     }
     buildFeatures { compose = true }
     compileOptions {
@@ -24,6 +24,7 @@ android {
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 
 dependencies {
+    implementation("io.github.webrtc-sdk:android:125.6422.07")
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.compose.material3:material3:1.3.2")

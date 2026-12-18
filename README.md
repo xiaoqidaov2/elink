@@ -2,16 +2,16 @@
 
 Elink 是一款远程桌面与低延迟串流工具。Windows 和 Linux 客户端都可以观看或控制远程桌面。Linux 共享本机桌面为实验功能，取决于桌面环境和系统授权。
 
-[下载 Windows 或 Linux 版](https://github.com/yuyuyu501/elink/releases/latest) · [0.7.6 更新说明](releases/v0.7.6.md) · [历史版本](https://github.com/yuyuyu501/elink/releases)
+[下载 Windows 或 Linux 版](https://github.com/yuyuyu501/elink/releases/latest) · [0.7.7 更新说明](releases/v0.7.7.md) · [历史版本](https://github.com/yuyuyu501/elink/releases)
 
-[Android 原生工程](frontend/android/) 仅用于设备发现和信令握手验证，尚不支持音视频或远控。各端共用 [v1 互通约定](protocol/v1.md)。
+[Android 原生工程](frontend/android/) 提供主控端源码。Android 12 及以上可在局域网内发现支持移动会话的 Windows 电脑，经核对和授权后观看桌面或使用触控和键盘操作。旧系统保留发现和连接验证。本版仅发布桌面安装包，不提供正式 APK。各端共用 [v1 互通约定](protocol/v1.md)。
 
 ## Linux 安装与远控
 
-Ubuntu 24.04 amd64 可在下载目录执行 `sudo apt install ./Elink-0.7.6-linux-amd64.deb`，从应用菜单启动 Elink。卸载用 `sudo apt remove elink`。其他兼容的 x86_64 桌面系统可使用便携包：
+Ubuntu 24.04 amd64 可在下载目录执行 `sudo apt install ./Elink-0.7.7-linux-amd64.deb`，从应用菜单启动 Elink。卸载用 `sudo apt remove elink`。其他兼容的 x86_64 桌面系统可使用便携包：
 
 ```bash
-tar -xzf Elink-0.7.6-linux-x64.tar.gz
+tar -xzf Elink-0.7.7-linux-x64.tar.gz
 ./Elink/Elink
 ```
 

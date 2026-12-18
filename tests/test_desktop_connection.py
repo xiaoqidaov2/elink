@@ -878,6 +878,76 @@ class CodecConnectionTests(unittest.TestCase):
         with patch(f"{__name__}.Media", CapableMedia):
             ConnectionTests.setUp(self)
 
+    def mobile_request(self, kind="request", choice="control"):
+        path = Path(__file__).resolve().parents[1] / "protocol/fixtures/v1.json"
+        samples = json.loads(path.read_text(encoding="utf-8"))["mobile"]
+        self.choice = choice
+        self.host.identity = "aaaaaaaa"
+        client = QTcpSocket()
+        client.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
+        client.connectToHost("127.0.0.1", self.peer["session_port"])
+        self.addCleanup(client.abort)
+        wait_until(lambda: self.host.phase == "connecting")
+        with self.assertRaises(ValueError):
+            self.host._message(samples[kind])
+        self.assertFalse(self.approvals)
+        self.enterContext(
+            patch.object(self.host, "_tls", unittest.mock.Mock(fingerprint="fixture"))
+        )
+        self.enterContext(patch.object(self.host.access, "lookup", return_value=None))
+        sent = self.enterContext(patch.object(self.host, "_send"))
+        self.host._message(samples[kind])
+        self.assertEqual(len(self.approvals), 1)
+        oversized = dict(samples["select"]["picture"], fps=60)
+        with self.assertRaises(ValueError):
+            self.host._message(dict(samples["select"], picture=oversized))
+        self.host._message(samples["select"])
+        wait_until(lambda: any(call.args[0] == "ready" for call in sent.call_args_list))
+        ready = next(call.kwargs for call in sent.call_args_list if call.args[0] == "ready")
+        self.assertTrue(ready["mobile_session_v1"])
+        self.assertEqual(ready["text_input"], ready["control"])
+        self.assertFalse(ready["live_settings"])
+        settings = self.host_media.starts[-1]
+        self.assertTrue(settings.mobile_session)
+        self.assertFalse(
+            settings.allow_inject or settings.clipboard_enabled or settings.gamepad_enabled
+        )
+        with self.assertRaises(ValueError):
+            self.host._message(samples["active"])
+        with patch.object(self.host_media, "receive_rtc", create=True):
+            self.host._message(
+                dict(samples["active"], kind="rtc", description={"type": "answer", "sdp": "v=0"})
+            )
+        for revision in (None, False, True, 0, 2):
+            self.host._message(dict(samples["active"], revision=revision))
+            self.assertEqual(self.host.phase, "preparing")
+        with self.assertRaises(ValueError):
+            self.host._message(dict(samples["active"], target="dddddddd"))
+        self.host._message(samples["active"])
+        self.assertEqual(self.host.phase, "active")
+        return samples, ready["control"]
+
+    def test_mobile_first_frame_gates_control_and_revocation_is_final(self):
+        samples, control = self.mobile_request()
+        self.assertTrue(control and self.host_media.inject)
+        for enabled in (False, True):
+            self.host._message(dict(samples["active"], kind="mode", control=enabled))
+            self.assertFalse(self.host_media.inject)
+        self.host._message(samples["bye"])
+        wait_until(lambda: self.host.phase == "idle")
+        self.assertFalse(self.host._mobile or self.host._control_granted)
+        self.assertFalse(_merge(HostSettings, {"mobile_session": True}).mobile_session)
+
+    def test_mobile_watch_never_upgrades(self):
+        samples, control = self.mobile_request("watch")
+        self.assertFalse(control)
+        self.host._message(dict(samples["active"], kind="mode", control=True))
+        self.assertFalse(self.host_media.inject)
+
+    def test_mobile_control_can_be_approved_as_watch_only(self):
+        _, control = self.mobile_request(choice="view")
+        self.assertFalse(control or self.host._control_granted)
+
     def test_initial_capability_exchange_prefers_verified_hardware(self):
         self.connect()
         self.assertEqual(self.host_media.starts[0].encoder, "h264_nvenc")

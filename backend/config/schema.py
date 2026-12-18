@@ -58,6 +58,7 @@ class VideoEncodeConfig:
     height: int = 0
     framerate: float = 0.0
     on_demand_keyframes: bool = False
+    h264_baseline_31: bool = False
 
 
 @dataclass

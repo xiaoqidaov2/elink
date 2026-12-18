@@ -194,11 +194,11 @@ class SendInputInjector:
         if self.use_scan_codes and event.scan_code:
             scan = event.scan_code & 0xFF
             flags |= KEYEVENTF_SCANCODE
-            if event.extra.get("extended"):
-                flags |= KEYEVENTF_EXTENDEDKEY
         else:
             vk = event.key_code & 0xFF
 
+        if event.extra.get("extended"):
+            flags |= KEYEVENTF_EXTENDEDKEY
         if not event.pressed:
             flags |= KEYEVENTF_KEYUP
 
@@ -210,14 +210,19 @@ class SendInputInjector:
     def _text(self, event: protocol.InputEvent) -> bool:
         """按字符逐个注入：非 ASCII 用 ``SendInput`` 的 VK_PACKET 通道。"""
         success = True
-        for char in event.text:
+        units = event.text.encode("utf-16-le")
+        for offset in range(0, len(units), 2):
             # KEYEVENTF_UNICODE：wScan 直接放 UTF-16 码元，绕开键盘布局，
             # 这样中文/表情也能输入（VK 通道只能表达按键，不能表达字符）
             for flags in (KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP):
                 item = _INPUT()
                 item.type = INPUT_KEYBOARD
                 item.union.ki = _KEYBDINPUT(
-                    wVk=0, wScan=ord(char), dwFlags=flags, time=0, dwExtraInfo=0
+                    wVk=0,
+                    wScan=int.from_bytes(units[offset : offset + 2], "little"),
+                    dwFlags=flags,
+                    time=0,
+                    dwExtraInfo=0,
                 )
                 success = self._send(item) and success
             time.sleep(0.001)

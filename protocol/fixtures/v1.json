@@ -20,5 +20,23 @@
     "bye":{"proto":"elink-session-v1","kind":"bye","id":"bbbbbbbb","target":"aaaaaaaa","session":"cccccccc"},
     "closed":{"proto":"elink-session-v1","kind":"bye_ack","id":"aaaaaaaa","target":"bbbbbbbb","session":"cccccccc"},
     "invalid":{"proto":"elink-session-v1","kind":false}
+  },
+  "mobile": {
+    "announcement":{"proto":"elink-discovery-v1","kind":"announce","id":"aaaaaaaa","name":"桌面 🖥","platform":"Windows 11","hosting":false,"session_port":49321,"busy":false,"roles":["host","viewer","controller"],"probe_only":true,"future":1,"desktop_tls":true,"mobile_session_v1":true},
+    "request":{"proto":"elink-session-v1","kind":"request","id":"bbbbbbbb","target":"aaaaaaaa","session":"cccccccc","revision":0,"mobile_session_v1":true,"pinned":false,"control":true,"transport":"webrtc","picture":{"width":1280,"height":720,"fps":30,"bitrate_kbps":4000},"codec_selection":true},
+    "watch":{"proto":"elink-session-v1","kind":"request","id":"bbbbbbbb","target":"aaaaaaaa","session":"cccccccc","revision":0,"mobile_session_v1":true,"pinned":false,"control":false,"transport":"webrtc","picture":{"width":1280,"height":720,"fps":30,"bitrate_kbps":4000},"codec_selection":true},
+    "downgrade":{"proto":"elink-session-v1","kind":"mode","id":"aaaaaaaa","target":"bbbbbbbb","session":"cccccccc","revision":0,"control":false},
+    "denied":{"proto":"elink-session-v1","kind":"error","id":"aaaaaaaa","target":"bbbbbbbb","session":"cccccccc","revision":0,"message":"被控端未允许共享桌面"},
+    "capabilities":{"proto":"elink-session-v1","kind":"capabilities","id":"aaaaaaaa","target":"bbbbbbbb","session":"cccccccc","revision":0,"capabilities":{"encoders":{"h264_nvenc":{"codec":"h264","state":"available"},"libx264":{"codec":"h264","state":"available"}}}},
+    "select":{"proto":"elink-session-v1","kind":"select","id":"bbbbbbbb","target":"aaaaaaaa","session":"cccccccc","revision":1,"transport":"webrtc","picture":{"width":1280,"height":720,"fps":30,"bitrate_kbps":4000},"selection":{"codec":"h264","encoder":"h264_nvenc","decoder":"h264_mediacodec"},"preference":{"codec":"h264","encoder":"auto","decoder":"h264_mediacodec"},"capabilities":{"decoders":{"h264_mediacodec":{"codec":"h264","state":"available"}}}},
+    "ready":{"proto":"elink-session-v1","kind":"ready","id":"aaaaaaaa","target":"bbbbbbbb","session":"cccccccc","revision":1,"mobile_session_v1":true,"picture":{"width":1280,"height":720,"fps":30,"bitrate_kbps":4000},"selection":{"codec":"h264","encoder":"h264_nvenc","decoder":"h264_mediacodec"},"transport":"webrtc","control":true,"text_input":true},
+    "stale":{"proto":"elink-session-v1","kind":"ready","id":"aaaaaaaa","target":"bbbbbbbb","session":"cccccccc","revision":0,"mobile_session_v1":true,"picture":{"width":1280,"height":720,"fps":30,"bitrate_kbps":4000},"selection":{"codec":"h264","encoder":"h264_nvenc","decoder":"h264_mediacodec"},"transport":"webrtc","control":true,"text_input":true},
+    "wrong_session":{"proto":"elink-session-v1","kind":"ready","id":"aaaaaaaa","target":"bbbbbbbb","session":"dddddddd","revision":1,"mobile_session_v1":true,"picture":{"width":1280,"height":720,"fps":30,"bitrate_kbps":4000},"selection":{"codec":"h264","encoder":"h264_nvenc","decoder":"h264_mediacodec"},"transport":"webrtc","control":true,"text_input":true},
+    "active":{"proto":"elink-session-v1","kind":"active","id":"bbbbbbbb","target":"aaaaaaaa","session":"cccccccc","revision":1},
+    "enabled":{"proto":"elink-session-v1","kind":"mode","id":"aaaaaaaa","target":"bbbbbbbb","session":"cccccccc","revision":1,"control":true},
+    "bye":{"proto":"elink-session-v1","kind":"bye","id":"bbbbbbbb","target":"aaaaaaaa","session":"cccccccc","revision":1},
+    "closed":{"proto":"elink-session-v1","kind":"bye_ack","id":"aaaaaaaa","target":"bbbbbbbb","session":"cccccccc","revision":1},
+    "focus":{"kind":"command","name":"input_focus","args":{"active":true,"epoch":1}},
+    "focus_hex":"e1010100000000487b226b696e64223a22636f6d6d616e64222c226e616d65223a22696e7075745f666f637573222c2261726773223a7b22616374697665223a747275652c2265706f6368223a317d7d"
   }
 }

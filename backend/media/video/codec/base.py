@@ -395,6 +395,8 @@ class FfmpegEncoderBase(BaseEncoder):
             "-bf",
             str(cfg.max_b_frames),
         ]
+        if self.codec == "h264" and cfg.h264_baseline_31:
+            args += ["-profile:v", "baseline", "-level:v", "3.1"]
         if self.preset_supported:
             args += ["-preset", "veryfast" if "_qsv" in self.name else cfg.preset]
         if self.tune:

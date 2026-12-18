@@ -55,6 +55,77 @@ def key(epoch=1, pressed=True):
 
 
 class InputSessionTests(unittest.TestCase):
+    def test_mobile_text_requires_negotiation_active_epoch_and_valid_unicode(self):
+        def text(value, epoch=1):
+            return InputEvent(EventType.TEXT, text=value, extra={"epoch": epoch})
+
+        inject = Mock(return_value=True)
+        legacy = InputSession(inject)
+        legacy.receive(focus())
+        self.assertFalse(legacy.receive(text("测试")))
+        host = InputSession(inject, allow_text=True)
+        self.assertFalse(host.receive(text("x")))
+        host.receive(focus())
+        for value in ("", None, 1, "x" * 257, "\ud800", "\n", "\x7f", "a\x00b"):
+            self.assertFalse(host.receive(text(value)))
+        for epoch in (True, 1.0, 0, 2):
+            self.assertFalse(host.receive(text("x", epoch)))
+        inject.assert_not_called()
+        self.assertTrue(host.receive(text("测😀" * 128)))
+        host.receive(focus(active=False))
+        self.assertFalse(host.receive(text("x")))
+        inject.assert_called_once()
+
+    def test_mobile_video_fits_monitor_without_audio(self):
+        from frontend.desktop.service import _host_config
+
+        settings = HostSettings(mobile_session=True, width=1280, height=720, transport="webrtc")
+        for size, expected in (
+            ((1920, 1080), (1280, 720)),
+            ((1280, 1024), (900, 720)),
+            ((1080, 1920), (404, 720)),
+        ):
+            config, _ = _host_config(settings, size)
+            self.assertEqual((config.encode.width, config.encode.height), expected)
+            self.assertFalse(config.audio.enabled)
+        self.assertEqual((settings.width, settings.height), (1280, 720))
+
+    def test_mobile_permission_gate_and_release(self):
+        service = SessionService()
+        settings = HostSettings(
+            mobile_session=True, allow_inject=False, clipboard_enabled=False, gamepad_enabled=False
+        )
+        service._host_live = settings
+        inject = Mock(return_value=True)
+        service._input_session = InputSession(inject, allow_text=True)
+        service._on_remote_input(focus(), settings)
+        self.assertFalse(service._input_session.active)
+        service.set_host_control(True)
+        self.assertFalse(settings.clipboard_enabled or settings.gamepad_enabled)
+        service._on_remote_input(focus(), settings)
+        service._on_remote_input(key(), settings)
+        service.set_host_control(False)
+        self.assertEqual([c.args[0].pressed for c in inject.call_args_list], [True, False])
+        service._on_remote_input(focus(2), settings)
+        self.assertFalse(service._input_session.active)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows SendInput structure")
+    def test_mobile_utf16_and_extended_keys_use_recording_sink(self):
+        from backend.input_injection.windows import send_input as win
+
+        injector = win.SendInputInjector()
+        with patch.object(injector, "_send", return_value=True) as sink:
+            injector.inject(InputEvent(EventType.TEXT, text="中😀"))
+            items = [call.args[0].union.ki for call in sink.call_args_list]
+            self.assertEqual([k.wScan for k in items], [0x4E2D] * 2 + [0xD83D] * 2 + [0xDE00] * 2)
+            self.assertEqual(
+                [bool(k.dwFlags & win.KEYEVENTF_KEYUP) for k in items], [False, True] * 3
+            )
+            injector.inject(
+                InputEvent(EventType.KEY, key_code=37, pressed=True, extra={"extended": True})
+            )
+            self.assertTrue(sink.call_args.args[0].union.ki.dwFlags & win.KEYEVENTF_EXTENDEDKEY)
+
     def test_timeout_recovery_measures_first_success_once(self):
         host = InputSession(lambda e: e.x > 0)
         with patch("backend.input_injection.session.time.monotonic", return_value=10) as clock:
