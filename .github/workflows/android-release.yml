@@ -24,7 +24,9 @@ jobs:
           java-version: '17'
           cache: gradle
       - run: python -m scripts.release check
-      - run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Ensure Android SDK 35 is installed
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0'
       - name: Test and sign both release formats
         working-directory: frontend/android
         env:
