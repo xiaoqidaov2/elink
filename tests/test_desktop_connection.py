@@ -909,6 +909,7 @@ class CodecConnectionTests(unittest.TestCase):
         self.assertFalse(ready["live_settings"])
         settings = self.host_media.starts[-1]
         self.assertTrue(settings.mobile_session)
+        self.assertEqual(settings.mobile_audio, samples[kind].get("mobile_audio_v1", False))
         self.assertFalse(
             settings.allow_inject or settings.clipboard_enabled or settings.gamepad_enabled
         )

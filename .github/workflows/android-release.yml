@@ -1,0 +1,52 @@
+name: Android Release
+on:
+  workflow_call:
+    secrets:
+      keystore: {required: true}
+      store_password: {required: true}
+      key_alias: {required: true}
+      key_password: {required: true}
+permissions:
+  contents: read
+jobs:
+  signed:
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - run: python -m scripts.release check
+      - run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Test and sign both release formats
+        working-directory: frontend/android
+        env:
+          KEYSTORE_DATA: ${{ secrets.keystore }}
+          ELINK_ANDROID_STORE_PASSWORD: ${{ secrets.store_password }}
+          ELINK_ANDROID_KEY_ALIAS: ${{ secrets.key_alias }}
+          ELINK_ANDROID_KEY_PASSWORD: ${{ secrets.key_password }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export ELINK_ANDROID_KEYSTORE="$RUNNER_TEMP/elink-release.jks"
+          trap 'rm -f -- "$ELINK_ANDROID_KEYSTORE"' EXIT
+          test -n "$KEYSTORE_DATA" && test -n "$ELINK_ANDROID_STORE_PASSWORD" && test -n "$ELINK_ANDROID_KEY_ALIAS" && test -n "$ELINK_ANDROID_KEY_PASSWORD" || exit 1
+          printf %s "$KEYSTORE_DATA" | base64 --decode > "$ELINK_ANDROID_KEYSTORE"
+          unset KEYSTORE_DATA
+          ./gradlew --no-daemon testDebugUnitTest assembleRelease bundleRelease
+      - name: Verify APK, bundle, signing identity and checksums
+        env:
+          ELINK_ANDROID_CERT_SHA256: ${{ vars.ELINK_ANDROID_CERT_SHA256 }}
+        run: python -m scripts.package_android
+      - uses: actions/upload-artifact@v4
+        with:
+          name: elink-android-universal
+          path: out/artifacts/elink-android-universal/
+          if-no-files-found: error

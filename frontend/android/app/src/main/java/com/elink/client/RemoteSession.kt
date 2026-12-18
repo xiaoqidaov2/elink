@@ -22,8 +22,18 @@ internal class Negotiation(val local: String, val peer: Peer, val requested: Boo
         private set
     var active = false
         private set
-    private val picture = buildJsonObject {
-        put("width", 1280); put("height", 720); put("fps", 30); put("bitrate_kbps", 4000)
+    var initial = Picture()
+    var actual = Picture()
+        private set
+    var touch = false
+        private set
+    var audio = false
+        private set
+    var adjustable = false
+        private set
+    fun pictureChange(seq: Long, picture: Picture): ByteArray {
+        check(active && adjustable && seq > 0)
+        return frame("mobile_picture") { put("seq", seq); put("picture", picture.json()) }
     }
 
     fun frame(kind: String, fields: JsonObjectBuilder.() -> Unit = {}): ByteArray {
@@ -38,8 +48,9 @@ internal class Negotiation(val local: String, val peer: Peer, val requested: Boo
     fun request(pinned: Boolean = false): ByteArray {
         check(peer.remoteError == null && peer.id != local)
         return frame("request") {
-            put("mobile_session_v1", true); put("pinned", pinned)
-            put("control", requested); put("picture", picture)
+            put("mobile_session_v1", true); put("mobile_audio_v1", true); put("pinned", pinned)
+            put("control", requested); put("picture", initial.json())
+            put("mobile_picture_v1", true); put("mobile_touch_v1", requested)
             put("transport", "webrtc"); put("codec_selection", true)
         }
     }
@@ -64,7 +75,7 @@ internal class Negotiation(val local: String, val peer: Peer, val requested: Boo
         revision++
         ready = false
         return frame("select") {
-            put("transport", "webrtc"); put("picture", picture); put("selection", selection())
+            put("transport", "webrtc"); put("picture", initial.json()); put("selection", selection())
             putJsonObject("preference") { put("codec", "h264"); put("encoder", "auto"); put("decoder", "h264_mediacodec") }
             putJsonObject("capabilities") {
                 putJsonObject("decoders") {
@@ -77,14 +88,10 @@ internal class Negotiation(val local: String, val peer: Peer, val requested: Boo
         require(!ready && revision > 0 && m["revision"] == JsonPrimitive(revision))
         require(m["mobile_session_v1"] == JsonPrimitive(true) && m["transport"] == JsonPrimitive("webrtc"))
         require(m["selection"] == selection())
-        val actual = m.getValue("picture").jsonObject
-        for ((key, range) in listOf("width" to 320..1280, "height" to 240..720)) {
-            val dim = actual.getValue(key).jsonPrimitive
-            require(!dim.isString && dim.int in range && dim.int % 2 == 0)
-        }
-        val fps = actual.getValue("fps").jsonPrimitive
-        val rate = actual.getValue("bitrate_kbps").jsonPrimitive
-        require(!fps.isString && fps.double in 5.0..30.0 && !rate.isString && rate.int in 300..4000)
+        actual = Picture.read(m.getValue("picture").jsonObject)
+        audio = m["mobile_audio_v1"] == JsonPrimitive(true)
+        adjustable = m["mobile_picture_v1"] == JsonPrimitive(true)
+        touch = permitted && m["control"] == JsonPrimitive(true) && m["mobile_touch_v1"] == JsonPrimitive(true)
         permitted = permitted && m["control"] == JsonPrimitive(true)
         text = permitted && m["text_input"] == JsonPrimitive(true)
         ready = true
@@ -131,6 +138,51 @@ internal class RemoteSession(
         private set
     var controlling by mutableStateOf(false)
         private set
+    val prefs = AppSettings(context)
+    var volume by mutableIntStateOf(prefs.volume)
+        private set
+    var sound by mutableStateOf("等待声音协商")
+        private set
+    var runtimeInfo by mutableStateOf("")
+        private set
+    var metrics by mutableStateOf("等待首帧统计")
+        private set
+    var touchAvailable by mutableStateOf(false)
+        private set
+    var touchError by mutableStateOf("")
+        private set
+    val canAdjust get() = wire.adjustable
+    val canPlay get() = wire.audio
+    var quality by mutableStateOf(DisplaySettings())
+        private set
+    var actual by mutableStateOf(Picture())
+        private set
+    var qualityStatus by mutableStateOf("")
+        private set
+    var applying by mutableStateOf(false)
+        private set
+    private var pendingQuality = DisplaySettings()
+    private var changeSeq = 0L
+    private var profiles = emptyList<DecoderProfile>()
+    fun supports(value: DisplaySettings): Boolean {
+        val p = value.resolve()
+        return profiles.isEmpty() || profiles.any { (p.height to p.fps) in it.supported }
+    }
+    fun configure(value: DisplaySettings) {
+        if (!canAdjust || !showing || applying || !supports(value) || stopping || closed) return
+        pendingQuality = value
+        applying = true
+        qualityStatus = "正在应用…"
+        send(wire.pictureChange(++changeSeq, value.resolve()))
+    }
+    fun changeVolume(level: Int) {
+        volume = level.coerceIn(0,100)
+        prefs.volume = volume
+        updatePlayback()
+    }
+    private fun updatePlayback() {
+        rtc?.setPlayback(canPlay, volume, foreground && showing && !stopping)
+    }
     val textAllowed get() = wire.text && controlling
     val input = InputChannel { label, bytes ->
         val ok = try {
@@ -145,9 +197,20 @@ internal class RemoteSession(
     }
 
     fun start() {
+        input.onTouchFailure = {
+            touchAvailable = false
+            touchError = "电脑触控注入失败，已切回屏幕触控"
+        }
         deadline(15000, "加密连接超时")
         scope.launch {
             try {
+                profiles = withContext(Dispatchers.Default) { runCatching { DecoderProfile.probe() }.getOrDefault(emptyList()) }
+                if (!supports(DisplaySettings())) {
+                    val best = profiles.flatMap { it.supported }.maxByOrNull { it.first * it.second }
+                        ?: error("本机不支持移动会话的 H.264 规格")
+                    quality = DisplaySettings(best.first, best.second)
+                    wire.initial = quality.resolve()
+                }
                 val socket = withContext(Dispatchers.IO) { tls.connect() }
                 connected = true
                 val output = socket.outputStream
@@ -177,7 +240,7 @@ internal class RemoteSession(
             } catch (_: java.io.IOException) {
                 finish(if (stopping) "已断开连接" else "连接失败或电脑已断开")
             } catch (e: IllegalStateException) {
-                finish(e.message?.takeIf { it == "电脑没有可用的 H.264 编码器" } ?: "连接协商失败")
+                finish(e.message?.takeIf { it.contains("H.264") } ?: "连接协商失败")
             } catch (_: Exception) {
                 finish("连接协商失败，请检查双方版本与解码能力")
             }
@@ -188,6 +251,7 @@ internal class RemoteSession(
                 delay(50)
                 input.flushMotion()
                 if (++tick % 10 == 0) input.heartbeat()
+                if (tick % 40 == 0 && showing && foreground) rtc?.poll()
             }
         }
     }
@@ -213,7 +277,7 @@ internal class RemoteSession(
             channels = false
             renderer = null
             rtc?.close()
-            rtc = RtcReceiver(context, answer = { sdp ->
+            rtc = RtcReceiver(context, profiles = profiles, stats = { metrics = it }, sound = { sound = it }, answer = { sdp ->
                 send(wire.frame("rtc") { putJsonObject("description") { put("type", "answer"); put("sdp", sdp) } })
             }, rendered = {
                 if (!stopping && offered && !showing) {
@@ -222,10 +286,12 @@ internal class RemoteSession(
                     deadline(10000, "数据通道未能建立")
                     send(wire.frame("active"))
                     updateFocus()
+                    val saved = prefs.picture
+                    if (canAdjust && saved != quality && supports(saved)) configure(saved)
                 }
             }, dimensions = { w, h, rotation ->
                 video = VideoGeometry(w, h, rotation)
-            }, opened = { channels = true; updateFocus() }, feedback = input::feedback,
+            }, opened = { channels = true; updateFocus() }, feedback = ::feedback,
                 failure = { if (!stopping && !closed) finish(it) })
             rtc!!.prepare()
             renderer = rtc!!.view
@@ -238,6 +304,18 @@ internal class RemoteSession(
         } catch (_: Exception) {
             finish("初始化 WebRTC 失败")
         }
+    }
+    private fun feedback(bytes: ByteArray) {
+        val frame = ControlFrame.decode(bytes)
+        if (frame["name"] != JsonPrimitive("host_stats")) {
+            input.feedback(frame)
+            return
+        }
+        val args = frame["args"] as? JsonObject ?: return
+        val video = args["video"] as? JsonObject ?: return
+        fun value(key: String) = (video[key] as? JsonPrimitive)?.doubleOrNull?.toInt()?.toString() ?: "—"
+        val rtt = (args["rtt_ms"] as? JsonPrimitive)?.doubleOrNull?.toInt()?.toString() ?: "—"
+        runtimeInfo = "运行目标 ${value("effective_fps")} fps · ${value("effective_kbps")} kbps · RTT $rtt ms"
     }
     private fun handle(m: JsonObject) {
         val kind = m.getValue("kind").jsonPrimitive.content
@@ -274,6 +352,10 @@ internal class RemoteSession(
             }
             "ready" -> {
                 wire.accept(m)
+                touchAvailable = wire.touch
+                actual = wire.actual
+                sound = if (canPlay) "等待系统声音" else "电脑未协商系统声音"
+                updatePlayback()
                 status = "等待桌面首帧…"
             }
             "rtc" -> {
@@ -283,6 +365,17 @@ internal class RemoteSession(
                 offered = true
                 rtc!!.offer(desc.getValue("sdp").jsonPrimitive.content)
             }
+            "mobile_applied" -> {
+                if (!applying || m["revision"] != JsonPrimitive(wire.revision) || m["seq"] != JsonPrimitive(changeSeq)) return
+                applying = false
+                val result = runCatching { Picture.read(m.getValue("picture").jsonObject) }.getOrNull()
+                if (result != null && m["message"] == JsonPrimitive("")) {
+                    actual = result
+                    quality = pendingQuality
+                    prefs.picture = quality
+                    qualityStatus = "已应用"
+                } else qualityStatus = "调整失败，保留上次画质"
+            }
             "remembered" -> if (wire.active && confirmed) tls.remember()
             "mode" -> {
                 val control = m["control"]
@@ -291,6 +384,7 @@ internal class RemoteSession(
             }
             "bye" -> {
                 stopping = true
+                updatePlayback()
                 controlling = false
                 input.stop()
                 send(wire.frame("bye_ack"))
@@ -303,6 +397,7 @@ internal class RemoteSession(
     fun foreground(value: Boolean) { foreground = value; updateFocus() }
     private fun updateFocus() {
         if (closed || stopping) return
+        updatePlayback()
         controlling = foreground && showing && wire.control && channels
         if (controlling) input.start(wire.text) else input.stop()
         if (showing && !channels) status = "正在建立数据通道…"
@@ -320,6 +415,7 @@ internal class RemoteSession(
         if (closed || stopping) return
         if (!connected) return finish("已取消连接")
         stopping = true
+        updatePlayback()
         controlling = false
         input.stop()
         send(wire.frame("bye"))

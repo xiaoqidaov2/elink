@@ -45,9 +45,18 @@ internal class RemoteCanvas(context: Context, private val session: RemoteSession
     private val input = session.input
     private val pointer = PointerInput(input, ViewConfiguration.get(context).scaledTouchSlop,
         ViewConfiguration.getLongPressTimeout(), 36f * resources.displayMetrics.density)
+    private val touch = TouchInput(input)
+    var inputMode: InputMode = InputMode.SCREEN_TOUCH
+        set(value) {
+            if (field != value) {
+                pointer.cancel(); touch.cancel()
+                input.releaseKeys()
+                field = value
+            }
+        }
     private val ime get() = context.getSystemService(InputMethodManager::class.java)
     var geometry = session.video
-        set(value) { if (field != value) pointer.cancel(); field = value }
+        set(value) { if (field != value) { pointer.cancel(); touch.cancel() }; field = value }
     init {
         isFocusableInTouchMode = true
         isFocusable = true
@@ -57,20 +66,30 @@ internal class RemoteCanvas(context: Context, private val session: RemoteSession
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) requestFocus()
-        return pointer.onEvent(event, geometry, width, height)
+        if (event.isFromSource(InputDevice.SOURCE_MOUSE) && inputMode != InputMode.POINTER) return false
+        pointer.directDrag = inputMode == InputMode.SCREEN_TOUCH
+        return if (inputMode == InputMode.TABLET_TOUCH) {
+            touch.onEvent(event, geometry, width, height)
+        } else {
+            pointer.onEvent(event, geometry, width, height)
+        }
     }
-    override fun onGenericMotionEvent(event: MotionEvent) = pointer.onEvent(event, geometry, width, height)
-    override fun onHoverEvent(event: MotionEvent) = pointer.onEvent(event, geometry, width, height)
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        return if (inputMode == InputMode.POINTER) pointer.onEvent(event, geometry, width, height) else false
+    }
+    override fun onHoverEvent(event: MotionEvent): Boolean {
+        return if (inputMode == InputMode.POINTER) pointer.onEvent(event, geometry, width, height) else false
+    }
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        pointer.cancel()
+        pointer.cancel(); touch.cancel()
         input.releaseKeys()
     }
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
-        if (!hasWindowFocus) pointer.cancel()
+        if (!hasWindowFocus) { pointer.cancel(); touch.cancel() }
     }
     override fun onDetachedFromWindow() {
-        pointer.cancel(); input.releaseKeys(); hideKeyboard()
+        pointer.cancel(); touch.cancel(); input.releaseKeys(); hideKeyboard()
         super.onDetachedFromWindow()
     }
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

@@ -5,6 +5,8 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -43,7 +45,7 @@ class MainActivity : ComponentActivity() {
 private fun Devices(local: String) {
     var session by remember { mutableStateOf<RemoteSession?>(null) }
     var status by remember { mutableStateOf("") }
-    val activity = LocalContext.current
+    val activity = LocalContext.current as MainActivity
     session?.let {
         RemoteScreen(it)
         return
@@ -54,6 +56,12 @@ private fun Devices(local: String) {
     var peers by remember { mutableStateOf(emptyList<Peer>()) }
     var pending by remember { mutableStateOf<Peer?>(null) }
     var discoveryError by remember { mutableStateOf("") }
+    var updateMessage by remember { mutableStateOf("") }
+    var offeredUpdate by remember { mutableStateOf<AndroidUpdate?>(null) }
+    var updateJob by remember { mutableStateOf<Job?>(null) }
+    val current = remember { activity.packageManager.getPackageInfo(activity.packageName, 0).versionName }
+    var checkingUpdate by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
 
     LaunchedEffect(lifecycle, refresh) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -103,8 +111,25 @@ private fun Devices(local: String) {
     Surface(Modifier.fillMaxSize()) {
         Column(Modifier.safeDrawingPadding().padding(horizontal = 20.dp)) {
             Row(Modifier.fillMaxWidth().height(64.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("Elink", style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.primary)
+                Text("Elink $current", style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.weight(1f))
+                TextButton(enabled = !checkingUpdate, onClick = {
+                    checkingUpdate = true
+                    updateMessage = "正在检查更新…"
+                    updateJob = scope.launch {
+                        try {
+                            offeredUpdate = UpdateClient.check(activity)
+                            updateMessage = if (offeredUpdate == null) "当前已是最新版本" else ""
+                        } catch (e: CancellationException) {
+                            updateMessage = "已取消更新"
+                            throw e
+                        } catch (e: Exception) {
+                            updateMessage = e.message ?: "检查更新失败"
+                        } finally {
+                            checkingUpdate = false
+                        }
+                    }
+                }) { Text(if (checkingUpdate) "检查中" else "检查更新") }
                 IconButton(onClick = { refresh++; status = "" }, enabled = pending == null) {
                     Icon(Icons.Default.Refresh, contentDescription = "刷新设备")
                 }
@@ -112,6 +137,9 @@ private fun Devices(local: String) {
             Text("局域网设备", style = MaterialTheme.typography.titleMedium)
             if (discoveryError.isNotEmpty()) Text(discoveryError, color = MaterialTheme.colorScheme.error)
             if (status.isNotEmpty()) Text(status, Modifier.padding(vertical = 12.dp))
+            if (checkingUpdate) TextButton({ updateJob?.cancel() }) { Text("取消更新") }
+            if (updateMessage.isNotEmpty()) Text(updateMessage, Modifier.padding(vertical = 6.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
             pending?.let { target ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -154,5 +182,34 @@ private fun Devices(local: String) {
                 }
             }
         }
+    }
+    offeredUpdate?.let { update ->
+        AlertDialog(
+            onDismissRequest = { offeredUpdate = null },
+            title = { Text("发现 Elink ${update.version}") },
+            text = { Text("当前 $current → ${update.version} · ${update.size / 1024} KiB\nSHA-256：${update.sha256}\n\n${update.notes}",
+                Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = {
+                TextButton(onClick = {
+                    offeredUpdate = null
+                    updateMessage = "正在下载并校验安装包…"
+                    checkingUpdate = true
+                    updateJob = scope.launch {
+                        try {
+                            UpdateClient.downloadAndInstall(activity, update)
+                            updateMessage = "已交给 Android 安装器继续处理"
+                        } catch (e: CancellationException) {
+                            updateMessage = "已取消更新"
+                            throw e
+                        } catch (e: Exception) {
+                            updateMessage = e.message ?: "安装更新失败"
+                        } finally {
+                            checkingUpdate = false
+                        }
+                    }
+                }) { Text("下载并安装") }
+            },
+            dismissButton = { TextButton(onClick = { offeredUpdate = null }) { Text("稍后") } }
+        )
     }
 }

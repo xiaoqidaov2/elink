@@ -829,6 +829,12 @@ class SessionService(QObject):
     def actual_capture(self):
         return getattr(getattr(self._pipeline, "capture", None), "backend", "")
 
+    def mobile_picture(self, picture: dict) -> dict:
+        if not self._host_live or not self._host_live.mobile_session or not self._capture_region:
+            raise ValueError("无法确定当前屏幕范围")
+        width, height = mobile_dimensions(picture["width"], picture["height"], self._capture_region)
+        return dict(picture, width=width, height=height)
+
     def update_live(self, revision, picture, selection, viewer=None, *, capture_backend=None):
         if self._live_worker is not None and self._live_worker.is_alive():
             raise RuntimeError("正在应用上一组设置")
@@ -1382,6 +1388,13 @@ class SessionService(QObject):
             self._input_failure(exc)
             return False
 
+    def mobile_touch_available(self) -> bool:
+        return (
+            detect().is_windows
+            and self._ensure_remote_injector()
+            and self._injector.touch_available()
+        )
+
     def _inject_remote_input(self, event: InputEvent) -> bool:
         if not self._ensure_remote_injector():
             return False
@@ -1704,6 +1717,14 @@ def _display_region(index: int) -> tuple[int, int, int, int] | None:
     return chosen.region
 
 
+def mobile_dimensions(width: int, height: int, region: tuple) -> tuple[int, int]:
+    scale = min(1.0, width / region[2], height / region[3])
+    width, height = (round(side * scale) & ~1 for side in region[2:])
+    if width < 320 or height < 240:
+        raise ValueError("所选屏幕比例超出移动会话支持范围")
+    return width, height
+
+
 def _host_config(settings: HostSettings, portal_size=None) -> tuple[AppConfig, list]:
     region = (0, 0, *portal_size) if portal_size else _display_region(settings.display_index)
     config = AppConfig(mode="send")
@@ -1731,7 +1752,9 @@ def _host_config(settings: HostSettings, portal_size=None) -> tuple[AppConfig, l
     config.transport.kind = settings.transport
     config.transport.path = settings.file_path
     config.audio.enabled = (
-        detect().is_windows and settings.transport != "file" and not settings.mobile_session
+        detect().is_windows
+        and settings.transport != "file"
+        and (not settings.mobile_session or settings.mobile_audio)
     )
     config.validate()
 
@@ -1740,11 +1763,7 @@ def _host_config(settings: HostSettings, portal_size=None) -> tuple[AppConfig, l
         width = min(settings.width, region[2]) & ~1
         height = min(settings.height, region[3]) & ~1
         if settings.mobile_session:
-            # Keep the entire monitor in the negotiated box, including 4:3 and portrait screens.
-            scale = min(width / region[2], height / region[3])
-            width, height = (round(side * scale) & ~1 for side in region[2:])
-            if width < 320 or height < 240:
-                raise ValueError("所选屏幕比例超出移动会话支持范围")
+            width, height = mobile_dimensions(width, height, region)
         config.encode.width, config.encode.height = width, height
         config.capture.width, config.capture.height = width, height
         if detect().is_windows and (width, height) != (region[2], region[3]):

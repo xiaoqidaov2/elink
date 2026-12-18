@@ -444,6 +444,9 @@ class RtcSession:
                 self.service._inject_remote_input,
                 notify=self.control.send_command,
                 allow_text=self.settings.mobile_session and detect().is_windows,
+                allow_touch=self.settings.mobile_session
+                and self.settings.mobile_touch
+                and detect().is_windows,
             )
             self.control.on_message(
                 lambda event: self.service._on_remote_input(event, self.settings)
@@ -484,7 +487,9 @@ class RtcSession:
             sender = self.pc.addTrack(video)
             sender._RTCRtpSender__encoder = SelectedEncoder(self.encoder, stats, self.fail, video)
             self._encode_ahead = EncodeAhead(sender)
-            if detect().is_windows and not self.settings.mobile_session:
+            if detect().is_windows and (
+                not self.settings.mobile_session or self.settings.mobile_audio
+            ):
                 self.tracks.append(
                     LoopbackTrack(
                         lambda exc: self.service.log.emit(f"系统声音采集不可用：{exc}", "warn")

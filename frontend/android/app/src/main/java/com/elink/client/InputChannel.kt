@@ -27,12 +27,21 @@ internal data class Position(val x: Int, val y: Int) {
     init { require(x in 0..65535 && y in 0..65535) }
 }
 
+internal data class TouchContact(val id: Int, val x: Int, val y: Int, val phase: String) {
+    init {
+        require(id in 0..31 && x in 0..65535 && y in 0..65535)
+        require(phase in setOf("down", "move", "up", "cancel"))
+    }
+}
+
 internal fun extendedKey(vk: Int) = vk in 33..40 || vk == 46
 
 /** Main-thread only. The input epoch is independent of the video revision. */
 internal class InputChannel(private val write: (String, ByteBuffer) -> Boolean) {
     private var epoch = 0L
     private var sequence = 0L
+    private var touchSequence = 0L
+    var onTouchFailure: () -> Unit = {}
     private var position: Position? = null
     private val keys = linkedSetOf<Pair<Int, Boolean>>()
     private val buttons = linkedSetOf<Int>()
@@ -70,9 +79,9 @@ internal class InputChannel(private val write: (String, ByteBuffer) -> Boolean) 
         if (active) focus(true)
     }
 
-    fun feedback(bytes: ByteArray) {
+    fun feedback(bytes: ByteArray) = feedback(ControlFrame.decode(bytes))
+    fun feedback(msg: JsonObject) {
         if (!active) return
-        val msg = ControlFrame.decode(bytes)
         if (msg["kind"] != JsonPrimitive("command")) return
         val args = msg["args"] as? JsonObject ?: return
         val name = msg["name"]?.jsonPrimitive?.content
@@ -88,6 +97,7 @@ internal class InputChannel(private val write: (String, ByteBuffer) -> Boolean) 
                     reset(); recovering = true; start(textAllowed)
                 }
                 "input_ready" -> recovering = false
+                "touch_failed" -> onTouchFailure()
             }
         }
     }
@@ -124,6 +134,29 @@ internal class InputChannel(private val write: (String, ByteBuffer) -> Boolean) 
         if (!active) return
         if (down) buttons.add(button) else buttons.remove(button)
         event("mouse_button") { put("button", button); put("pressed", down) }
+    }
+
+    fun touch(contacts: List<TouchContact>) {
+        if (!active || recovering || contacts.isEmpty() || contacts.size > 10) return
+        val ids = contacts.map { it.id }
+        if (ids.toSet().size != ids.size) return
+        send(buildJsonObject {
+            put("kind", "input"); put("event_type", "touch")
+            putJsonObject("extra") {
+                put("epoch", epoch)
+                put("touch_seq", ++touchSequence)
+                putJsonArray("contacts") {
+                    contacts.forEach { contact ->
+                        add(buildJsonObject {
+                            put("id", contact.id)
+                            put("x", contact.x)
+                            put("y", contact.y)
+                            put("phase", contact.phase)
+                        })
+                    }
+                }
+            }
+        })
     }
 
     fun scroll(delta: Int) {

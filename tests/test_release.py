@@ -35,10 +35,10 @@ class ReleaseTests(unittest.TestCase):
             system_ffmpeg_excluded=True,
         )
         for system, items in release.PLATFORMS.items():
-            directory = self.root / f"elink-{system}-x64"
+            directory = self.root / f"elink-{release.platform_id(system)}"
             directory.mkdir()
             report = dict(
-                platform=f"{system}-x64",
+                platform=release.platform_id(system),
                 version="1.2.3",
                 commit="abc",
                 run_id="42",
@@ -47,6 +47,14 @@ class ReleaseTests(unittest.TestCase):
                 deb_test=test,
                 bundled_ffmpeg={"sha256": "abc"},
             )
+            if system == "android":
+                report.update(
+                    application_id="com.elink.client",
+                    signed=True,
+                    version_code=3,
+                    abis=["arm64-v8a"],
+                    certificate_sha256="a" * 64,
+                )
             lines = []
             for key, suffix in items.items():
                 path = directory / f"Elink-1.2.3-{suffix}"
@@ -94,7 +102,7 @@ class ReleaseTests(unittest.TestCase):
             )
             for p in self.output.iterdir()
         ]
-        self.assertEqual(len(assets), 6)
+        self.assertEqual(len(assets), 8)
         run = dict(head_sha="abc", id=42, run_attempt=1, html_url="run")
         entry = dict(
             tag_name="v1.2.3",

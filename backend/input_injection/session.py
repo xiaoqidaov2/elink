@@ -18,9 +18,17 @@ def _integer(value, low: int, high: int) -> bool:
 
 class InputSession:
     def __init__(
-        self, inject, *, timeout_s: float = 2.0, notify=None, allow_text: bool = False
+        self,
+        inject,
+        *,
+        timeout_s: float = 2.0,
+        notify=None,
+        allow_text: bool = False,
+        allow_touch: bool = False,
     ) -> None:
         self._allow_text = allow_text
+        self._allow_touch = allow_touch
+        self._touch_seq = 0
         self._inject = inject
         self._notify = notify
         self._expired = False
@@ -30,6 +38,7 @@ class InputSession:
         self._received = self._applied = self._stale = self._reordered = 0
         self._lock = threading.RLock()
         self._held: dict[tuple, InputEvent] = {}
+        self._touch_contacts: dict[int, dict] = {}
         self.timeout_s = timeout_s
         self.epoch = -1
         self.active = False
@@ -55,6 +64,7 @@ class InputSession:
                 if epoch != self.epoch or not active:
                     expired_at = self._expired_at
                     self.release()
+                    self._touch_seq = 0
                     self._motion_seq = 0
                     self._motion_total = [0, 0]
                     if active and message.args.get("recover") is True and expired_at is not None:
@@ -150,6 +160,37 @@ class InputSession:
             elif kind == EventType.MOUSE_WHEEL:
                 if not _integer(message.delta, -12000, 12000):
                     return False
+            elif kind == EventType.TOUCH:
+                seq = message.extra.get("touch_seq")
+                if not self._allow_touch or not _integer(seq, self._touch_seq + 1, 2**53):
+                    return False
+                contacts = message.extra.get("contacts")
+                if not isinstance(contacts, list) or not 1 <= len(contacts) <= 10:
+                    return False
+                ids = set()
+                for contact in contacts:
+                    if not isinstance(contact, dict):
+                        return False
+                    identifier, x, y, phase = (
+                        contact.get("id"),
+                        contact.get("x"),
+                        contact.get("y"),
+                        contact.get("phase"),
+                    )
+                    if (
+                        not _integer(identifier, 0, 31)
+                        or identifier in ids
+                        or not _integer(x, 0, 65535)
+                        or not _integer(y, 0, 65535)
+                        or not isinstance(phase, str)
+                        or (phase == "down") == (identifier in self._touch_contacts)
+                        or phase not in {"down", "move", "up", "cancel"}
+                    ):
+                        return False
+                    ids.add(identifier)
+                if self._touch_contacts.keys() - ids:
+                    return False
+                self._touch_seq = seq
             else:
                 return False
             # Record downs before injection: partial OS failures must also be released.
@@ -157,7 +198,25 @@ class InputSession:
                 self._held[key] = replace(
                     message, pressed=False, extra={**message.extra, "positioned": True}
                 )
-            result = self._inject(message)
+            if kind == EventType.TOUCH:
+                try:
+                    result = self._inject(message)
+                except Exception:
+                    logger.warning("原生触控不可用", exc_info=True)
+                    result = False
+                if not result:
+                    self._allow_touch = False
+                    if self._notify:
+                        self._notify(ControlCommand("touch_failed", {"epoch": self.epoch}))
+                    return False
+                for contact in contacts:
+                    identifier = contact["id"]
+                    if contact["phase"] in {"up", "cancel"}:
+                        self._touch_contacts.pop(identifier, None)
+                    else:
+                        self._touch_contacts[identifier] = dict(contact)
+            else:
+                result = self._inject(message)
             if kind == EventType.MOUSE_MOVE and result:
                 self._applied += 1
                 self._applied_seq = self._motion_seq
@@ -206,6 +265,23 @@ class InputSession:
             self._expired_at = self._recovered_at = self._recovery = None
             self.active = False
             first_error = None
+            if self._touch_contacts:
+                try:
+                    self._inject(
+                        InputEvent(
+                            event_type=EventType.TOUCH,
+                            extra={
+                                "contacts": [
+                                    {**contact, "phase": "cancel"}
+                                    for contact in self._touch_contacts.values()
+                                ]
+                            },
+                        )
+                    )
+                except Exception as exc:
+                    first_error = exc
+                finally:
+                    self._touch_contacts.clear()
             for key, event in list(self._held.items()):
                 try:
                     self._inject(event)

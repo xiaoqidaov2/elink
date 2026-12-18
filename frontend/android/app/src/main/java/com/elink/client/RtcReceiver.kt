@@ -1,6 +1,7 @@
 package com.elink.client
 
 import android.content.Context
+import android.os.SystemClock
 import android.os.Handler
 import android.os.Looper
 import java.nio.ByteBuffer
@@ -14,6 +15,9 @@ internal class RtcReceiver(
     private val dimensions: (Int, Int, Int) -> Unit,
     private val opened: () -> Unit,
     private val feedback: (ByteArray) -> Unit,
+    private val profiles: List<DecoderProfile>,
+    private val stats: (String) -> Unit,
+    private val sound: (String) -> Unit,
     private val failure: (String) -> Unit
 ) : PeerConnection.Observer {
     private val main = Handler(Looper.getMainLooper())
@@ -22,6 +26,27 @@ internal class RtcReceiver(
     private var localSet = false
     private var gathered = false
     private var track: VideoTrack? = null
+    private val audio = AudioReceiver(sound)
+    private var audioAllowed = false
+    private var started = 0L
+    private var firstMs = -1L
+    private var previousAt = 0L
+    private var previousDecoded = 0L
+    private var renderedCount = 0L
+    private var collecting = false
+    private var playing = false
+    private var previousAudio = 0L
+    private var silentPolls = 0
+    private val presentation = object : EglRenderer.FrameListener {
+        override fun onFrame(bitmap: android.graphics.Bitmap?) = post {
+            renderedCount++
+            if (firstMs < 0 && started > 0) {
+                firstMs = SystemClock.elapsedRealtime() - started
+                rendered()
+            }
+            view?.addFrameListener(this, 0f)
+        }
+    }
     private var egl: EglBase? = null
     private var factory: PeerConnectionFactory? = null
     private var pc: PeerConnection? = null
@@ -57,16 +82,21 @@ internal class RtcReceiver(
         })
         renderer.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
         // Scale zero signals presentation without copying a bitmap of the desktop.
-        renderer.addFrameListener({ post { rendered() } }, 0f)
+        renderer.addFrameListener(presentation, 0f)
+        renderer.setEnableHardwareScaler(true)
     }
 
     fun offer(sdp: String) {
         check(pc == null && sdp.length in 1..100000)
         val config = PeerConnection.RTCConfiguration(emptyList()).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            audioJitterBufferFastAccelerate = true
         }
         val connection = checkNotNull(factory?.createPeerConnection(config, this))
         pc = connection
+        connection.setAudioPlayout(false)
+        started = SystemClock.elapsedRealtime()
+        previousAt = started
         connection.setRemoteDescription(object : DescriptionObserver() {
             override fun onSetSuccess() = post {
                 connection.createAnswer(object : DescriptionObserver() {
@@ -108,14 +138,62 @@ internal class RtcReceiver(
         }
     }
     override fun onTrack(transceiver: RtpTransceiver) {
-        val video = transceiver.receiver.track() as? VideoTrack ?: return
-        post {
-            check(track == null)
-            track = video
-            video.addSink(checkNotNull(view))
+        when (val remoteTrack = transceiver.receiver.track()) {
+            is VideoTrack -> post {
+                check(track == null)
+                track = remoteTrack
+                remoteTrack.addSink(checkNotNull(view))
+            }
+            is AudioTrack -> post {
+                if (audioAllowed) audio.attach(remoteTrack) else remoteTrack.setEnabled(false)
+            }
         }
     }
+    fun setPlayback(allowed: Boolean, level: Int, foreground: Boolean) {
+        audioAllowed = allowed
+        playing = allowed && foreground && level > 0
+        audio.update(level, playing)
+        runCatching { pc?.setAudioPlayout(playing) }.onFailure { sound("系统声音不可用") }
+    }
+    fun poll() {
+        val current = pc ?: return
+        if (closed || collecting) return
+        collecting = true
+        current.getStats(RTCStatsCollectorCallback { report -> post {
+            collecting = false
+            val now = SystemClock.elapsedRealtime()
+            val elapsed = (now - previousAt).coerceAtLeast(1)
+            val inbound = report.statsMap.values.filter { it.type == "inbound-rtp" }.map { it.members }
+            if (playing) {
+                val bytes = (inbound.find { it["kind"] == "audio" }?.get("bytesReceived") as? Number)?.toLong() ?: 0L
+                if (bytes == previousAudio) silentPolls++ else {
+                    if (silentPolls >= 3) sound("声音已恢复")
+                    silentPolls = 0
+                }
+                if (silentPolls == 3) sound("未收到系统声音，继续显示画面")
+                previousAudio = bytes
+            }
+            val video = inbound.find { it["kind"] == "video" || it["mediaType"] == "video" } ?: return@post
+            fun number(key: String) = (video[key] as? Number)?.toDouble() ?: 0.0
+            val decoded = number("framesDecoded").toLong()
+            val name = video["decoderImplementation"]?.toString().orEmpty()
+            val match = profiles.firstOrNull { it.name.equals(name, true) }
+            val path = when {
+                name.contains("goldfish", true) || name.contains("ranchu", true) -> "模拟器 $name"
+                match?.hardware == true -> "硬解 $name"
+                match != null || name.contains("openh264", true) -> "软解（硬解不可用或已回退）$name"
+                else -> "解码路径未确认 $name"
+            }
+            val buffer = 1000 * number("jitterBufferDelay") / number("jitterBufferEmittedCount").coerceAtLeast(1.0)
+            stats("$path · 首帧 $firstMs ms\n解码 ${(decoded-previousDecoded)*1000/elapsed} / 渲染 ${renderedCount*1000/elapsed} fps · " +
+                "抖动 ${(number("jitter")*1000).toInt()} ms · 缓冲均值 ${buffer.toInt()} ms · 丢包 ${number("packetsLost").toLong()}")
+            previousAt = now
+            previousDecoded = decoded
+            renderedCount = 0
+        } })
+    }
     override fun onRemoveTrack(receiver: RtpReceiver) {
+        if (receiver.track() is AudioTrack) post { audio.detach(); sound("电脑已停止共享声音") }
         if (receiver.track() is VideoTrack) post { failure("电脑已停止共享画面") }
     }
     override fun onDataChannel(channel: DataChannel) {
@@ -155,6 +233,7 @@ internal class RtcReceiver(
         if (closed) return
         closed = true
         view?.let { track?.removeSink(it) }
+        audio.detach()
         channels.values.forEach { it.unregisterObserver(); it.dispose() }
         channels.clear()
         pc?.dispose()

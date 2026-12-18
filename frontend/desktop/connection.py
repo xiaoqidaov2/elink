@@ -65,6 +65,8 @@ class DesktopConnection(QObject):
         self._previous: dict | None = None
         self._control = True
         self._mobile = False
+        self._mobile_audio = self._mobile_touch = self._mobile_picture = False
+        self._picture_seq = 0
         self._mobile_answered = False
         self._approval = None
         self.access = AccessStore(user_settings.data_dir())
@@ -397,6 +399,8 @@ class DesktopConnection(QObject):
         self._tls = None
         self._incoming_format = None
         self._mobile = False
+        self._mobile_audio = self._mobile_touch = self._mobile_picture = False
+        self._picture_seq = 0
         self._mobile_answered = False
         self._remember = self._automatic = False
         self._visitor = ""
@@ -701,6 +705,14 @@ class DesktopConnection(QObject):
         ):
             raise ValueError("移动会话标识不匹配")
         if self._mobile:
+            if kind == "mobile_picture" and self._mobile_picture:
+                if (
+                    self.phase == "active"
+                    and type(message.get("revision")) is int
+                    and message["revision"] == self._revision
+                ):
+                    self._apply_mobile_picture(message)
+                return
             if kind not in {
                 "select",
                 "rtc",
@@ -837,7 +849,19 @@ class DesktopConnection(QObject):
                 )
             ):
                 raise ValueError("移动会话需要加密连接与编解码协商")
+            for feature in ("mobile_touch_v1", "mobile_picture_v1"):
+                value = message.get(feature, False)
+                if type(value) is not bool or (value and not mobile):
+                    raise ValueError("移动能力声明无效")
+            self._mobile_touch = message.get("mobile_touch_v1", False)
+            self._mobile_picture = message.get("mobile_picture_v1", False) and hasattr(
+                self.service, "mobile_picture"
+            )
+            mobile_audio = message.get("mobile_audio_v1", False)
+            if type(mobile_audio) is not bool or (mobile_audio and not mobile):
+                raise ValueError("移动音频能力声明无效")
             self._mobile = mobile
+            self._mobile_audio = mobile_audio
             self._picture = picture_settings(message["picture"])
             if not isinstance(message.get("control"), bool):
                 raise ValueError("会话模式无效")
@@ -1182,7 +1206,11 @@ class DesktopConnection(QObject):
                 )
             else:
                 self._failed_media(str(message.get("message", "画面接收失败")))
-        elif self.role == "host" and kind == "mode" and self.phase == "active":
+        elif (
+            self.role == "host"
+            and kind == "mode"
+            and (self.phase == "active" or (self._mobile and self.phase == "updating"))
+        ):
             if not isinstance(message.get("control"), bool):
                 raise ValueError("会话模式无效")
             self._control_granted = (
@@ -1233,6 +1261,8 @@ class DesktopConnection(QObject):
             else self.host.capture_backend,
             # A mobile viewer may take focus only after its first rendered frame.
             mobile_session=self._mobile,
+            mobile_audio=self._mobile_audio,
+            mobile_touch=self._mobile_touch and self._control_granted,
             allow_inject=self._control and not self._mobile,
             session_token=self._session_id,
             clipboard_enabled=self._control and not self._mobile and detect().is_windows,
@@ -1280,6 +1310,11 @@ class DesktopConnection(QObject):
                         "mobile_session_v1": True,
                         "control": self._control_granted,
                         "text_input": self._control_granted,
+                        "mobile_audio_v1": self._mobile_audio,
+                        "mobile_picture_v1": self._mobile_picture,
+                        "mobile_touch_v1": self._mobile_touch
+                        and self._control_granted
+                        and getattr(self.service, "mobile_touch_available", lambda: False)(),
                     }
                     if self._mobile
                     else {}
@@ -1445,6 +1480,30 @@ class DesktopConnection(QObject):
             self._started = time.monotonic()
             self.changed.emit()
 
+    def _apply_mobile_picture(self, message: dict) -> None:
+        seq = message.get("seq")
+        if type(seq) is not int or not self._picture_seq < seq <= 2**53 or self._live:
+            return
+        self._picture_seq = seq
+        try:
+            raw = message.get("picture")
+            limits = dict(width=1280, height=720, fps=30, bitrate_kbps=4000)
+            if not isinstance(raw, dict) or any(
+                type(raw.get(k)) is not int or raw[k] > limit for k, limit in limits.items()
+            ):
+                raise ValueError("超出移动会话画面范围")
+            picture = self.service.mobile_picture(picture_settings(raw))
+        except ValueError as exc:
+            self._send("mobile_applied", seq=seq, message=str(exc), picture=self._picture)
+            return
+        self._live = {"picture": picture, "selection": self._selection, "seq": seq}
+        self.phase = "updating"
+        self._started = time.monotonic()
+        try:
+            self.service.update_live(self._revision, picture, self._selection)
+        except (RuntimeError, ValueError) as exc:
+            self._live_updated(self._revision, str(exc))
+
     def _live_updated(self, revision, reason):
         if revision != self._revision or self._live is None or self.phase != "updating":
             return
@@ -1456,6 +1515,15 @@ class DesktopConnection(QObject):
                     self._starting_capture = pending["capture_backend"]
             self._live = None
             self.phase = "active"
+            if self._mobile:
+                self._send(
+                    "mobile_applied",
+                    seq=pending["seq"],
+                    message="画质调整失败，已保留原设置" if reason else "",
+                    picture=self._picture,
+                )
+                self.changed.emit()
+                return
             if reason:
                 self.picture_applied.emit(dict(self._picture))
             self._send(
@@ -1718,6 +1786,8 @@ class DesktopConnection(QObject):
 
     def _release_socket(self) -> None:
         self._mobile = self._mobile_answered = False
+        self._mobile_audio = self._mobile_touch = self._mobile_picture = False
+        self._picture_seq = 0
         self._tls = None
         self._remember = self._automatic = False
         sock, self.socket = self.socket, None

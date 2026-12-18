@@ -4,6 +4,14 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val androidKeystore = System.getenv("ELINK_ANDROID_KEYSTORE")
+val androidStorePassword = System.getenv("ELINK_ANDROID_STORE_PASSWORD")
+val androidKeyAlias = System.getenv("ELINK_ANDROID_KEY_ALIAS")
+val androidKeyPassword = System.getenv("ELINK_ANDROID_KEY_PASSWORD")
+val hasAndroidSigning = listOf(
+    androidKeystore, androidStorePassword, androidKeyAlias, androidKeyPassword
+).all { !it.isNullOrBlank() }
+
 android {
     namespace = "com.elink.client"
     compileSdk = 35
@@ -11,8 +19,26 @@ android {
         applicationId = "com.elink.client"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.7.7"
+        versionCode = 3
+        versionName = "0.7.8"
+    }
+    signingConfigs {
+        create("release") {
+            if (hasAndroidSigning) {
+                storeFile = file(androidKeystore!!)
+                storePassword = androidStorePassword
+                keyAlias = androidKeyAlias
+                keyPassword = androidKeyPassword
+            }
+        }
+    }
+    buildTypes {
+        getByName("release") {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            if (hasAndroidSigning) signingConfig = signingConfigs.getByName("release")
+        }
     }
     buildFeatures { compose = true }
     compileOptions {

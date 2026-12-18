@@ -1,4 +1,4 @@
-"""Coordinate Elink desktop releases. Only the publish command changes Git refs."""
+"""Coordinate Elink releases. Only the publish command changes Git refs."""
 
 import argparse
 import hashlib
@@ -25,7 +25,18 @@ WEB = f"https://github.com/{REPO}"
 PLATFORMS = {
     "windows": {"zip": "windows-x64.zip", "installer": "windows-x64-setup.exe"},
     "linux": {"tar": "linux-x64.tar.gz", "deb": "linux-amd64.deb"},
+    "android": {"apk": "android-universal.apk", "aab": "android-universal.aab"},
 }
+
+
+def platforms(version):
+    if tuple(map(int, version.split("."))) < (0, 7, 8):
+        return {key: items for key, items in PLATFORMS.items() if key != "android"}
+    return PLATFORMS
+
+
+def platform_id(platform):
+    return "android-universal" if platform == "android" else platform + "-x64"
 
 
 def require(condition, message):
@@ -49,11 +60,22 @@ def check_version(version):
         re.fullmatch(r"\d+\.\d+\.\d+", version) and version == project["version"] == __version__,
         "Product version mismatch",
     )
+    android = (ROOT / "frontend/android/app/build.gradle.kts").read_text("utf-8")
+    require(
+        f'versionName = "{version}"' in android and 'applicationId = "com.elink.client"' in android,
+        "Android version mismatch",
+    )
+    require(android_code() > 2, "Android versionCode must increase")
     notes = ROOT / f"releases/v{version}.md"
     require(
         notes.read_text(encoding="utf-8").splitlines()[0] == f"# Elink {version}",
         "Release notes mismatch",
     )
+
+
+def android_code():
+    gradle = (ROOT / "frontend/android/app/build.gradle.kts").read_text("utf-8")
+    return int(re.search(r"versionCode = (\d+)", gradle)[1])
 
 
 def digest(path):
@@ -69,12 +91,26 @@ def write_json(path, data):
 
 def verify_platform(directory, report, platform, version, source):
     require(
-        report["platform"] == platform + "-x64"
+        report["platform"] == platform_id(platform)
         and report["version"] == version
         and all(report[k] == v and v for k, v in source.items()),
         f"{platform}: wrong build",
     )
-    for key in ["self_test", "deb_test"] if platform == "linux" else ["self_test"]:
+    checks = ["self_test", "deb_test"] if platform == "linux" else ["self_test"]
+    if platform == "android":
+        require(
+            report["signed"] is True
+            and report["application_id"] == "com.elink.client"
+            and type(report["version_code"]) is int
+            and report["version_code"] >= 3
+            and re.fullmatch("[0-9a-f]{64}", report["certificate_sha256"])
+            and "arm64-v8a" in report["abis"],
+            "Invalid Android verification",
+        )
+        if version == __version__:
+            require(report["version_code"] == android_code(), "Unexpected Android version code")
+        checks = []
+    for key in checks:
         test = report[key]
         require(
             test["ok"] is True
@@ -120,8 +156,8 @@ def assemble(version, inputs, output):
     source = {k: os.environ["GITHUB_" + k.upper()] for k in ("run_id", "run_attempt")}
     source["commit"] = os.environ["GITHUB_SHA"]
     reports, hashes = {}, {}
-    for platform in PLATFORMS:
-        folder = inputs / f"elink-{platform}-x64"
+    for platform in platforms(version):
+        folder = inputs / f"elink-{platform_id(platform)}"
         report = json.loads((folder / "verification.json").read_text(encoding="utf-8"))
         current = verify_platform(folder, report, platform, version, source)
         require(
@@ -134,7 +170,7 @@ def assemble(version, inputs, output):
     for platform, report in reports.items():
         for key in PLATFORMS[platform]:
             name = report[key]["name"]
-            shutil.copyfile(inputs / f"elink-{platform}-x64" / name, output / name)
+            shutil.copyfile(inputs / f"elink-{platform_id(platform)}" / name, output / name)
     (output / "SHA256SUMS.txt").write_text(
         "\n".join(checksum_lines(hashes)) + "\n", encoding="ascii"
     )
@@ -230,7 +266,7 @@ def archive(version, run):
         "Release not public",
     )
     assets = {a["name"]: a for a in release["assets"]}
-    expected = {f"Elink-{version}-{s}" for p in PLATFORMS.values() for s in p.values()}
+    expected = {f"Elink-{version}-{s}" for p in platforms(version).values() for s in p.values()}
     expected.update(("SHA256SUMS.txt", "verification.json"))
     require(
         assets.keys() == expected and len(release["assets"]) == len(expected),
@@ -266,7 +302,7 @@ def archive(version, run):
         record["version"] == version and all(record[k] == v for k, v in source.items()), "Wrong run"
     )
     checked = {}
-    for platform in PLATFORMS:
+    for platform in platforms(version):
         checked.update(
             verify_platform(folder, record["platforms"][platform], platform, version, source)
         )
@@ -361,7 +397,9 @@ def main():
     parser.add_argument("--platform", nargs="+", choices=list(PLATFORMS), default=list(PLATFORMS))
     args = parser.parse_args()
     version = args.version
-    require(set(args.platform) == set(PLATFORMS), "This release requires both desktop platforms")
+    require(
+        set(args.platform) == set(PLATFORMS), "This release requires Windows, Linux and Android"
+    )
     require(re.fullmatch(r"\d+\.\d+\.\d+", version), "Invalid version")
     if args.action not in ("status", "archive"):
         check_version(version)

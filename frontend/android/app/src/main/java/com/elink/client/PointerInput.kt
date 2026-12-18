@@ -25,6 +25,7 @@ internal class PointerInput(
     private val input: InputChannel, private val slop: Int, private val holdMs: Int,
     private val wheelStep: Float
 ) {
+    var directDrag = false
     private enum class Gesture { IDLE, TAP, MOVE, DRAG, SCROLL }
     private var state = Gesture.IDLE
     private var pointer = -1
@@ -49,7 +50,7 @@ internal class PointerInput(
     }
     fun move(x: Float, y: Float, time: Long, point: Position) {
         if (state == Gesture.TAP && hypot(x - startX, y - startY) > slop) {
-            if (time - startTime >= holdMs) {
+            if (directDrag || time - startTime >= holdMs) {
                 input.move(checkNotNull(start), true); input.button(1, true)
                 state = Gesture.DRAG
             } else state = Gesture.MOVE

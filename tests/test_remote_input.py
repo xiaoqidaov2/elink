@@ -383,6 +383,84 @@ class InputSessionTests(unittest.TestCase):
             self.assertFalse(self.session.receive(event))
         self.assertFalse(self.events)
 
+    def test_native_touch_injector_emits_complete_frames_and_requires_last_up_position(self):
+        from backend.input_injection.windows.touch_inject import (
+            POINTER_FLAG_DOWN,
+            POINTER_FLAG_UP,
+            POINTER_FLAG_UPDATE,
+            NativeTouchInjector,
+        )
+
+        class Api:
+            def __init__(self):
+                self.frames = []
+
+            def InitializeTouchInjection(self, maximum, feedback):
+                return maximum == 10 and feedback == 1
+
+            def InjectTouchInput(self, count, items):
+                # Reject nonzero raw output fields just like the Windows API.
+                for item in items:
+                    raw_point = item.pointerInfo.ptPixelLocationRaw
+                    if any(bytes(raw_point)) or any(bytes(item.rcContactRaw)):
+                        return False
+                self.frames.append(
+                    [items[index].pointerInfo.pointerFlags for index in range(count)]
+                )
+                return True
+
+        api = Api()
+        injector = NativeTouchInjector(region=(0, 0, 100, 100), api=api)
+
+        def frame(contacts):
+            return InputEvent(EventType.TOUCH, extra={"contacts": contacts})
+
+        first = {"id": 0, "x": 1000, "y": 2000, "phase": "down"}
+        self.assertTrue(injector.inject(frame([first])))
+        self.assertEqual(api.frames[-1], [0x6 | POINTER_FLAG_DOWN])
+        # Existing contacts cannot be silently omitted from a multitouch frame.
+        self.assertFalse(injector.inject(frame([{"id": 1, "x": 3000, "y": 4000, "phase": "down"}])))
+        moved = {"id": 0, "x": 5000, "y": 6000, "phase": "move"}
+        self.assertTrue(injector.inject(frame([moved])))
+        self.assertEqual(api.frames[-1], [0x6 | POINTER_FLAG_UPDATE])
+        # InjectTouchInput requires the UP point to match the preceding frame.
+        self.assertFalse(injector.inject(frame([{"id": 0, "x": 1, "y": 2, "phase": "up"}])))
+        self.assertTrue(injector.inject(frame([{**moved, "phase": "up"}])))
+        self.assertEqual(api.frames[-1], [POINTER_FLAG_UP])
+
+    def test_touch_contacts_are_validated_and_cancelled_on_release(self):
+        self.session = InputSession(lambda e: self.events.append(e) or True, allow_touch=True)
+        self.session.receive(focus())
+        down = InputEvent(
+            EventType.TOUCH,
+            extra={
+                "epoch": 1,
+                "touch_seq": 1,
+                "contacts": [{"id": 7, "x": 12000, "y": 24000, "phase": "down"}],
+            },
+        )
+        self.assertTrue(self.session.receive(down))
+        self.assertFalse(
+            self.session.receive(
+                InputEvent(
+                    EventType.TOUCH,
+                    extra={
+                        "epoch": 1,
+                        "touch_seq": 2,
+                        "contacts": [
+                            {"id": 7, "x": 1, "y": 2, "phase": "move"},
+                            {"id": 7, "x": 3, "y": 4, "phase": "move"},
+                        ],
+                    },
+                )
+            )
+        )
+        self.session.release()
+        cancelled = self.events[-1]
+        self.assertEqual(cancelled.event_type, EventType.TOUCH)
+        self.assertEqual(cancelled.extra["contacts"][0]["id"], 7)
+        self.assertEqual(cancelled.extra["contacts"][0]["phase"], "cancel")
+
     def test_failed_release_is_retried_without_losing_other_held_keys(self):
         self.session.receive(focus())
         self.session.receive(key())

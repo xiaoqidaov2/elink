@@ -105,10 +105,24 @@ class SendInputInjector:
         self.use_scan_codes = use_scan_codes
         self.region = region
         self.injected = 0
+        self._touch_injector = None
+        self._touch_checked = False
+
+    def touch_available(self) -> bool:
+        if not self._touch_checked:
+            self._touch_checked = True
+            try:
+                from .touch_inject import NativeTouchInjector
+
+                self._touch_injector = NativeTouchInjector(region=self.region)
+            except (AttributeError, OSError):
+                return False
+        return self._touch_injector is not None and self._touch_injector.available
 
     # ---- 对外接口 ----
     def inject(self, event: protocol.InputEvent) -> bool:
         handler = {
+            protocol.EventType.TOUCH: self._touch,
             protocol.EventType.MOUSE_MOVE: self._mouse_move,
             protocol.EventType.MOUSE_BUTTON: self._mouse_button,
             protocol.EventType.MOUSE_WHEEL: self._mouse_wheel,
@@ -123,7 +137,15 @@ class SendInputInjector:
         return bool(handler(event))
 
     def close(self) -> None:
-        pass
+        if self._touch_injector is not None:
+            self._touch_injector.close()
+
+    def _touch(self, event: protocol.InputEvent) -> bool:
+        # Never replay a failed native gesture as an unexpected mouse click.
+        if self.touch_available() and self._touch_injector.inject(event):
+            self.injected += 1
+            return True
+        return False
 
     # ---- 鼠标 ----
     def _mouse_move(self, event: protocol.InputEvent) -> bool:
