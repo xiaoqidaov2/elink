@@ -1,7 +1,6 @@
 package com.elink.client
 
 import android.content.Context
-import android.net.ssl.SSLSockets
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -17,20 +16,14 @@ import java.security.spec.ECGenParameterSpec
 import javax.net.ssl.*
 import javax.security.auth.x500.X500Principal
 
-/** Only the current TLS channel can be approved. Discovery identifiers are not credentials. */
+/** Only a local pin can establish the computer identity. Discovery is not authorization. */
 internal class DesktopTls(context: Context, private val peer: Peer) {
     private val pins = context.getSharedPreferences("desktop-pins", Context.MODE_PRIVATE)
     private val raw = Socket()
     private var fingerprint = ""
-    var identityChanged = false
-        private set
-    var code = ""
+    var identityError: String? = null
         private set
     val known get() = fingerprint.isNotEmpty() && pins.getString(peer.id, null) == fingerprint
-    fun remember() {
-        check(fingerprint.isNotEmpty())
-        pins.edit().putString(peer.id, fingerprint).apply()
-    }
     fun close() = raw.close()
 
     private fun identity(): X509KeyManager {
@@ -74,9 +67,9 @@ internal class DesktopTls(context: Context, private val peer: Peer) {
                 cert.checkValidity()
                 cert.verify(cert.publicKey)
                 fingerprint = MessageDigest.getInstance("SHA-256").digest(cert.encoded).hex()
-                if (pins.contains(peer.id) && !known) {
-                    identityChanged = true
-                    throw CertificateException("电脑身份已变化")
+                if (!known) {
+                    identityError = if (pins.contains(peer.id)) "电脑身份已变化" else "没有此电脑的可信身份记录"
+                    throw CertificateException(identityError)
                 }
             }
         }
@@ -89,9 +82,7 @@ internal class DesktopTls(context: Context, private val peer: Peer) {
         socket.enabledProtocols = arrayOf("TLSv1.3")
         socket.soTimeout = 8000
         socket.startHandshake()
-        check(fingerprint.isNotEmpty() && SSLSockets.isSupportedSocket(socket))
-        code = checkNotNull(SSLSockets.exportKeyingMaterial(socket, "EXPORTER-Elink-desktop-v1", null, 4))
-            .hex().chunked(4).joinToString(" ")
+        if (!known) throw SSLHandshakeException("电脑身份未验证")
         socket.soTimeout = 30000
         return socket
     }

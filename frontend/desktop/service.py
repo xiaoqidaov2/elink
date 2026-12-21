@@ -30,7 +30,7 @@ from PySide6.QtCore import QObject, Qt, Signal
 
 from backend import clipboard as clipboard_backend
 from backend.bootstrap import build_receive_resources, build_send_resources, prepare_environment
-from backend.config.schema import AppConfig
+from backend.config.schema import WINDOWS_CAPTURE_BACKENDS, AppConfig
 from backend.control_channel.base import ChannelState
 from backend.control_channel.protocol import ControlCommand, EventType, InputEvent
 from backend.control_channel.tcp import TcpControlChannel
@@ -506,7 +506,7 @@ class SessionService(QObject):
             ):
                 raise ValueError("系统共享权限与会话不匹配")
         elif detect().portal_mode != "none":
-            raise ValueError("Wayland 共享需先在本机确认远端请求")
+            raise ValueError("Wayland 共享需要有效的系统屏幕共享权限")
         config, filters = _host_config(settings, portal.size if portal else None)
         self._portal = portal
         self._settings_snapshot = _diagnostic_settings(settings)
@@ -817,13 +817,23 @@ class SessionService(QObject):
             self._finish("接收已停止")
 
     @property
-    def capture_backends(self):
-        from backend.config.schema import WINDOWS_CAPTURE_BACKENDS
+    def capture_backends(self) -> tuple[str, ...]:
+        return self.capture_backends_for(self._host_live.display_index if self._host_live else 0)
 
+    def capture_backends_for(self, display_index: int) -> tuple[str, ...]:
         info = detect()
         if "host" not in info.desktop_roles:
             return ()
-        return ("auto", *WINDOWS_CAPTURE_BACKENDS) if info.is_windows else ("auto",)
+        if not info.is_windows:
+            return ("auto",)
+        from backend.media.video.capture.windows.dxgi_capture import target_display
+
+        # 协商时还未启动采集；会话中只看原区域，不能因显示器顺序变化而跳屏。
+        region = self._capture_region if self._host_live else None
+        if region is None:
+            region = _display_region(display_index)
+        # 当前进程的输出归属不能代表独立采集进程的能力。协商阶段不启动采集器。
+        return ("auto", *WINDOWS_CAPTURE_BACKENDS) if target_display(region) else ("auto",)
 
     @property
     def actual_capture(self):
@@ -843,7 +853,8 @@ class SessionService(QObject):
         snapshot = {key: picture[key] for key in PICTURE_KEYS}
         if capture_backend is not None:
             if mode != "host" or runtime is None or capture_backend not in self.capture_backends:
-                raise ValueError("当前会话不支持此采集方式")
+                raise ValueError("当前屏幕不支持此采集方式")
+            previous_capture = self.actual_capture
             snapshot["capture_backend"] = capture_backend
 
         def wait(future):
@@ -940,7 +951,14 @@ class SessionService(QObject):
                         runtime.settings = viewer
             except Exception as exc:
                 reason = str(exc)
-                self.log.emit(f"设置未应用，保留原参数：{exc}", "warn")
+                if capture_backend is not None:
+                    logger.warning(
+                        "切换采集方式至 %s 失败：%s", capture_backend, exc, exc_info=True
+                    )
+                    reason = "无法应用所选采集方式"
+                    if previous_capture and self.actual_capture == previous_capture:
+                        reason += "，已保留原采集方式"
+                self.log.emit(f"设置未应用，保留原参数：{reason}", "warn")
             if pipeline is self._pipeline and not self._stop.is_set():
                 self._live_worker = None
                 self.live_updated.emit(revision, reason)

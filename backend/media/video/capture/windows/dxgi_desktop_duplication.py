@@ -7,6 +7,7 @@ import json
 import math
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from backend.config.schema import WINDOWS_CAPTURE_BACKENDS, CaptureConfig
@@ -19,12 +20,6 @@ logger = get_logger(__name__)
 
 if not hasattr(ctypes, "WinDLL"):  # pragma: no cover - 非 Windows 平台直接拒绝
     raise ImportError("Windows 桌面采集只能在 Windows 上导入")
-
-user32 = ctypes.WinDLL("user32", use_last_error=True)
-SM_CXSCREEN = 0
-SM_CYSCREEN = 1
-user32.GetSystemMetrics.restype = ctypes.c_int
-user32.GetSystemMetrics.argtypes = [ctypes.c_int]
 
 
 class CaptureError(ElinkError):
@@ -43,6 +38,7 @@ class DesktopCapture:
         self.failures = []
         self._source = None
         self._target = None
+        self._target_luid = None
         self.preferred_start = False
         self._last = None
         self._start = 0
@@ -53,6 +49,9 @@ class DesktopCapture:
         self.dxgi_sample = None
         self.wgc_sample = None
         self.gpu_enabled = False
+        self.route = None
+        self._routes = {}
+        self._pending_frame = None
         self._preference = None
         self._cooldown = {}
         self._performance_retry = 0.0
@@ -63,31 +62,42 @@ class DesktopCapture:
         self._stable = 0
 
     def _candidates(self):
-        if self.config.backend != "auto":
-            return (self.config.backend,)
         order = list(WINDOWS_CAPTURE_BACKENDS)
-        if self.config.preference_file:
+        if self.config.preference_file and self._target is not None:
+            from backend.media.device.display import list_displays
             from backend.media.video.codec.probe import _device_signature
 
             devices = _device_signature()
+            topology = [(d.name, d.region, d.primary, d.scale) for d in list_displays()]
             key = json.dumps(
-                (self._target.name, self._target.region, devices, sys.getwindowsversion().build)
+                (
+                    self._target.name,
+                    self._target.region,
+                    self._target_luid,
+                    topology,
+                    devices,
+                    sys.getwindowsversion().build,
+                )
             )
             path = Path(self.config.preference_file)
             if self._preference and self._preference[1] != key:
                 self._cooldown.clear()
             self._preference = path, key
+            self._routes = {}
             preferred = None
             try:
                 saved = json.loads(path.read_text(encoding="utf-8"))
-                if saved["key"] == key and 0 <= time.time() - saved["time"] < 86400:
-                    preferred = saved["backend"]
-                    for name, until in saved.get("failed", {}).items():
-                        remaining = until - time.time()
-                        if name in order and 0 < remaining <= 30:
-                            self._cooldown[name] = max(
-                                self._cooldown.get(name, 0), time.monotonic() + remaining
-                            )
+                if saved["key"] == key:
+                    if isinstance(saved.get("routes"), dict):
+                        self._routes = saved["routes"]
+                    if 0 <= time.time() - saved["time"] < 86400:
+                        preferred = saved["backend"]
+                        for name, until in saved.get("failed", {}).items():
+                            remaining = until - time.time()
+                            if name in order and 0 < remaining <= 30:
+                                self._cooldown[name] = max(
+                                    self._cooldown.get(name, 0), time.monotonic() + remaining
+                                )
             except (OSError, ValueError, TypeError, KeyError, AttributeError):
                 pass
             vendors = {
@@ -100,22 +110,32 @@ class DesktopCapture:
             if preferred in order:
                 order.remove(preferred)
                 order.insert(0, preferred)
+        if self.config.backend != "auto":
+            return (self.config.backend,)
         return [b for b in order if self._cooldown.get(b, 0) <= time.monotonic()] + ["gdi"]
 
-    def _save_preference(self, backend):
-        if not self._preference or self.config.backend != "auto":
+    def _save_preference(self, backend, *, route_only=False):
+        if not self._preference or (not route_only and self.config.backend != "auto"):
             return
         path, key = self._preference
         now, wall = time.monotonic(), time.time()
         failed = {
             name: wall + (until - now) for name, until in self._cooldown.items() if until > now
         }
+        # 手动切换只更新已验证的路由，不改自动模式的后端、时间或失败冷却。
+        saved = dict(key=key, backend=backend, time=wall, failed=failed)
+        if route_only:
+            saved = dict(key=key)
+            try:
+                previous = json.loads(path.read_text(encoding="utf-8"))
+                if previous.get("key") == key:
+                    saved = previous
+            except (OSError, ValueError, AttributeError):
+                pass
+        saved["routes"] = self._routes
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(
-                json.dumps(dict(key=key, backend=backend, time=wall, failed=failed)),
-                encoding="utf-8",
-            )
+            path.write_text(json.dumps(saved), encoding="utf-8")
         except OSError:
             logger.debug("无法保存采集偏好", exc_info=True)
 
@@ -125,6 +145,11 @@ class DesktopCapture:
         if self._source is not None and getattr(self._source, "reused", False):
             return
         self._stable += 1
+        if self._stable == 2 and self.route is not None:
+            key = self.route.cache_key()
+            if self._routes.get(self.backend) != key:
+                self._routes[self.backend] = key
+                self._save_preference(None, route_only=True)
         if self._stable == 90:
             self._save_preference(self.backend)
 
@@ -163,8 +188,6 @@ class DesktopCapture:
     def reconfigure(
         self, width, height, fps, *, backend=None, gpu_enabled=None, restore_backend=None
     ):
-        from dataclasses import replace
-
         from .wgc_capture import CaptureDenied
 
         previous, actual, gpu = self.config, self.backend, self.gpu_enabled
@@ -190,8 +213,12 @@ class DesktopCapture:
                 return
             self.open(target, restore_backend=restore_backend)
             if backend is not None:
-                return self.read()
+                # 切换首帧失败只走下方回滚，不走运行时重开同一采集器的路径。
+                frame = self.read(retry=False)
+                self._check_target()
+                return frame
         except CaptureDenied:
+            self.config, self.gpu_enabled = previous, gpu
             self.close()
             raise
         except Exception:
@@ -209,11 +236,16 @@ class DesktopCapture:
         self._stable = 0
         self._start = time.perf_counter()
         self.failures.clear()
-        from .dxgi_capture import target_display
+        from .dxgi_capture import _active_luid, target_display
 
         self._target = target_display(self.config.clamped_region())
         if expected and self._target != expected:
             raise CaptureDenied("目标显示器已改变")
+        owner = _active_luid(self._target.name) if self._target else None
+        if expected and self._target_luid is not None and owner not in (None, self._target_luid):
+            raise CaptureDenied("目标显示器的活动显示源已改变")
+        if not expected or owner is not None:
+            self._target_luid = owner
         if self.config.backend in ("auto", "wgc") and self._target is None:
             raise CaptureError("无法唯一确定目标显示器或采集区域越界")
         backends = [restore_backend] if restore_backend else self._candidates()
@@ -238,11 +270,15 @@ class DesktopCapture:
                     self._save_preference(None)
                 self.first_ms = round((time.perf_counter() - self._start) * 1000, 2)
                 logger.info(
-                    "屏幕采集就绪: 后端=%s 输出=%s 适配器=%s LUID=%s 先前尝试=%s",
+                    "屏幕采集就绪: 后端=%s 输出=%s 索引=%s 适配器=%s LUID=%s 活动源=%s 进程=%s 首帧=%sms 先前尝试=%s",
                     self.backend,
-                    getattr(self._source, "output_name", None),
-                    getattr(self._source, "adapter_name", None),
-                    getattr(self._source, "adapter_luid", None),
+                    getattr(self._target, "name", None),
+                    getattr(self.route, "output_index", None),
+                    getattr(self.route, "adapter_name", None),
+                    getattr(self.route, "luid", None),
+                    self._target_luid,
+                    getattr(self.route, "profile", "default"),
+                    self.first_ms,
                     self.failures,
                 )
                 return
@@ -258,8 +294,6 @@ class DesktopCapture:
             "桌面采集初始化失败 region=%s: %s", self.config.clamped_region(), self.failures
         )
         if preferred and self._target is not None and self.config.backend != "auto":
-            from dataclasses import replace
-
             self._cooldown[self.config.backend] = time.monotonic() + 30
             self.config = replace(self.config, backend="auto")
             return self.open(self._target)
@@ -268,16 +302,124 @@ class DesktopCapture:
             detail="; ".join(self.failures),
         )
 
+    def _check_target(self):
+        from .dxgi_capture import target_display
+        from .wgc_capture import CaptureDenied
+
+        if self._target is None or target_display(self.config.clamped_region()) != self._target:
+            raise CaptureDenied("目标显示器已改变")
+        if self._target_luid is not None:
+            from .dxgi_capture import _active_luid
+
+            if _active_luid(self._target.name) not in (None, self._target_luid):
+                raise CaptureDenied("目标显示器的活动显示源已改变")
+
+    def _routes_for(self, backend):
+        from .dxgi_capture import copy_outputs, default_device_luid
+
+        outputs = copy_outputs(self._target)
+        owner = self._target_luid
+        candidates = []
+        # ddagrab 只能使用它所在进程的默认 D3D11 设备，不能跨卡套用 output_idx。
+        default = default_device_luid() if backend == "d3d11" else None
+        isolated = []
+        if backend != "wgc" and owner is not None and not any(o.luid == owner for o in outputs):
+            isolated.append(owner)
+        for output in outputs:
+            if default is not None and output.luid != default:
+                if output.luid not in isolated:
+                    isolated.append(output.luid)
+            else:
+                candidates.append(("default", output.luid, output))
+        for luid in isolated:
+            for profile in ("power", "performance"):
+                candidates.append((profile, luid, None))
+
+        def rank(candidate):
+            profile, luid, output = candidate
+            return not self._cached_route(backend, profile, luid, output), luid != owner
+
+        return sorted(candidates, key=rank)
+
+    def _cached_route(self, backend, profile, luid, output):
+        cached = self._routes.get(backend)
+        # 子进程会重新枚举；缓存的输出编号只在该进程内用于调整顺序。
+        return (
+            isinstance(cached, list)
+            and len(cached) == 4
+            and cached[:3] == [profile, *luid]
+            and (output is None or cached[3] == output.output_index)
+        )
+
     def _open_backend(self, backend):
-        region = self.config.clamped_region()
+        from .wgc_capture import CaptureDenied
+
         self._draw_mouse = self.cursor_mode != "local"
-        if self._target is not None:
-            from .dxgi_capture import target_display
+        self._check_target()
+        if backend == "gdi":
+            from .gdi_capture import GdiCapture
 
-            if target_display(region) != self._target:
-                from .wgc_capture import CaptureDenied
+            if self.config.backend != "auto":
+                raise CaptureError("无法唯一确定 GDI 目标显示器")
+            self._source = GdiCapture(self.config.clamped_region(), self._target)
+            self._last = self._source.open()
+            self.backend = backend
+            return
 
-                raise CaptureDenied("目标显示器已改变")
+        failures, attempted = [], set()
+        for _ in range(2):  # 热插拔或驱动刷新：只重枚举一次，不重试相同失败组合。
+            for profile, luid, output in self._routes_for(backend):
+                index = output.output_index if output else None
+                key = profile, luid, index
+                if key in attempted:
+                    continue
+                attempted.add(key)
+                budget = (3 if self.config.backend == "auto" else 8) - (
+                    time.perf_counter() - self._start
+                )
+                if budget <= 0:
+                    raise CaptureError("采集路由首帧超时", detail="; ".join(failures))
+                cached = self._cached_route(backend, profile, luid, output)
+                try:
+                    if output is not None:
+                        self._pending_frame = self._open_local(backend, output)
+                        self.route = output
+                    else:
+                        from .gpu_worker import WorkerSource
+
+                        self._source = WorkerSource(
+                            replace(self.config, backend=backend, preference_file=""),
+                            self._target,
+                            self._target_luid,
+                            luid,
+                            profile,
+                            self._draw_mouse,
+                            preferred_output=self._routes[backend][3] if cached else None,
+                        )
+                        self._pending_frame = self._source.read(timeout=min(3, budget))
+                        self.route = self._source.route
+                    self._check_target()
+                    self.backend = backend
+                    self.failures.extend(failures)
+                    return
+                except CaptureDenied:
+                    self.close()
+                    raise
+                except Exception as exc:
+                    self.close()
+                    failures.append(f"{backend} {profile} LUID={luid} 输出={index}: {exc}")
+                    self._check_target()
+                    if cached:
+                        del self._routes[backend]
+                        self._save_preference(None, route_only=True)
+        raise CaptureError("目标屏幕没有可用的采集路由", detail="; ".join(failures))
+
+    def _open_local(self, backend, output):
+        from .dxgi_capture import _check, device_luid
+        from .wgc_capture import CaptureDenied
+
+        self._check_target()
+        region = self.config.clamped_region()
         if backend == "wgc":
             from .wgc_capture import WgcCapture
 
@@ -287,45 +429,53 @@ class DesktopCapture:
                 self._target,
                 self._draw_mouse,
                 self.gpu_enabled and size == self._target.region[2:],
+                route=output,
             )
             self._last = self._source.open(
                 timeout=max(0.05, min(1.0, 3 - (time.perf_counter() - self._start)))
             )
-        elif backend == "gdi":
-            from .gdi_capture import GdiCapture
-
-            if self.config.backend != "auto" or self._target is None:
-                raise CaptureError("无法唯一确定 GDI 目标显示器")
-            self._source = GdiCapture(region, self._target)
-            self._last = self._source.open()
         elif backend == "d3d11":
-            if not self._target or not self._target.primary:
-                raise CaptureError("D3D11 默认输出不是目标显示器")
-            width = self.config.width or (
-                region[2] if region else user32.GetSystemMetrics(SM_CXSCREEN)
+            x, y, width, height = region or self._target.region
+            self._gpu = _D3D11Source(
+                self.config.width or width,
+                self.config.height or height,
+                self._draw_mouse,
+                (x - self._target.x, y - self._target.y, width, height),
+                self._target.name,
+                output,
             )
-            height = self.config.height or (
-                region[3] if region else user32.GetSystemMetrics(SM_CYSCREEN)
-            )
-            self._gpu = _D3D11Source(width, height, self._draw_mouse, region)
             self._last = Frame.from_av(self._gpu.read(), native=True)
         elif backend == "dxcam":
-            from .dxgi_capture import dxcam_output
-
             result = ctypes.windll.ole32.CoInitializeEx(None, 2)
             if result not in (0, 1, -2147417850):
                 raise OSError(f"CoInitializeEx 失败: 0x{result & 0xFFFFFFFF:08x}")
             try:
                 import dxcam
 
-                device, output, left, top = dxcam_output(
-                    region, self._target.name if self._target else None
-                )
-                self._source = dxcam.create(
-                    device_idx=device, output_idx=output, output_color="BGRA", max_buffer_len=2
-                )
+                try:
+                    self._source = dxcam.create(
+                        device_idx=output.device_index,
+                        output_idx=output.output_index,
+                        output_color="BGRA",
+                        max_buffer_len=2,
+                    )
+                except Exception as exc:
+                    if hasattr(exc, "hresult"):
+                        _check(exc.hresult, "DXCam DuplicateOutput")
+                    raise
+                selected = self._source._output
+                bounds = selected.desc.DesktopCoordinates
+                if (
+                    not selected.attached_to_desktop
+                    or selected.devicename != self._target.name
+                    or (bounds.left, bounds.top, *selected.resolution) != self._target.region
+                ):
+                    raise CaptureDenied("DXCam 目标显示器已改变")
+                if device_luid(self._source._device.device) != output.luid:
+                    raise CaptureError("DXCam 设备与目标适配器不匹配")
                 dxcam_region = None
                 if region:
+                    left, top = self._target.x, self._target.y
                     x, y, width, height = region
                     dxcam_region = (x - left, y - top, x - left + width, y - top + height)
                 # Never accept DXCam's video_mode duplicate of an uninitialized buffer.
@@ -340,10 +490,24 @@ class DesktopCapture:
             from .dxgi_capture import DxgiCapture
 
             self._source = DxgiCapture(region)
-            self._source.open()
+            self._source.open(self._target, route=output)
         else:
             raise CaptureError(f"未知采集方式: {backend}")
-        self.backend = backend
+        # DXGI/WGC 第一次 read 交付 open 已取得的首帧；再读一次验证后续取帧。
+        if backend in ("dxgi", "wgc"):
+            self._source.read()
+        frame = self._read_native(backend)
+        self._check_target()
+        return frame
+
+    def _read_native(self, backend):
+        if self.route is not None and self.route.profile != "default":
+            return self._source.read()
+        if backend == "d3d11":
+            return Frame.from_av(self._gpu.read(), native=True)
+        if backend == "dxcam":
+            return self._read_dxcam()
+        return self._source.read()
 
     def _read_dxcam(self, first=False):
         import numpy as np
@@ -360,14 +524,13 @@ class DesktopCapture:
             return self._dxcam_frame.with_data(self._dxcam_frame.data)
         self._source.reused = False
         pixels = self._source.get_latest_frame()
-        region = self.config.clamped_region()
+        region = self.config.clamped_region() or self._target.region
         if (
             pixels is None
             or pixels.ndim != 3
             or pixels.shape[2] != 4
             or not pixels.size
-            or region
-            and pixels.shape[:2] != (region[3], region[2])
+            or pixels.shape[:2] != (region[3], region[2])
         ):
             raise CaptureError("DXCam 没有有效画面")
         pixels = np.ascontiguousarray(pixels)
@@ -379,7 +542,7 @@ class DesktopCapture:
         )
         return self._dxcam_frame
 
-    def read(self):
+    def read(self, *, retry=True):
         import av
 
         from .wgc_capture import CaptureDenied
@@ -397,22 +560,18 @@ class DesktopCapture:
                         self.open(self._target)
                     finally:
                         self._start = start
-                    return self.read()
-                if self.backend == "wgc":
-                    frame = self._source.read()
-                    self.wgc_sample = dict(self._source.timings)
-                else:
-                    frame = Frame.from_av(self._gpu.read(), native=True)
-            elif self.backend == "dxcam":
-                frame = self._read_dxcam()
+                    return self.read(retry=retry)
+            if not self.backend:
+                raise CaptureError("采集器未打开")
+            frame, self._pending_frame = self._pending_frame, None
+            if frame is None:
+                frame = self._read_native(self.backend)
+            if self.backend == "wgc":
+                self.wgc_sample = dict(self._source.timings)
             elif self.backend == "gdi":
-                frame = self._source.read()
                 cursor_start = time.perf_counter()
             elif self.backend == "dxgi":
-                frame = self._source.read()
                 self.dxgi_sample = (self._source.reused, self._source.wait_ms, self._source.copy_ms)
-            else:
-                raise CaptureError("采集器未打开")
             if self.backend in {"dxcam", "dxgi", "gdi", "wgc"}:
                 from backend.media.video.cursor.capture import CursorCapture
                 from backend.media.video.cursor.overlay import CursorOverlay
@@ -459,7 +618,7 @@ class DesktopCapture:
             self.close()
             raise
         except (OSError, av.FFmpegError, CaptureError) as exc:
-            if self.backend == "gdi" or time.monotonic() < self._retry_at:
+            if not retry or self.backend == "gdi" or time.monotonic() < self._retry_at:
                 self.close()
                 raise
             self._retry_at = time.monotonic() + 1
@@ -481,6 +640,7 @@ class DesktopCapture:
     def close(self):
         source, self._source = self._source, None
         self.backend = ""
+        self.route = self._pending_frame = None
         self._last = self._dxcam_frame = None
         self._last_cursor = None
         if self._gpu is not None:
@@ -536,8 +696,10 @@ def _calibrated_color(frame, reference):
 class _D3D11Source:
     """Ported GPU scaling and measured color calibration from the old capture."""
 
-    def __init__(self, width, height, draw_mouse, region):
+    def __init__(self, width, height, draw_mouse, region, output_name, output):
         self.width, self.height, self.draw_mouse, self.region = width, height, draw_mouse, region
+        self.output_name, self.output_index = output_name, output.output_index
+        self.adapter_name, self.adapter_luid = output.adapter_name, output.luid
         self.pending = True
         self.next_calibration = 0
         self._build(reference=True)
@@ -545,40 +707,74 @@ class _D3D11Source:
     def _build(self, reference=False):
         import av
 
-        self.graph = av.filter.Graph()
-        args = f"framerate=1000:dup_frames=1:draw_mouse={int(self.draw_mouse)}"
-        if self.region:
+        stage = "创建滤镜图"
+        logs = []
+        try:
+            self.graph = av.filter.Graph()
+            stage = "ddagrab"
             x, y, width, height = self.region
-            args += f":offset_x={x}:offset_y={y}:video_size={width}x{height}"
-        source = self.graph.add("ddagrab", args)
-        if reference:
-            splitter = self.graph.add("split", "outputs=2")
-            source.link_to(splitter)
-            source = splitter
+            args = (
+                f"output_idx={self.output_index}:framerate=1000:dup_frames=1:"
+                f"draw_mouse={int(self.draw_mouse)}:offset_x={x}:offset_y={y}:video_size={width}x{height}"
+            )
+            source = self.graph.add("ddagrab", args)
+            if reference:
+                stage = "校准分支 split/hwdownload"
+                splitter = self.graph.add("split", "outputs=2")
+                source.link_to(splitter)
+                source = splitter
+                download = self.graph.add("hwdownload")
+                splitter.link_to(download, 1)
+                fmt = self.graph.add("format", "pix_fmts=bgra")
+                download.link_to(fmt)
+                self.reference = self.graph.add("buffersink")
+                fmt.link_to(self.reference)
+            stage = "scale_d3d11"
+            scaler = self.graph.add(
+                "scale_d3d11", f"width={self.width}:height={self.height}:format=nv12"
+            )
+            source.link_to(scaler)
+            stage = "hwdownload/nv12"
             download = self.graph.add("hwdownload")
-            splitter.link_to(download, 1)
-            fmt = self.graph.add("format", "pix_fmts=bgra")
+            scaler.link_to(download)
+            fmt = self.graph.add("format", "pix_fmts=nv12")
             download.link_to(fmt)
-            self.reference = self.graph.add("buffersink")
-            fmt.link_to(self.reference)
-        stages = [
-            source,
-            self.graph.add("scale_d3d11", f"width={self.width}:height={self.height}:format=nv12"),
-            self.graph.add("hwdownload"),
-            self.graph.add("format", "pix_fmts=nv12"),
-            self.graph.add("buffersink"),
-        ]
-        for left, right in zip(stages, stages[1:]):
-            left.link_to(right)
-        self.graph.configure()
-        self.sink = stages[-1]
+            self.sink = self.graph.add("buffersink")
+            fmt.link_to(self.sink)
+            stage = "滤镜图配置"
+            # ddagrab 真正创建桌面复制会话是在 configure，而非 add 时。
+            level = av.logging.get_level()
+            try:
+                if level is None:
+                    av.logging.set_level(av.logging.ERROR)
+                with av.logging.Capture(local=True) as logs:
+                    self.graph.configure()
+            finally:
+                if level is None:
+                    av.logging.set_level(None)
+            self._first = True
+        except Exception as exc:
+            self.close()
+            detail = [str(exc), *(f"{name}: {msg.strip()}" for _, name, msg in logs[-4:])]
+            raise CaptureError(
+                f"D3D11 {stage}失败 {self.output_name} LUID={self.adapter_luid} 输出索引={self.output_index}",
+                detail="; ".join(detail),
+            ) from exc
 
     def read(self):
-        frame = self.sink.pull()
+        try:
+            frame = self.sink.pull()
+            if (frame.width, frame.height, frame.format.name) != (self.width, self.height, "nv12"):
+                raise ValueError("缩放帧尺寸或格式不符")
+            if self.pending:
+                reference = self.reference.pull()
+                if frame.pts != reference.pts:
+                    raise ValueError("校准画面时间戳不一致")
+        except Exception as exc:
+            stage = "首帧" if self._first else "取帧"
+            raise CaptureError(f"D3D11 {stage}失败", detail=str(exc)) from exc
+        self._first = False
         if self.pending:
-            reference = self.reference.pull()
-            if frame.pts != reference.pts:
-                raise RuntimeError("D3D11 校准画面时间戳不一致")
             if time.monotonic() >= self.next_calibration:
                 try:
                     self.colorspace, self.color_range = _calibrated_color(frame, reference)

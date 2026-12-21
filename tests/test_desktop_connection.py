@@ -107,21 +107,27 @@ class ConnectionTests(unittest.TestCase):
         self.host_media, self.viewer_media = Media(), Media()
         self.host = DesktopConnection(self.host_media, "host", HostSettings())
         self.viewer = DesktopConnection(self.viewer_media, "aaaaaaaa", HostSettings())
-        self.approvals = []
-        self.choice = "control"
-        self.host.approval_requested.connect(self.answer)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.host.access = AccessStore(self.root / "host")
+        self.viewer.access = AccessStore(self.root / "viewer")
+        self.host.access.remember(
+            "host", self.viewer.identity, self.viewer.access.fingerprint(), True
+        )
+        self.viewer.access.remember(
+            "viewer", self.host.identity, self.host.access.fingerprint(), True
+        )
         self.assertTrue(self.host.start(0))
         self.assertTrue(self.viewer.start(0))
-        self.peer = {"id": "host", "ip": "127.0.0.1", "session_port": self.host.server.serverPort()}
+        self.peer = {
+            "id": "host",
+            "ip": "127.0.0.1",
+            "session_port": self.host.server.serverPort(),
+            "desktop_tls": True,
+        }
         self.applied, self.errors, self.modes = [], [], []
         self.viewer.picture_applied.connect(self.applied.append)
         self.viewer.error.connect(self.errors.append)
         self.viewer.mode_applied.connect(self.modes.append)
-
-    def answer(self, token, control):
-        self.approvals.append((token, control))
-        if self.choice:
-            self.host.answer_share(token, self.choice, remember=getattr(self, "remember", False))
 
     def tearDown(self):
         self.viewer.close()
@@ -145,76 +151,121 @@ class ConnectionTests(unittest.TestCase):
         wait_until(client.canReadLine)
         return client, json.loads(bytes(client.readLine()))
 
-    def secure_pair(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.host.access = AccessStore(self.root / "host")
-        self.viewer.access = AccessStore(self.root / "viewer")
-        self.peer["desktop_tls"] = True
-        self.remember = True
-
     def hangup(self):
         self.viewer.disconnect()
         wait_until(lambda: self.host.phase == self.viewer.phase == "idle")
 
-    def test_tls_reconnect_and_revocation(self):
-        self.secure_pair()
+    def test_first_session_and_reconnect_need_no_interaction_or_writes(self):
+        phases = []
+        self.host.changed.connect(lambda: phases.append(self.host.phase))
+        stores = (self.host.access, self.viewer.access)
+        snapshots = [store.file.read_bytes() for store in stores]
         with patch("backend.network_access.grant") as grant:
             self.connect()
-            wait_until(lambda: self.viewer.access.file.exists())
-            self.assertTrue(self.host.verification_code)
-            self.assertEqual(self.host.verification_code, self.viewer.verification_code)
-            if sys.platform == "linux":
-                for file in (self.host.access.directory / "identity", self.host.access.file):
-                    self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(self.host_media.inject)
+            self.host._send("remembered")
+            self.host._send("mode", control=True)
+            wait_until(lambda: bool(self.modes))
             self.hangup()
             self.host.access = AccessStore(self.root / "host")
             self.viewer.access = AccessStore(self.root / "viewer")
-            self.choice = "deny"
-            self.connect()
-            self.assertEqual(len(self.approvals), 1)
-            self.assertTrue(self.host_media.inject)
-            self.host.forget_access()
-            wait_until(lambda: self.host.phase == self.viewer.phase == "idle")
-            self.assertFalse(self.host.access.file.exists())
-            self.viewer.connect_peer(self.peer, ViewerSettings(), True)
-            wait_until(lambda: len(self.approvals) == 2 and self.viewer.phase == "idle")
-            self.assertFalse(self.host.access.file.exists())
+            self.peer["ip"] = "localhost"
+            self.connect(False)
+            self.assertFalse(self.host_media.inject)
+            self.hangup()
             grant.assert_not_called()
+        self.assertNotIn("authorizing", phases)
+        self.assertFalse(self.errors)
+        self.assertEqual([store.file.read_bytes() for store in stores], snapshots)
+        if sys.platform == "linux":
+            for store in stores:
+                for file in (store.directory / "identity", store.file):
+                    self.assertEqual(file.stat().st_mode & 0o777, 0o600)
 
-    def test_tls_watch_scope_and_single_use(self):
-        self.secure_pair()
-        self.remember = False
-        self.connect()
-        self.hangup()
-        self.assertFalse(self.host.access.file.exists())
-        self.remember = True
-        self.choice = "view"
-        self.connect()
-        self.hangup()
-        self.connect(False)
-        self.assertFalse(self.host_media.inject)
-        self.assertEqual(len(self.approvals), 2)
-        self.hangup()
-        self.connect(True)
-        self.assertEqual(len(self.approvals), 3)
-        self.assertFalse(self.host_media.inject)
+    def test_missing_or_changed_peer_never_starts_media_or_prompts(self):
+        for endpoint, side in ((self.viewer, "被控端"), (self.host, "主控端")):
+            for missing in (True, False):
+                with self.subTest(side=side, missing=missing):
+                    store = endpoint.access
+                    snapshot = store.file.read_bytes()
+                    if missing:
+                        store.clear()
+                    else:
+                        store.remember(
+                            "host" if endpoint is self.host else "viewer",
+                            self.viewer.identity if endpoint is self.host else self.host.identity,
+                            "0" * 64,
+                            True,
+                        )
+                    self.errors.clear()
+                    self.viewer.connect_peer(self.peer, ViewerSettings(), True)
+                    wait_until(
+                        lambda: self.errors and self.host.phase == self.viewer.phase == "idle"
+                    )
+                    self.assertIn(
+                        side + ("身份未获授权" if missing else "身份已变化"), self.errors[0]
+                    )
+                    self.assertEqual(store.file.exists(), not missing)
+                    self.assertFalse(self.host_media.starts or self.viewer_media.starts)
+                    store.file.write_bytes(snapshot)
 
-    def test_tls_changed_identity_and_downgrade_fail_closed(self):
-        self.secure_pair()
-        self.connect()
-        wait_until(lambda: self.viewer.access.file.exists())
-        self.hangup()
-        original = self.viewer.access
-        self.viewer.access = AccessStore(self.root / "other")
-        self.viewer.connect_peer(self.peer, ViewerSettings(), True)
-        wait_until(lambda: self.viewer.phase == self.host.phase == "idle")
-        self.assertEqual(len(self.host_media.starts), 1)
-        self.assertEqual(len(self.approvals), 1)
-        self.viewer.access = original
-        self.viewer.connect_peer(dict(self.peer, desktop_tls=False), ViewerSettings(), True)
-        wait_until(lambda: self.viewer.phase == self.host.phase == "idle")
-        self.assertEqual(len(self.approvals), 1)
-        self.assertTrue(any("加密连接" in error for error in self.errors))
+    def test_invalid_permission_is_not_a_grant(self):
+        with patch.object(self.host.access, "lookup", return_value={"mode": "unknown"}):
+            self.viewer.connect_peer(self.peer, ViewerSettings(), True)
+            wait_until(lambda: self.errors and self.viewer.phase == self.host.phase == "idle")
+        self.assertFalse(self.host_media.starts)
+        self.assertIn("未获授权", self.errors[0])
+
+    def test_view_only_and_disabled_input_cannot_be_upgraded(self):
+        for limit in ("host", "viewer", "input"):
+            with self.subTest(limit=limit):
+                self.host.access.remember(
+                    "host", self.viewer.identity, self.viewer.access.fingerprint(), limit != "host"
+                )
+                self.viewer.access.remember(
+                    "viewer", self.host.identity, self.host.access.fingerprint(), limit != "viewer"
+                )
+                self.host.host.allow_inject = limit != "input"
+                self.connect(True)
+                self.assertFalse(self.host_media.inject or self.viewer._control)
+                self.assertFalse(self.viewer_media.starts[-1].control_enabled)
+                self.viewer._send("mode", control=True)
+                count = len(self.modes)
+                wait_until(lambda: len(self.modes) > count)
+                self.assertFalse(self.modes[-1] or self.host_media.inject)
+                self.hangup()
+
+    def test_legacy_discovery_never_falls_back_to_cleartext(self):
+        with patch.object(QTcpSocket, "connectToHost") as connect:
+            for advertised in (False, None, "true"):
+                self.viewer.connect_peer(
+                    dict(self.peer, desktop_tls=advertised), ViewerSettings(), True
+                )
+                self.assertIn("加密连接", self.errors[-1])
+                self.assertFalse(self.viewer.busy)
+            connect.assert_not_called()
+
+    def test_plaintext_request_is_rejected_even_for_a_known_device_id(self):
+        sock = QTcpSocket()
+        self.addCleanup(sock.abort)
+        sock.connectToHost("127.0.0.1", self.peer["session_port"])
+        self.assertTrue(sock.waitForConnected(1000))
+        sock.write(
+            self.host._encode(
+                "request",
+                id=self.viewer.identity,
+                target=self.host.identity,
+                session="cccccccc",
+                control=True,
+                transport="webrtc",
+                picture=dict(width=1280, height=720, fps=30, bitrate_kbps=4000),
+            )
+        )
+        wait_until(sock.canReadLine)
+        reply = json.loads(bytes(sock.readLine()))
+        self.assertEqual(reply["kind"], "error")
+        self.assertIn("加密连接", reply["message"])
+        self.assertFalse(self.host_media.starts)
 
     def test_probe_is_signaling_only_and_releases_immediately(self):
         client, ack = self.probe_socket()
@@ -361,26 +412,19 @@ class ConnectionTests(unittest.TestCase):
         self.assertFalse(self.host_media.inject)
         self.assertEqual(len(self.host_media.starts), 1)
 
-    def test_reconnect_requires_fresh_consent_after_rejection_and_cancel(self):
-        self.choice = None
-        for i in range(3):
-            self.viewer.connect_peer(self.peer, ViewerSettings(), True)
-            wait_until(lambda: len(self.approvals) == i + 1)
-            token, allowed = self.approvals[-1]
-            self.assertTrue(allowed)
-            self.assertFalse(self.host_media.starts)
-            if i == 0:
-                self.host.answer_share(token, "deny")
-            elif i == 1:
-                self.viewer.disconnect()
-            else:
-                self.host.answer_share(self.approvals[1][0], "control")
-                self.assertFalse(self.host_media.starts)
-                self.host.answer_share(token, "view")
-                wait_until(lambda: self.host.phase == self.viewer.phase == "active")
-                self.assertFalse(self.host_media.inject or self.viewer._control)
-                self.host.disconnect()
-            wait_until(lambda: not self.host.busy and not self.viewer.busy)
+    def test_revoked_permission_is_checked_again_on_reconnect(self):
+        self.connect()
+        self.hangup()
+        self.host.access.clear()
+        self.viewer.connect_peer(self.peer, ViewerSettings(), True)
+        wait_until(lambda: self.errors and self.host.phase == self.viewer.phase == "idle")
+        self.assertFalse(self.host.access.file.exists() or self.host_media.running)
+        self.assertEqual(len(self.host_media.starts), 1)
+        self.host.access.remember(
+            "host", self.viewer.identity, self.viewer.access.fingerprint(), False
+        )
+        self.connect()
+        self.assertFalse(self.host_media.inject)
 
     def test_unsupported_handshake_closes_without_request_or_media(self):
         sock = QTcpSocket()
@@ -393,7 +437,7 @@ class ConnectionTests(unittest.TestCase):
         wait_until(sock.canReadLine)
         self.assertEqual(json.loads(bytes(sock.readLine()))["kind"], "error")
         wait_until(lambda: not self.host.busy)
-        self.assertFalse(self.approvals or self.host_media.starts)
+        self.assertFalse(self.host_media.starts)
 
     def test_picture_restart_preserves_session_and_commits_after_frames(self):
         from frontend.desktop.paths import error_dir
@@ -603,6 +647,7 @@ class ConnectionTests(unittest.TestCase):
         self.assertTrue(self.viewer.fault_id or self.host.fault_id)
 
     def test_wrong_target_is_rejected_without_starting_media(self):
+        self.viewer.access.remember("viewer", "wrong", self.host.access.fingerprint(), True)
         self.viewer.connect_peer({**self.peer, "id": "wrong"}, ViewerSettings(), True)
         wait_until(lambda: bool(self.errors))
         self.assertFalse(self.host_media.starts)
@@ -621,34 +666,27 @@ class ConnectionTests(unittest.TestCase):
             other.deleteLater()
 
     def test_fragmented_request_and_invalid_message_cleanup(self):
-        sock = QTcpSocket()
-        sock.connectToHost("127.0.0.1", self.peer["session_port"])
-        wait_until(lambda: self.host.socket is not None)
-        payload = (
-            json.dumps(
-                {
-                    "proto": PROTOCOL,
-                    "kind": "request",
-                    "id": "aaaaaaaa",
-                    "session": "bbbbbbbb",
-                    "target": "host",
-                    "control": False,
-                    "transport": "webrtc",
-                    "picture": {"width": 1280, "height": 720, "fps": 30, "bitrate_kbps": 4000},
-                }
-            ).encode()
-            + b"\n"
+        with patch.object(self.viewer, "_send_request") as send:
+            self.viewer.connect_peer(self.peer, ViewerSettings(), False)
+            wait_until(lambda: send.called)
+        sock, tls = self.viewer.socket, self.viewer._tls
+        payload = self.viewer._encode(
+            "request",
+            id=self.viewer.identity,
+            session=self.viewer._session_id,
+            target=self.host.identity,
+            control=False,
+            transport="webrtc",
+            picture={"width": 1280, "height": 720, "fps": 30, "bitrate_kbps": 4000},
         )
-        sock.write(payload[:18])
-        for _ in range(5):
-            APP.processEvents()
+        tls.send(sock, payload[:18])
+        wait_until(lambda: bool(self.host._buffer))
         self.assertFalse(self.host_media.starts)
-        sock.write(payload[18:])
+        tls.send(sock, payload[18:])
         wait_until(lambda: bool(self.host_media.starts))
-        sock.write(b"not json\n")
+        tls.send(sock, b"not json\n")
         wait_until(lambda: self.host.phase == "idle")
         self.assertFalse(self.host_media.running)
-        sock.abort()
 
     def test_srt_only_peer_is_rejected_before_media_starts(self):
         sock = QTcpSocket()
@@ -870,7 +908,6 @@ class CapableMedia(Media):
 
 
 class CodecConnectionTests(unittest.TestCase):
-    answer = ConnectionTests.answer
     connect = ConnectionTests.connect
     tearDown = ConnectionTests.tearDown
 
@@ -878,10 +915,9 @@ class CodecConnectionTests(unittest.TestCase):
         with patch(f"{__name__}.Media", CapableMedia):
             ConnectionTests.setUp(self)
 
-    def mobile_request(self, kind="request", choice="control"):
+    def mobile_request(self, kind="request", *, saved_mode="control", pinned=True):
         path = Path(__file__).resolve().parents[1] / "protocol/fixtures/v1.json"
         samples = json.loads(path.read_text(encoding="utf-8"))["mobile"]
-        self.choice = choice
         self.host.identity = "aaaaaaaa"
         client = QTcpSocket()
         client.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
@@ -890,14 +926,13 @@ class CodecConnectionTests(unittest.TestCase):
         wait_until(lambda: self.host.phase == "connecting")
         with self.assertRaises(ValueError):
             self.host._message(samples[kind])
-        self.assertFalse(self.approvals)
         self.enterContext(
             patch.object(self.host, "_tls", unittest.mock.Mock(fingerprint="fixture"))
         )
-        self.enterContext(patch.object(self.host.access, "lookup", return_value=None))
+        saved = {"fingerprint": "fixture", "mode": saved_mode} if saved_mode else None
+        self.enterContext(patch.object(self.host.access, "lookup", return_value=saved))
         sent = self.enterContext(patch.object(self.host, "_send"))
-        self.host._message(samples[kind])
-        self.assertEqual(len(self.approvals), 1)
+        self.host._message(dict(samples[kind], pinned=pinned))
         oversized = dict(samples["select"]["picture"], fps=60)
         with self.assertRaises(ValueError):
             self.host._message(dict(samples["select"], picture=oversized))
@@ -928,6 +963,20 @@ class CodecConnectionTests(unittest.TestCase):
         self.assertEqual(self.host.phase, "active")
         return samples, ready["control"]
 
+    def test_mobile_unverified_host_fails_before_negotiation(self):
+        with self.assertRaisesRegex(ValueError, "未验证电脑身份"):
+            self.mobile_request(pinned=False)
+        self.assertFalse(self.host_media.starts or self.host._control_granted)
+
+    def test_mobile_pin_alone_never_grants_access(self):
+        with self.assertRaisesRegex(ValueError, "未获授权"):
+            self.mobile_request(saved_mode=None)
+        self.assertFalse(self.host_media.starts or self.host._control_granted)
+
+    def test_mobile_remembered_viewer_cannot_automatically_gain_control(self):
+        _, control = self.mobile_request(saved_mode="view")
+        self.assertFalse(control or self.host_media.inject)
+
     def test_mobile_first_frame_gates_control_and_revocation_is_final(self):
         samples, control = self.mobile_request()
         self.assertTrue(control and self.host_media.inject)
@@ -945,8 +994,9 @@ class CodecConnectionTests(unittest.TestCase):
         self.host._message(dict(samples["active"], kind="mode", control=True))
         self.assertFalse(self.host_media.inject)
 
-    def test_mobile_control_can_be_approved_as_watch_only(self):
-        _, control = self.mobile_request(choice="view")
+    def test_mobile_control_respects_host_input_switch(self):
+        self.host.host.allow_inject = False
+        _, control = self.mobile_request()
         self.assertFalse(control or self.host._control_granted)
 
     def test_initial_capability_exchange_prefers_verified_hardware(self):
@@ -1040,7 +1090,7 @@ class CodecConnectionTests(unittest.TestCase):
         self.host.deleteLater()
         self.host_media = Media()
         self.host = DesktopConnection(self.host_media, "host", HostSettings())
-        self.host.approval_requested.connect(self.answer)
+        self.host.access = AccessStore(self.root / "host")
         self.assertTrue(self.host.start(0))
         self.peer["session_port"] = self.host.server.serverPort()
         self.connect()
@@ -1162,7 +1212,100 @@ class LiveMedia(CapableMedia):
 
 
 class LiveConnectionTests(unittest.TestCase):
-    answer = ConnectionTests.answer
+    @unittest.skipUnless(sys.platform == "win32", "Windows desktop capture")
+    def test_windows_hybrid_choices_do_not_probe_or_send_routes_during_negotiation(self):
+        from backend.config.schema import WINDOWS_CAPTURE_BACKENDS
+        from backend.media.video.capture.windows import dxgi_capture as dx
+        from frontend.desktop.service import SessionService
+
+        region = (0, 0, 1920, 1080)
+        service = SessionService()
+        with (
+            patch("frontend.desktop.service._display_region", return_value=region),
+            patch.object(dx, "target_display", return_value=object()) as selected,
+            patch.object(dx, "copy_outputs") as probe,
+            patch.object(
+                self.host_media,
+                "capture_backends_for",
+                create=True,
+                side_effect=service.capture_backends_for,
+            ),
+        ):
+            self.connect()
+            selected.assert_called_with(region)
+            probe.assert_not_called()
+            self.assertEqual(self.viewer.capture_choices, ("auto", *WINDOWS_CAPTURE_BACKENDS))
+            self.assertEqual(
+                set(self.host._capture_status()), {"capture_backend", "capture_actual"}
+            )
+            self.viewer.configure({"capture_backend": "d3d11"})
+            self.deliver_live_frame(self.applied[-1]["width"], self.applied[-1]["height"])
+            self.assertEqual(self.viewer.capture_actual, "d3d11")
+            self.assertEqual(self.viewer._viewer.capture_preferences, {"host": "d3d11"})
+
+    def test_host_negotiates_selected_display_without_overwriting_saved_choice(self):
+        self.host.host.display_index = 1
+        self.host_media.actual_capture = "wgc"
+        settings = ViewerSettings(capture_preferences={"host": "dxgi"})
+        with patch.object(
+            self.host_media, "capture_backends_for", create=True, return_value=("auto", "wgc")
+        ) as choices:
+            self.viewer.connect_peer(self.peer, settings, True)
+            wait_until(lambda: self.viewer.phase == self.host.phase == "active")
+            choices.assert_called_once_with(1)
+        self.assertEqual(self.viewer.capture_choices, ("auto", "wgc"))
+        self.assertEqual(self.host_media.starts[-1].capture_backend, "auto")
+        self.assertEqual(self.viewer.capture_actual, "wgc")
+        self.viewer.configure({"capture_backend": "dxgi"})
+        self.assertFalse(self.host_media.capture_updates)
+        self.assertEqual(self.viewer._viewer.capture_preferences, {"host": "dxgi"})
+
+    def test_manual_switch_rejection_preserves_wgc_picture_control_and_preference(self):
+        self.connect()
+        picture = dict(self.applied[-1])
+        self.viewer.configure({"capture_backend": "wgc"})
+        self.deliver_live_frame(picture["width"], picture["height"])
+        self.host_media.fail_update = True
+        self.viewer.configure({"capture_backend": "dxgi"})
+        wait_until(lambda: self.errors and self.viewer.phase == self.host.phase == "active")
+        self.assertEqual(self.host_media.capture_updates, ["wgc", "dxgi"])
+        self.assertEqual(self.viewer.capture_actual, "wgc")
+        self.assertEqual(self.viewer.capture_policy, "wgc")
+        self.assertEqual(self.viewer.requested_capture, "wgc")
+        self.assertFalse(self.viewer.capture_pending)
+        self.assertEqual(self.viewer._viewer.capture_preferences, {"host": "wgc"})
+        self.assertEqual(self.host._picture, picture)
+        self.assertTrue(self.host_media.inject and self.host_media.running)
+        self.assertEqual(len(self.host_media.starts), 1)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows desktop capture")
+    def test_capture_switch_diagnostics_stay_on_host(self):
+        from concurrent.futures import Future
+        from unittest.mock import Mock
+
+        from backend.media.video.capture.windows.dxgi_desktop_duplication import CaptureError
+        from frontend.desktop.service import SessionService
+        from frontend.desktop.settings import PICTURE_KEYS
+
+        service = SessionService()
+        service._mode, service._pipeline, service._rtc_runtime = "host", Mock(), Mock()
+        service._pipeline.capture.backend = "wgc"
+        settings = service._host_live = HostSettings(capture_backend="wgc")
+        picture = {key: getattr(settings, key) for key in PICTURE_KEYS}
+        results = []
+        service.live_updated.connect(lambda seq, reason: results.append((seq, reason)))
+        future = Future()
+        future.set_exception(CaptureError("DuplicateOutput", detail="0x887A0004"))
+        with (
+            patch.object(service, "capture_backends_for", return_value=("auto", "dxgi", "wgc")),
+            patch("asyncio.run_coroutine_threadsafe", return_value=future),
+            self.assertLogs("elink.frontend.desktop.service", level="WARNING") as logs,
+        ):
+            service.update_live(3, picture, {"encoder": settings.encoder}, capture_backend="dxgi")
+            wait_until(lambda: results)
+        self.assertIn("0x887A0004", logs.output[0])
+        self.assertEqual(results, [(3, "无法应用所选采集方式，已保留原采集方式")])
+        self.assertEqual(service.actual_capture, "wgc")
 
     def test_unavailable_saved_capture_falls_back_without_overwriting_preference(self):
         settings = ViewerSettings(capture_preferences={"host": "wgc"})

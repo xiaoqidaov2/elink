@@ -47,4 +47,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
+        # PyInstaller 的 spawn 子进程必须在加载 Qt 和创建 DXGI 设备前分流。
+        from multiprocessing import freeze_support
+
+        freeze_support()
     sys.exit(main())

@@ -29,7 +29,20 @@ class RemoteSessionTest {
         assertFalse(n.control)
     }
 
-    @Test fun actualFrameThenHostConfirmationRequiredForInput() {
+    @Test fun trustedInitialAndRepeatSessionsNegotiateOnceWithoutAnApprovalMessage() {
+        repeat(2) {
+            val n = session()
+            val request = Wire.read(n.request(pinned = true).inputStream())
+            assertEquals(JsonPrimitive(true), request["pinned"])
+            n.capabilities(sample("capabilities"))
+            assertEquals(n.message("select"), Wire.read(n.select().inputStream()))
+            assertThrows(IllegalArgumentException::class.java) { n.capabilities(sample("capabilities")) }
+            assertEquals(1, n.revision)
+            assertFalse(n.active || n.control)
+        }
+    }
+
+    @Test fun actualFrameThenHostModeRequiredForInput() {
         val n = session()
         n.capabilities(sample("capabilities"))
         n.select()

@@ -108,9 +108,6 @@ class SettingsPage(QWidget):
         self.gamepad_backend.setEnabled(detect().is_windows)
         general.add(label("本机手柄注入后端"))
         general.add(self.gamepad_backend)
-        self.clear_access = QPushButton("清除已记住的桌面授权")
-        self.clear_access.setToolTip("清除本机保存的授权和身份核对记录，结束当前自动共享")
-        general.add(self.clear_access)
         content.addWidget(general)
 
         data = Card("数据与诊断", "设置、日志与截图都保存在本机")

@@ -136,11 +136,7 @@ internal fun RemoteScreen(session: RemoteSession) {
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Text(session.peer.name, color = Color.White, style = MaterialTheme.typography.titleLarge)
                 Text(session.status, color = Color(0xffb4c7e9))
-                if (session.code.isNotEmpty()) {
-                    Text(session.code, color = Color.White, style = MaterialTheme.typography.headlineLarge)
-                    Text("请核对电脑上显示的连接码，再允许共享", color = Color.White)
-                    if (!session.confirmed) Button(session::confirm) { Text("核对码一致") }
-                } else CircularProgressIndicator()
+                CircularProgressIndicator()
                 TextButton(session::disconnect) { Text("取消连接", color = Color.White) }
             }
         } else {

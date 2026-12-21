@@ -19,8 +19,8 @@ android {
         applicationId = "com.elink.client"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.7.8"
+        versionCode = 4
+        versionName = "0.7.9"
     }
     signingConfigs {
         create("release") {

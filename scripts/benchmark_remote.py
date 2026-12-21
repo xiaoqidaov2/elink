@@ -7,6 +7,7 @@ import math
 import multiprocessing as mp
 import socket
 import sys
+import tempfile
 import threading
 import time
 from contextlib import ExitStack
@@ -16,8 +17,9 @@ from unittest.mock import patch
 
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QSurfaceFormat
 from PySide6.QtNetwork import QHostAddress
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication
 
+from frontend.desktop.access import AccessStore
 from frontend.desktop.connection import DesktopConnection
 from frontend.desktop.service import HostSettings, SessionService, ViewerSettings
 from frontend.desktop.ui.preview import PreviewWidget
@@ -313,6 +315,7 @@ def paired(
     capture_backend="auto",
     frame_marker=False,
     frame_route="auto",
+    access_dir=None,
 ):
     """One loopback signalling endpoint per machine, joined by local port forwarding."""
     from types import SimpleNamespace
@@ -443,7 +446,12 @@ def paired(
 
     service = Recorder()
     settings = HostSettings(capture_backend="auto" if capture_backend == "gdi" else capture_backend)
-    connection = DesktopConnection(service, "bench-host" if host else "aaaaaaaa", settings)
+    connection = DesktopConnection(service, "bbbbbbbb" if host else "aaaaaaaa", settings)
+    if access_dir is None:
+        raise ValueError("双机测试需要独立的测试身份目录")
+    connection.access = AccessStore(access_dir)
+    if not connection.access.lookup(role, "aaaaaaaa" if host else "bbbbbbbb"):
+        raise ValueError("双机测试目录未配置对端身份")
     connection.error.connect(fail)
     service.log.connect(lambda text, level: log("message", text=text, level=level))
     view = None
@@ -495,19 +503,6 @@ def paired(
             if not connection.server.listen(QHostAddress.SpecialAddress.LocalHost, port):
                 raise RuntimeError(connection.server.errorString())
 
-            def approve_benchmark(token, control):
-                mode = "观看并控制" if control else "观看"
-                answer = QMessageBox.question(
-                    None,
-                    "Elink · 双机测试",
-                    f"允许本次测试{mode}桌面？",
-                    QMessageBox.Yes | QMessageBox.No,
-                    QMessageBox.No,
-                )
-                choice = "control" if control else "view"
-                connection.answer_share(token, choice if answer == QMessageBox.Yes else "deny")
-
-            connection.approval_requested.connect(approve_benchmark)
             log(
                 "listen",
                 port=port,
@@ -538,7 +533,7 @@ def paired(
             view.show()
             view.activateWindow()
             connection.connect_peer(
-                dict(id="bench-host", ip="127.0.0.1", session_port=port),
+                dict(id="bbbbbbbb", ip="127.0.0.1", session_port=port, desktop_tls=True),
                 ViewerSettings(stream_fps=120, stream_bitrate_kbps=10000, volume=0),
                 True,
             )
@@ -902,14 +897,12 @@ def run(
                 break
         else:
             raise RuntimeError("没有可用的测试端口")
-        host.approval_requested.connect(
-            lambda token, _: host.answer_share(
-                token,
-                "view"
-                if viewer.socket and host.socket.peerPort() == viewer.socket.localPort()
-                else "deny",
-            )
-        )
+        # Per-run test identities restrict this loopback listener to its own viewer.
+        root = Path(patches.enter_context(tempfile.TemporaryDirectory()))
+        host.access = AccessStore(root / "host")
+        viewer.access = AccessStore(root / "viewer")
+        host.access.remember("host", viewer.identity, viewer.access.fingerprint(), False)
+        viewer.access.remember("viewer", host.identity, host.access.fingerprint(), False)
         settings = ViewerSettings(
             stream_width=width,
             stream_height=height,
@@ -920,7 +913,12 @@ def run(
             },
         )
         viewer.connect_peer(
-            {"id": "benchmark-host", "ip": "127.0.0.1", "session_port": host.server.serverPort()},
+            {
+                "id": "benchmark-host",
+                "ip": "127.0.0.1",
+                "session_port": host.server.serverPort(),
+                "desktop_tls": True,
+            },
             settings,
             False,
         )
@@ -1114,6 +1112,9 @@ def main():
         help="Paired 1080p120, 10 Mbps via loopback signalling",
     )
     parser.add_argument(
+        "--paired-access", type=Path, help="Isolated directory with preconfigured benchmark pins"
+    )
+    parser.add_argument(
         "--capture-backend",
         choices=("auto", "wgc", "dxgi", "d3d11", "dxcam", "gdi"),
         default="auto",
@@ -1161,6 +1162,9 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("out/remote-benchmark.json"))
     args = vars(parser.parse_args())
     role, port = args.pop("paired"), args.pop("port")
+    access_dir = args.pop("paired_access")
+    if bool(role) != bool(access_dir):
+        parser.error("--paired and --paired-access must be used together")
     scenarios, pressure = args.pop("scenario"), args.pop("pressure")
     capture_backend = args.pop("capture_backend")
     frame_marker = args.pop("frame_marker")
@@ -1189,6 +1193,7 @@ def main():
                 capture_backend,
                 frame_marker,
                 frame_route,
+                access_dir,
             )
         )
     if pressure or scenarios:

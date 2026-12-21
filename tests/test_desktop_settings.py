@@ -11,6 +11,23 @@ from frontend.desktop import settings
 from frontend.desktop.service import ViewerSettings, _host_config
 
 
+class LegacyAccessSettingsTests(unittest.TestCase):
+    def test_obsolete_access_switch_is_ignored_and_not_saved(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "desktop.json"
+            self.enterContext(patch.object(settings, "settings_file", return_value=path))
+            for value in (True, False, "true", 1):
+                with self.subTest(value=value):
+                    old = {"ui": {"free_control": value, "device_name": "工作电脑"}}
+                    path.write_text(json.dumps(old), encoding="utf-8")
+                    ui = settings.load_ui()
+                    self.assertFalse(hasattr(ui, "free_control"))
+                    self.assertTrue(settings.save(*settings.load(), ui))
+                    saved = json.loads(path.read_text(encoding="utf-8"))["ui"]
+                    self.assertNotIn("free_control", saved)
+                    self.assertEqual(saved["device_name"], "工作电脑")
+
+
 class DeviceNameSettingsTests(unittest.TestCase):
     def test_custom_name_round_trips_with_whitespace_trimmed(self):
         with (

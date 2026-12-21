@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import QApplication
 
 from backend.platform import Platform, detect
 from backend.transport.webrtc.peer_connection import RtcSession
+from frontend.desktop.access import AccessStore, DesktopTLS
 from frontend.desktop.connection import DesktopConnection, saved_picture
 from frontend.desktop.diagnostics import _runtime_imports, _synthetic_frame
 from frontend.desktop.discovery import DiscoveryService
@@ -131,7 +133,7 @@ class LinuxViewerTests(unittest.TestCase):
             self.assertEqual(detect().desktop_roles, ("viewer", "controller"))
             detect.cache_clear()
 
-    def request_share(self, control=True):
+    def request_share(self, control=True, mode="control"):
         self.enterContext(patch("backend.platform.native_x11", return_value=True))
         self.enterContext(patch("backend.platform._linux_x11_host_session", return_value=True))
         conn = self.connection
@@ -139,8 +141,12 @@ class LinuxViewerTests(unittest.TestCase):
         conn.socket = Mock()
         self.addCleanup(setattr, conn, "socket", None)
         self.start = self.enterContext(patch.object(self.service, "start_host"))
-        requests = []
-        conn.approval_requested.connect(lambda token, enabled: requests.append((token, enabled)))
+        conn._tls = Mock(fingerprint="fixture")
+        self.enterContext(
+            patch.object(
+                conn.access, "lookup", return_value={"fingerprint": "fixture", "mode": mode}
+            )
+        )
         conn._message(
             dict(
                 kind="request",
@@ -152,47 +158,36 @@ class LinuxViewerTests(unittest.TestCase):
                 picture=saved_picture(ViewerSettings()),
             )
         )
-        self.start.assert_not_called()
-        self.assertEqual(conn.phase, "authorizing")
-        self.assertEqual(requests[0][1], control)
-        return requests[0][0]
-
-    def test_share_approval_is_single_use_and_watch_cannot_escalate(self):
-        token = self.request_share()
-        conn = self.connection
-        conn.answer_share(object(), "control")
-        self.start.assert_not_called()
-        conn.answer_share(token, "view")
-        self.assertFalse(self.start.call_args.args[0].allow_inject)
-        self.assertEqual(json.loads(conn.socket.write.call_args.args[0])["control"], False)
-        conn.answer_share(token, "control")
         self.start.assert_called_once()
+        self.assertEqual(conn.phase, "preparing")
+
+    def test_view_grant_downgrades_once_and_watch_cannot_escalate(self):
+        self.request_share(mode="view")
+        conn = self.connection
+        self.assertFalse(self.start.call_args.args[0].allow_inject)
+        self.assertIs(json.loads(conn._tls.send.call_args.args[1])["control"], False)
         conn.phase = "active"
         conn._message(dict(kind="mode", control=True, session="cccccccc"))
         self.assertFalse(conn._control)
 
-    def test_host_rejects_request_or_late_consent(self):
-        token = self.request_share()
-        self.connection._started -= 26
-        with patch.object(self.connection, "_report"):
-            self.connection.answer_share(token, "control")
-        self.assertEqual(self.connection.phase, "stopping")
+    def test_host_rejects_without_local_grant(self):
+        with self.assertRaisesRegex(ValueError, "未获授权"):
+            self.request_share(mode=None)
         self.start.assert_not_called()
+        self.assertFalse(self.connection._share_allowed)
 
     def test_no_control_for_watch_request(self):
-        token = self.request_share(False)
-        self.connection.answer_share(token, "control")
+        self.request_share(False)
         self.assertFalse(self.start.call_args.args[0].allow_inject)
 
     def test_explicit_control_excludes_clipboard_and_gamepads(self):
-        token = self.request_share()
-        self.connection.answer_share(token, "control")
+        self.request_share()
         settings = self.start.call_args.args[0]
         self.assertTrue(settings.allow_inject)
         self.assertFalse(settings.clipboard_enabled or settings.gamepad_enabled)
         self.assertEqual(self.service.capture_backends, ("auto",))
 
-    def test_share_prompt_defaults_to_deny_and_stop_button_disconnects(self):
+    def test_sharing_keeps_portal_and_host_notices_until_exit(self):
         from frontend.desktop.ui.window import MainWindow
 
         window = MainWindow(auto_refresh=False)
@@ -201,30 +196,23 @@ class LinuxViewerTests(unittest.TestCase):
         self.addCleanup(window.discovery.stop)
         conn = window.connection
         window.host_page.allow_inject.setChecked(True)
-        with patch.object(conn, "socket", Mock()), patch.object(conn, "answer_share") as answer:
-            conn.role, conn.phase = "host", "authorizing"
-            for selected, choice in [(None, "deny"), ("仅观看", "view"), ("允许控制", "control")]:
-                token = object()
-                conn.approval_requested.emit(token, True)
-                prompt = window._share_prompt
-                self.assertEqual(prompt.defaultButton().text(), "拒绝")
-                if selected:
-                    next(b for b in prompt.buttons() if b.text() == selected).click()
-                else:
-                    prompt.close()
-                answer.assert_called_with(token, choice)
-                self.assertIsNone(window._share_prompt)
-            conn.approval_requested.emit(object(), False)
-            self.assertNotIn("允许控制", [b.text() for b in window._share_prompt.buttons()])
-            conn.phase = "active"
+        conn.role, conn.phase = "host", "portal"
+        conn.changed.emit()
+        self.assertIn("等待系统授权", window.notice_bar._message)
+        self.assertFalse(hasattr(window, "_share_request"))
+        self.assertFalse(hasattr(window, "stop_sharing"))
+        conn.phase = "active"
+        for conn._control, label in ((False, "仅观看"), (True, "允许控制")):
             conn.changed.emit()
-            self.assertIsNone(window._share_prompt)
-            self.assertEqual(answer.call_count, 3)
-            self.assertFalse(window.stop_sharing.isHidden())
-            with patch.object(conn, "disconnect") as disconnect:
-                window.stop_sharing.click()
-                disconnect.assert_called_once()
-            conn.phase, conn.role = "idle", ""
+            self.assertIn("正在共享桌面", window.notice_bar._message)
+            self.assertIn(label, window.notice_bar._message)
+        with (
+            patch("frontend.desktop.ui.window.user_settings.save"),
+            patch.object(conn, "disconnect", wraps=conn.disconnect) as disconnect,
+        ):
+            window.request_exit()
+            disconnect.assert_called_once()
+        self.assertEqual(conn.phase, "idle")
 
     def test_linux_controller_does_not_send_native_x11_scans(self):
         from PySide6.QtCore import Qt
@@ -335,7 +323,7 @@ class LinuxViewerTests(unittest.TestCase):
             window._connect_peer(peer, False)
             request.assert_called_once()
 
-    def test_legacy_watch_request_disconnect_and_reconnect(self):
+    def test_tls_watch_request_disconnect_and_reconnect_without_codec_extension(self):
         def wait(predicate):
             deadline = time.monotonic() + 2
             while not predicate():
@@ -347,8 +335,14 @@ class LinuxViewerTests(unittest.TestCase):
         server.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
         self.assertTrue(server.listen(QHostAddress.SpecialAddress.LocalHost, 0))
         self.addCleanup(server.close)
-        peer = dict(id="aaaaaaaa", ip="127.0.0.1", session_port=server.serverPort())
+        peer = dict(
+            id="aaaaaaaa", ip="127.0.0.1", session_port=server.serverPort(), desktop_tls=True
+        )
         conn = self.connection
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        remote = AccessStore(root / "remote")
+        conn.access = AccessStore(root / "viewer")
+        conn.access.remember("viewer", peer["id"], remote.fingerprint(), False)
         self.enterContext(patch.object(self.service, "refresh_codecs"))
         start = self.enterContext(patch.object(self.service, "start_viewer"))
         running = self.enterContext(
@@ -359,24 +353,33 @@ class LinuxViewerTests(unittest.TestCase):
             conn.connect_peer({**peer, **roles}, ViewerSettings(control_enabled=True), False)
             wait(server.hasPendingConnections)
             sock = server.nextPendingConnection()
-            wait(sock.canReadLine)
-            request = json.loads(bytes(sock.readLine()))
+            tls = DesktopTLS(remote, server=True)
+            buffer = bytearray()
+
+            def read_line():
+                buffer.extend(tls.receive(sock, bytes(sock.readAll())))
+                return b"\n" in buffer
+
+            wait(read_line)
+            request = json.loads(buffer)
+            buffer.clear()
             self.assertIs(request["control"], False)
             self.assertEqual(request["kind"], "request")
             self.assertEqual(conn._preferences["decoder"], "h264")
             route = dict(id=peer["id"], session=request["session"])
             running.return_value = True
-            sock.write(
-                encode_session("ready", **route, picture=request["picture"], transport="webrtc")
+            tls.send(
+                sock,
+                encode_session("ready", **route, picture=request["picture"], transport="webrtc"),
             )
             wait(lambda: conn.phase == "receiving")
             self.assertFalse(start.call_args.args[0].control_enabled)
             conn.frame_presented(_synthetic_frame(0))
-            wait(sock.canReadLine)
-            self.assertEqual(json.loads(bytes(sock.readLine()))["kind"], "active")
+            wait(read_line)
+            self.assertEqual(json.loads(buffer)["kind"], "active")
             conn.set_control(True)
             self.assertFalse(conn._control)
-            sock.write(encode_session("bye", **route))
+            tls.send(sock, encode_session("bye", **route))
             wait(lambda: conn.phase == "stopping")
             running.return_value = False
             wait(lambda: not conn.busy)
@@ -401,8 +404,11 @@ class LinuxViewerTests(unittest.TestCase):
         self.assertTrue(host.server.listen(QHostAddress("127.0.0.1"), 0))
         viewer = DesktopConnection(SessionService(), "aaaaaaaa", HostSettings())
         self.addCleanup(viewer.close)
-        errors, frames, approvals = [], [], []
-        host.approval_requested.connect(lambda token, control: approvals.append((token, control)))
+        errors, frames = [], []
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        host.access, viewer.access = AccessStore(root / "host"), AccessStore(root / "viewer")
+        host.access.remember("host", viewer.identity, viewer.access.fingerprint(), False)
+        viewer.access.remember("viewer", host.identity, host.access.fingerprint(), True)
         host.error.connect(errors.append)
         viewer.error.connect(errors.append)
         viewer.service.frame_ready.connect(frames.append)
@@ -424,14 +430,16 @@ class LinuxViewerTests(unittest.TestCase):
             },
         )
         viewer.connect_peer(
-            dict(id=host.identity, ip="127.0.0.1", session_port=host.server.serverPort()),
+            dict(
+                id=host.identity,
+                ip="127.0.0.1",
+                session_port=host.server.serverPort(),
+                desktop_tls=True,
+            ),
             settings,
             True,
         )
-        wait(lambda: approvals)
         opened.assert_not_called()
-        self.assertTrue(approvals[0][1])
-        host.answer_share(approvals[0][0], "view")
         wait(lambda: host.phase == viewer.phase == "active" and len(frames) >= 3)
         self.assertFalse(
             host.service._host_live.allow_inject or viewer.service._viewer_live.control_enabled

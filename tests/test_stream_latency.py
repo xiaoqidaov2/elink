@@ -35,6 +35,409 @@ APP = QCoreApplication.instance() or QCoreApplication([])
 
 @unittest.skipUnless(sys.platform == "win32", "Windows desktop capture")
 class WindowsCaptureFallbackTests(unittest.TestCase):
+    def test_display_config_retries_topology_change_and_matches_gdi_source(self):
+        import ctypes as ct
+
+        from backend.media.video.capture.windows import dxgi_capture as dx
+
+        user32 = Mock()
+
+        def sizes(flags, count, modes):
+            self.assertEqual(flags, 2)
+            count._obj.value, modes._obj.value = 2, 4
+            return 0
+
+        def query(flags, count, paths, modes, buffer, topology):
+            self.assertEqual((ct.sizeof(paths), ct.sizeof(buffer)), (144, 256))
+            if user32.QueryDisplayConfig.call_count == 1:
+                return 122
+            for i, path in enumerate(paths):
+                path.adapter, path.source_id = dx._Luid(41 + i, -1), i
+            return 0
+
+        def device(pointer):
+            source = pointer._obj
+            self.assertEqual((source.kind, source.size), (1, 84))
+            source.name = ("other", "screen")[source.source_id]
+            return 0
+
+        user32.GetDisplayConfigBufferSizes.side_effect = sizes
+        user32.QueryDisplayConfig.side_effect = query
+        user32.DisplayConfigGetDeviceInfo.side_effect = device
+        with patch.object(dx.ct, "WinDLL", return_value=user32):
+            self.assertEqual(dx._active_luid("screen"), (-1, 42))
+            self.assertEqual(user32.QueryDisplayConfig.call_count, 2)
+            user32.QueryDisplayConfig.side_effect = [5]
+            self.assertIsNone(dx._active_luid("screen"))
+
+    def test_hybrid_display_prefers_owner_but_validates_remapped_outputs(self):
+        from backend.media.device.display import DisplayInfo
+        from backend.media.video.capture.windows import dxgi_capture as dx
+
+        display = DisplayInfo(0, r"\\.\DISPLAY1", 0, 0, 320, 240, True)
+        desc = dx._OutputDesc(display.name, dx.wt.RECT(0, 0, 320, 240), True)
+        candidates = [(1, 11, desc, 0, 0, 0)]
+
+        def outputs(region, name):
+            self.assertEqual((region, name), (display.region, display.name))
+            yield from candidates
+
+        def adapter(index):
+            return SimpleNamespace(
+                luid_high=0, luid_low=index, name=f"GPU{index}", flags=2 if index == 4 else 0
+            )
+
+        source = dx.DxgiCapture(display.region)
+        with (
+            patch.object(dx, "target_display", return_value=display),
+            patch.object(dx, "_active_luid", return_value=(0, 2)) as owner,
+            patch.object(dx, "_outputs", side_effect=outputs),
+            patch.object(dx, "_adapter_desc", side_effect=adapter),
+            patch.object(source, "_open_output") as opened,
+            patch.object(source, "_read", return_value=b"frame"),
+        ):
+            # NVIDIA 报告同屏输出而活动源为 AMD，不能直接裁剪能力或改抓其他屏。
+            routes = dx.copy_outputs(display)
+            self.assertEqual([o.luid for o in routes], [(0, 1)])
+            source.open(display, route=routes[0])
+            opened.assert_called_once_with(1, 11, desc, 0, 0)
+            source.close()
+            opened.reset_mock()
+            candidates.extend(
+                [
+                    (2, 22, desc, 1, 3, 2),
+                    (2, 23, desc, 1, 3, 2),
+                    (3, 31, dx._OutputDesc("other", desc.bounds, True), 2, 0, 3),
+                    (
+                        3,
+                        32,
+                        dx._OutputDesc(display.name, dx.wt.RECT(1, 0, 321, 240), True),
+                        2,
+                        1,
+                        3,
+                    ),
+                    (4, 41, desc, 3, 0, 4),
+                ]
+            )
+            routes = dx.copy_outputs(display)
+            self.assertEqual([o.luid for o in routes], [(0, 2), (0, 1)])
+            self.assertEqual(
+                (routes[0].adapter_index, routes[0].device_index, routes[0].output_index), (2, 1, 3)
+            )
+            source.open(display, route=routes[0])
+            opened.assert_called_once_with(2, 22, desc, 1, 3)
+            self.assertEqual(source.adapter_luid, (0, 2))
+            owner.return_value = None
+            self.assertEqual([o.luid for o in dx.copy_outputs(display)], [(0, 1), (0, 2)])
+
+    def test_hybrid_worker_stays_on_same_screen_and_keeps_manual_backend(self):
+        from backend.media.device.display import DisplayInfo
+        from backend.media.video.capture.windows import dxgi_capture as dx
+        from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
+        from backend.media.video.capture.windows.wgc_capture import CaptureDenied
+
+        display = DisplayInfo(0, "screen", 0, 0, 4, 2, True)
+        direct = dx.CopyOutput(0, 0, 0, "discrete", (0, 1))
+        power = dx.CopyOutput(0, 0, 2, "integrated", (0, 2), "power")
+        with (
+            patch.object(dx, "target_display", return_value=display),
+            patch.object(dx, "_active_luid", return_value=power.luid),
+            patch.object(dx, "default_device_luid", return_value=direct.luid),
+            patch.object(dx, "copy_outputs", return_value=[direct]),
+            patch("backend.media.video.capture.windows.gpu_worker.WorkerSource") as factory,
+            patch.object(DesktopCapture, "_open_local") as local,
+        ):
+            for backend in ("dxgi", "dxcam", "d3d11"):
+                factory.reset_mock()
+                source = factory.return_value = Mock(spec=["read", "route", "close"])
+                source.route = power
+                source.read.return_value = Frame(b"x" * 32, width=4, height=2)
+                cap = DesktopCapture(CaptureConfig(backend=backend, region=display.region))
+                cap.open()
+                self.assertEqual(cap.backend, backend)
+                self.assertEqual(
+                    factory.call_args.args[1:5], (display, power.luid, power.luid, "power")
+                )
+                self.assertEqual(cap.route, power)
+                self.assertEqual(cap._read_native(backend).size, 32)
+                cap.close()
+                source.close.assert_called_once()
+            local.assert_not_called()
+            factory.reset_mock()
+            source.read.side_effect = CaptureDenied("screen closed")
+            with self.assertRaises(CaptureDenied):
+                cap.open()
+            factory.assert_called_once()
+            local.assert_not_called()
+            source.close.assert_called_once()
+            self.assertFalse(cap.backend)
+
+    def test_route_cache_only_reorders_and_invalidates_on_topology_change(self):
+        import json
+        from tempfile import TemporaryDirectory
+
+        from backend.media.device.display import DisplayInfo
+        from backend.media.video.capture.windows import dxgi_capture as dx
+        from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
+
+        display = DisplayInfo(0, "screen", 0, 0, 4, 2, True)
+        gpu1 = dx.CopyOutput(1, 0, 2, "a", (0, 1))
+        gpu2 = dx.CopyOutput(2, 1, 1, "b", (0, 2))
+        with (
+            TemporaryDirectory() as root,
+            patch("backend.media.device.display.list_displays", return_value=[display]) as screens,
+            patch("backend.media.video.codec.probe._device_signature", return_value=()),
+            patch.object(dx, "target_display", return_value=display),
+            patch.object(dx, "_active_luid", return_value=gpu1.luid),
+            patch.object(dx, "copy_outputs", return_value=[gpu1, gpu2]),
+        ):
+            path = Path(root) / "capture.json"
+            config = CaptureConfig(preference_file=str(path))
+            first = DesktopCapture(config)
+            first._target, first._target_luid = display, gpu1.luid
+            first._candidates()
+            first._save_preference("wgc")
+            original = json.loads(path.read_text())
+            config.backend = first.backend = "dxcam"
+            first.route = gpu2
+            first._remember()
+            self.assertEqual(json.loads(path.read_text()), original)
+            first._remember()
+            cached = json.loads(path.read_text())
+            self.assertEqual(cached.pop("routes"), {"dxcam": gpu2.cache_key()})
+            original.pop("routes")
+            self.assertEqual(cached, original)
+            second = DesktopCapture(config)
+            with patch.object(
+                second, "_open_local", side_effect=[dx.CaptureError("0x887A0004"), Mock()]
+            ) as check:
+                second.open()
+                self.assertEqual([call.args[1] for call in check.call_args_list], [gpu2, gpu1])
+                self.assertIn("0x887A0004", second.failures[0])
+                self.assertEqual(second.route, gpu1)
+                # 旧路由失败便淘汰，候选未稳定前不写新路由，也不改自动模式偏好。
+                self.assertEqual(json.loads(path.read_text()), dict(original, routes={}))
+                second._remember()
+                second._remember()
+                self.assertEqual(
+                    json.loads(path.read_text())["routes"], {"dxcam": gpu1.cache_key()}
+                )
+            second.close()
+            screens.return_value = [display, DisplayInfo(1, "extra", 4, 0, 4, 2)]
+            second._candidates()
+            self.assertEqual(second._routes, {})
+            self.assertEqual(second._routes_for("dxcam")[0][2], gpu1)
+
+    def test_worker_failure_releases_every_candidate_and_restores_previous_backend(self):
+        from backend.media.device.display import DisplayInfo
+        from backend.media.video.capture.windows import dxgi_capture as dx
+        from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
+
+        display = DisplayInfo(0, "screen", 0, 0, 4, 2, True)
+        direct = dx.CopyOutput(0, 0, 0, "GPU1", (0, 1))
+        desktop = DesktopCapture(CaptureConfig(backend="wgc", fps=30))
+        desktop._target, desktop._target_luid = display, (0, 2)
+        desktop._routes["dxgi"] = ["performance", 0, 2, 3]
+        desktop.backend = "wgc"
+        workers = [Mock(spec=["close", "read"]) for _ in range(2)]
+        for worker in workers:
+            worker.read.side_effect = dx.CaptureError("child timeout")
+        frame = Frame(b"x" * 32, width=4, height=2)
+        with (
+            patch.object(dx, "target_display", return_value=display),
+            patch.object(dx, "_active_luid", return_value=(0, 2)),
+            patch.object(dx, "copy_outputs", return_value=[direct]),
+            patch(
+                "backend.media.video.capture.windows.gpu_worker.WorkerSource", side_effect=workers
+            ) as factory,
+            patch.object(
+                desktop, "_open_local", side_effect=[dx.CaptureError("0x887A0004"), frame]
+            ) as local,
+        ):
+            with self.assertRaisesRegex(dx.CaptureError, "child timeout.*0x887A0004"):
+                desktop.reconfigure(4, 2, 60, backend="dxgi")
+            self.assertEqual([c.args[4] for c in factory.call_args_list], ["performance", "power"])
+            self.assertEqual(
+                [c.kwargs["preferred_output"] for c in factory.call_args_list], [3, None]
+            )
+            for worker in workers:
+                worker.close.assert_called_once()
+            self.assertNotIn("dxgi", desktop._routes)
+            self.assertEqual([c.args[0] for c in local.call_args_list], ["dxgi", "wgc"])
+            self.assertIs(desktop._pending_frame, frame)
+            self.assertEqual(
+                (desktop.backend, desktop.config.backend, desktop.config.fps), ("wgc", "wgc", 30)
+            )
+            desktop.close()
+
+    def test_dxcam_checks_desktop_coordinates_before_starting_capture(self):
+        from backend.media.device.display import DisplayInfo
+        from backend.media.video.capture.windows import dxgi_capture as dx
+        from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
+        from backend.media.video.capture.windows.wgc_capture import CaptureDenied
+
+        display = DisplayInfo(1, "screen", -4, 0, 4, 2)
+        route = dx.CopyOutput(2, 1, 0, "GPU", (0, 2))
+        desktop = DesktopCapture(CaptureConfig(backend="dxcam", region=display.region))
+        camera = Mock()
+        camera._output.devicename = display.name
+        camera._output.resolution = display.region[2:]
+        camera._output.desc.DesktopCoordinates = dx.wt.RECT(0, 0, 4, 2)
+        factory = Mock(return_value=camera)
+        with (
+            patch.object(dx, "target_display", return_value=display),
+            patch.object(dx, "_active_luid", return_value=route.luid),
+            patch.object(dx, "copy_outputs", return_value=[route]),
+            patch.dict(sys.modules, dxcam=SimpleNamespace(create=factory)),
+        ):
+            with self.assertRaises(CaptureDenied):
+                desktop.open()
+            self.assertEqual(factory.call_args.kwargs["device_idx"], 1)
+            camera.start.assert_not_called()
+            camera.release.assert_called_once()
+
+    def test_nondefault_d3d11_uses_an_isolated_device_not_another_cards_output(self):
+        from backend.media.video.capture.windows import dxgi_capture as dx
+        from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
+
+        target = dx.CopyOutput(2, 1, 0, "GPU2", (0, 2))
+        cap = DesktopCapture(CaptureConfig(backend="d3d11"))
+        cap._target_luid = target.luid
+        with (
+            patch.object(dx, "copy_outputs", return_value=[target]),
+            patch.object(dx, "default_device_luid", return_value=(0, 1)),
+        ):
+            self.assertEqual(
+                cap._routes_for("d3d11"),
+                [("power", target.luid, None), ("performance", target.luid, None)],
+            )
+            self.assertEqual(cap._routes_for("dxcam"), [("default", target.luid, target)])
+            cap._routes["d3d11"] = ["performance", 0, 2, 0]
+            self.assertEqual(cap._routes_for("d3d11")[0][0], "performance")
+
+    def test_worker_readback_is_not_overwritten_or_reported_as_a_texture(self):
+        from backend.media.frame import FrameDomain
+        from backend.media.video.capture.windows import gpu_worker as gpu
+
+        for nv12 in (False, True):
+            source = gpu.WorkerSource.__new__(gpu.WorkerSource)
+            source.nv12, source.width, source.height = nv12, 4, 2
+            source.route = None
+            source.storage = bytearray([7] * (12 if nv12 else 32))
+            source.pipe = Mock()
+            source.pipe.recv.side_effect = [
+                (Mock(), False, 1, 1, 0, 0),
+                (None, False, 1, 1, 0, 0),
+                (True, "denied"),
+            ]
+            first = source.read()
+            source.storage[0] = 9
+            second = source.read()
+            self.assertEqual((first.domain, second.domain), (FrameDomain.CPU, FrameDomain.CPU))
+            self.assertEqual((bytes(first.data)[0], bytes(second.data)[0]), (7, 9))
+            self.assertEqual(first.to_av().format.name, "nv12" if nv12 else "bgra")
+            self.assertEqual((first.width, first.height), (4, 2))
+            if nv12:
+                copy = bytearray(12)
+                gpu._copy_nv12(first.owner, copy, write=True)
+                self.assertEqual(copy, bytes([7]) * 12)
+            with self.assertRaises(gpu.CaptureDenied):
+                source.read()
+            source.pipe.poll.return_value = False
+            with self.assertRaisesRegex(gpu.CaptureError, "超时"):
+                source.read()
+
+    def test_single_unsupported_output_is_not_reopened_and_access_denial_stops(self):
+        from backend.media.video.capture.windows import dxgi_capture as dx
+        from backend.media.video.capture.windows.wgc_capture import CaptureDenied
+
+        source = dx.DxgiCapture(None)
+
+        def only(region, use, *, target):
+            use(1, 1, SimpleNamespace(name="target"), 0, 0)
+            raise dx.CaptureError("end")
+
+        with (
+            patch.object(dx, "target_display", return_value=None),
+            patch.object(dx, "_with_output", side_effect=only),
+            patch.object(dx, "_adapter_desc", return_value=dx._AdapterDesc()),
+            patch.object(source, "_open_output") as opened,
+        ):
+            opened.side_effect = dx.CaptureError("DuplicateOutput 0x887A0004")
+            with self.assertRaisesRegex(dx.CaptureError, "0x887A0004"):
+                source.open()
+            opened.assert_called_once()
+            opened.side_effect = lambda *_: dx._check(-2147024891, "DuplicateOutput")
+            with self.assertRaisesRegex(CaptureDenied, "0x80070005"):
+                source.open()
+            self.assertEqual(opened.call_count, 2)
+
+    def test_d3d11_output_and_stage_errors_keep_original_diagnostics(self):
+        import av
+
+        from backend.media.video.capture.windows.dxgi_capture import CopyOutput
+        from backend.media.video.capture.windows.dxgi_desktop_duplication import (
+            CaptureError,
+            _D3D11Source,
+        )
+
+        output = CopyOutput(0, 0, 2, "GPU", (0, 17))
+        level = av.logging.get_level()
+        for stage in ("ddagrab", "scale_d3d11", "滤镜图配置", "首帧"):
+            with self.subTest(stage=stage), patch.object(av.filter, "Graph") as factory:
+                graph = factory.return_value
+                error = OSError(542398533, "external library")
+
+                def add(name, *args):
+                    if name == stage:
+                        raise error
+                    return Mock()
+
+                graph.add.side_effect = add
+                if stage == "滤镜图配置":
+                    graph.configure.side_effect = error
+                with self.assertRaisesRegex(CaptureError, f"{stage}.*542398533"):
+                    source = _D3D11Source(320, 240, True, (3, 7, 640, 480), "screen", output)
+                    source.sink.pull.side_effect = error
+                    source.read()
+                args = graph.add.call_args_list[0].args[1]
+                self.assertIn("output_idx=2:", args)
+                self.assertIn("offset_x=3:offset_y=7", args)
+                self.assertEqual(av.logging.get_level(), level)
+
+    def test_failed_switch_read_does_not_retry_or_reopen_more_than_once(self):
+        from backend.media.video.capture.windows import dxgi_capture as dx
+        from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
+        from backend.media.video.capture.windows.wgc_capture import CaptureDenied
+
+        desktop = DesktopCapture(CaptureConfig(backend="auto", fps=30))
+        desktop._target, desktop.backend = SimpleNamespace(name="screen"), "wgc"
+        desktop._target_luid = (0, 1)
+        failed = Mock(spec=["read", "close"])
+        failed.read.side_effect = TimeoutError("first frame")
+
+        def start(backend):
+            desktop.backend = backend
+            desktop._source = failed if backend == "dxgi" else Mock(spec=["close"])
+
+        with (
+            patch.object(dx, "target_display", return_value=desktop._target),
+            patch.object(dx, "_active_luid", return_value=(0, 1)) as owner,
+            patch.object(desktop, "_open_backend", side_effect=start) as opened,
+        ):
+            with self.assertRaisesRegex(TimeoutError, "first frame"):
+                desktop.reconfigure(640, 480, 60, backend="dxgi")
+            self.assertEqual([c.args[0] for c in opened.call_args_list], ["dxgi", "wgc"])
+            self.assertEqual(
+                (desktop.config.backend, desktop.backend, desktop.config.fps), ("auto", "wgc", 30)
+            )
+            failed.close.assert_called_once()
+            owner.return_value = (0, 2)
+            with self.assertRaises(CaptureDenied):
+                desktop.reconfigure(640, 480, 60, backend="dxgi")
+            self.assertEqual(desktop.backend, "")
+            self.assertEqual(opened.call_count, 2)
+
     def test_saved_capture_can_fall_back_only_at_start_on_same_screen(self):
         from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
 

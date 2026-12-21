@@ -21,6 +21,8 @@ from .dxgi_capture import (
     _release,
     _TextureDesc,
     _with_output,
+    create_device,
+    device_luid,
 )
 from .dxgi_desktop_duplication import CaptureError
 from .gdi_capture import _Monitor, user32
@@ -138,7 +140,8 @@ class TextureLease:
 
 
 class WgcCapture(TextureReadback):
-    def __init__(self, region, target, cursor, gpu=False):
+    def __init__(self, region, target, cursor, gpu=False, *, route=None):
+        self.route = route
         self.target, self.output_name = target, target.name
         x, y, self.width, self.height = region or target.region
         self.offset, self._rotation = (x - target.x, y - target.y), 0
@@ -172,33 +175,23 @@ class WgcCapture(TextureReadback):
             raise CaptureDenied("WGC 交互桌面不可访问")
         user32.CloseDesktop(desktop)
 
-    def _create_device(self, adapter, output, desc, *_):
+    def _create_device(self, adapter, output, desc, _device_index, output_index):
         if desc.monitor != self.monitor:
             return False
         details = _AdapterDesc()
         _check(_call(adapter, 10, _HR, (ct.POINTER(_AdapterDesc),), ct.byref(details)), "GetDesc1")
+        luid = (details.luid_high, details.luid_low)
+        if self.route and (luid, output_index) != (self.route.luid, self.route.output_index):
+            return False
+        self._device, self._context = create_device(adapter)
+        self.adapter_luid = device_luid(self._device)
+        if self.adapter_luid != luid:
+            raise CaptureError("WGC 设备与目标适配器不匹配")
+        self.output_index = output_index
         self.adapter_name = details.name
-        self.adapter_luid = (details.luid_high, details.luid_low)
         self.can_encode = self.full_screen and details.vendor == 0x10DE
         self.gpu = self.gpu and self.can_encode
         lib = ct.WinDLL("d3d11")
-        create = lib.D3D11CreateDevice
-        create.argtypes = (_PTR, wt.UINT, _PTR, wt.UINT, _PTR, wt.UINT, wt.UINT, _OUT, _PTR, _OUT)
-        _ok(
-            create(
-                adapter,
-                0,
-                None,
-                0x20,
-                None,
-                0,
-                7,
-                ct.byref(self._device),
-                None,
-                ct.byref(self._context),
-            ),
-            "D3D11CreateDevice",
-        )
         dxgi = _query(self._device, "54ec77fa-1377-44e6-8c32-88fd5f44c84c")
         try:
             _ok(

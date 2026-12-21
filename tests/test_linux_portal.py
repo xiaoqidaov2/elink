@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -17,6 +18,7 @@ from backend.input_injection.linux.portal_input import InjectionError, PortalInj
 from backend.input_injection.session import InputSession
 from backend.media.video.capture.linux import portal
 from backend.platform import Platform, PlatformInfo
+from frontend.desktop.access import AccessStore
 from frontend.desktop.connection import DesktopConnection, saved_picture
 from frontend.desktop.service import HostSettings, SessionService, ViewerSettings
 
@@ -177,10 +179,6 @@ class PortalConnectionTests(unittest.TestCase):
         self.grant.control = False
         self.host = DesktopConnection(SessionService(), "bbbbbbbb", HostSettings())
         self.addCleanup(self.host.close)
-        self.approvals = []
-        self.host.approval_requested.connect(
-            lambda token, enabled: self.approvals.append((token, enabled))
-        )
 
     def request(self, control=True):
         conn = self.host
@@ -189,6 +187,12 @@ class PortalConnectionTests(unittest.TestCase):
         self.addCleanup(setattr, conn, "socket", None)
         self.start = self.enterContext(patch.object(conn.service, "start_host"))
         self.enterContext(patch.object(conn, "_report"))
+        conn._tls = Mock(fingerprint="fixture")
+        self.enterContext(
+            patch.object(
+                conn.access, "lookup", return_value={"fingerprint": "fixture", "mode": "control"}
+            )
+        )
         conn._message(
             dict(
                 kind="request",
@@ -200,13 +204,12 @@ class PortalConnectionTests(unittest.TestCase):
                 picture=saved_picture(ViewerSettings()),
             )
         )
-        self.factory.assert_not_called()
-        return self.approvals[0][0]
+        self.assertEqual(conn.phase, "portal")
+        self.start.assert_not_called()
 
     def test_no_media_before_first_frame_and_permissions_downgrade(self):
         conn = self.host
-        token = self.request()
-        conn.answer_share(token, "control")
+        self.request()
         self.factory.assert_called_once_with(True)
         conn._tick()
         self.start.assert_not_called()
@@ -216,7 +219,7 @@ class PortalConnectionTests(unittest.TestCase):
         self.assertFalse(self.start.call_args.args[0].allow_inject)
         self.assertIs(self.start.call_args.kwargs["portal"], self.grant)
         self.assertIn(
-            "mode", [json.loads(c.args[0])["kind"] for c in conn.socket.write.call_args_list]
+            "mode", [json.loads(c.args[1])["kind"] for c in conn._tls.send.call_args_list]
         )
         conn.phase = "active"
         conn._message(dict(kind="mode", control=True))
@@ -228,19 +231,15 @@ class PortalConnectionTests(unittest.TestCase):
 
     def test_only_screencast_available_and_cancel(self):
         self.mode.return_value = "view"
-        token = self.request()
-        self.assertFalse(self.approvals[0][1])
-        self.host.answer_share(token, "control")
+        self.request()
         self.factory.assert_called_once_with(False)
         self.host._message(dict(kind="bye"))
-        self.host.answer_share(token, "control")
         self.grant.close.assert_called_once()
         self.start.assert_not_called()
 
     def test_timeout_does_not_restart_when_opening_portal(self):
-        token = self.request(False)
+        self.request(False)
         self.host._started -= 20
-        self.host.answer_share(token, "control")
         self.factory.assert_called_once_with(False)
         self.host._started -= 6
         self.host._tick()
@@ -254,6 +253,10 @@ class PortalConnectionTests(unittest.TestCase):
         viewer = DesktopConnection(SessionService(), "aaaaaaaa", HostSettings())
         self.addCleanup(viewer.close)
         errors, frames = [], []
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        host.access, viewer.access = AccessStore(root / "host"), AccessStore(root / "viewer")
+        host.access.remember("host", viewer.identity, viewer.access.fingerprint(), True)
+        viewer.access.remember("viewer", host.identity, host.access.fingerprint(), True)
         host.error.connect(errors.append)
         viewer.error.connect(errors.append)
         viewer.service.frame_ready.connect(frames.append)
@@ -278,13 +281,16 @@ class PortalConnectionTests(unittest.TestCase):
             },
         )
         viewer.connect_peer(
-            dict(id=host.identity, ip="127.0.0.1", session_port=host.server.serverPort()),
+            dict(
+                id=host.identity,
+                ip="127.0.0.1",
+                session_port=host.server.serverPort(),
+                desktop_tls=True,
+            ),
             settings,
             True,
         )
-        wait(lambda: self.approvals)
         self.factory.assert_not_called()
-        host.answer_share(self.approvals[0][0], "control")
         wait(lambda: host.phase == viewer.phase == "active" and len(frames) >= 3)
         self.assertEqual(viewer.capture_actual, "pipewire")
         self.assertFalse(

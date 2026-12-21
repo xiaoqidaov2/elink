@@ -193,6 +193,21 @@ class DiscoveryTests(unittest.TestCase):
             self.assertNotIn("pair_tls", service._payload("announce"))
             grant.assert_not_called()
 
+    def test_tls_listener_follows_newest_path_without_adapter_preference(self):
+        msg = {**PEER, "session_port": 49321, "desktop_tls": True}
+        for ip, interface in (
+            ("100.64.0.2", "Tailscale"),
+            ("192.168.1.10", "Ethernet"),
+            ("26.0.0.2", "Radmin VPN"),
+            ("10.77.0.2", "Other virtual adapter"),
+            ("100.64.0.2", "Tailscale"),
+        ):
+            with self.subTest(interface=interface):
+                self.service._remember(msg, ip, interface)
+                (peer,) = self.service.peers()
+                self.assertEqual((peer["ip"], peer["interface"]), (ip, interface))
+        self.assertEqual(len(peer["addresses"]), 4)
+
     def test_latest_host_path_updates_port_busy_and_roles_together(self):
         self.enterContext(patch("frontend.desktop.discovery.time.monotonic", return_value=100))
         self.service._remember({**PEER, "session_port": 41000}, "192.168.1.10")

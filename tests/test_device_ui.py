@@ -8,7 +8,7 @@ import time
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -345,43 +345,41 @@ class DevicePageTests(unittest.TestCase):
 
 
 class WindowConnectionTests(unittest.TestCase):
-    def test_remember_is_explicit_and_not_available_in_plain_sessions(self):
-        conn = self.window.connection
-        with (
-            patch.object(conn, "socket", MagicMock()),
-            patch.object(conn, "answer_share") as answer,
-        ):
-            self.window._approve_share("single", False)
-            prompt = self.window._share_prompt
-            self.assertIsNone(prompt.checkBox())
-            prompt.reject()
-            answer.assert_called_once_with("single", "deny")
-            with patch.object(conn, "_tls", MagicMock(code="1234 ABCD")):
-                self.window._approve_share("next", True)
-                prompt = self.window._share_prompt
-                self.assertIn("1234 ABCD", prompt.informativeText())
-                self.assertFalse(prompt.checkBox().isChecked())
-                prompt.checkBox().setChecked(True)
-                next(b for b in prompt.buttons() if b.text() == "仅观看").click()
-                answer.assert_called_with("next", "view", remember=True)
-
-    def test_clear_access_requires_confirmation(self):
-        from PySide6.QtWidgets import QMessageBox
-
-        with (
-            patch.object(self.window.connection, "forget_access") as clear,
-            patch.object(QMessageBox, "question", side_effect=[QMessageBox.No, QMessageBox.Yes]),
-        ):
-            self.window.settings_page.clear_access.click()
-            clear.assert_not_called()
-            self.window.settings_page.clear_access.click()
-            clear.assert_called_once_with()
+    def test_no_access_prompts_or_codes_while_sharing(self):
+        window = self.window
+        conn = window.connection
+        self.assertFalse(hasattr(conn, "approval_requested"))
+        self.assertFalse(hasattr(window, "_share_request"))
+        self.assertFalse(hasattr(window.settings_page, "clear_access"))
+        self.assertFalse(hasattr(window.settings_page, "free_control_row"))
+        self.assertNotIn("免确认", window.windowTitle())
+        footer = window.control_label.parentWidget()
+        self.assertFalse(hasattr(window, "stop_sharing"))
+        self.assertFalse(footer.findChildren(QPushButton))
+        with patch("frontend.desktop.ui.window.QMessageBox.question") as prompt:
+            conn.role, conn._mobile = "host", True
+            for phase in ("connecting", "negotiating", "preparing", "active"):
+                conn.phase = phase
+                conn.changed.emit()
+                self.assertNotIn("核对码", window.notice_bar._message)
+            for conn._control, label in ((True, "允许控制"), (False, "仅观看")):
+                conn.changed.emit()
+                self.assertIn("正在共享桌面", window.notice_bar._message)
+                self.assertIn(label, window.notice_bar._message)
+                self.assertFalse(footer.findChildren(QPushButton))
+            with patch.object(window.service, "stop", wraps=window.service.stop) as stop:
+                window.request_exit()
+                stop.assert_called_once()
+            self.assertEqual(conn.phase, "idle")
+            prompt.assert_not_called()
 
     def test_settings_omit_discovery_and_trust_but_device_status_still_updates(self):
         page = self.window.settings_page
         labels = [label.text() for label in page.findChildren(QLabel)]
         self.assertIn("常规", labels)
         self.assertIn("数据与诊断", labels)
+        self.assertNotIn("桌面访问", labels)
+        self.assertFalse(any("Tailscale" in text or "并记住" in text for text in labels))
         self.assertFalse({"可信设备", "设备发现"} & set(labels))
         self.assertNotIn("管理可信设备", [b.text() for b in page.findChildren(QPushButton)])
         with patch.object(self.window.devices_page, "set_discovery_state") as update:
@@ -415,7 +413,7 @@ class WindowConnectionTests(unittest.TestCase):
         self.assertFalse(stream.capture_menu.menuAction().isEnabled())
         self.assertEqual(
             [a.text() for a in stream.picture_menu.actions()][-3:],
-            ["视频编解码", "桌面采集方式（被控端）", "显示方式"],
+            ["视频编解码", "桌面采集方式", "显示方式"],
         )
         connection.capture_choices = ("auto", "wgc", "dxgi")
         connection.capture_actual = "gdi"

@@ -1,4 +1,4 @@
-"""Consent for a TLS peer, never for a discovery identifier or network address."""
+"""Local permissions bound to a TLS identity, never a discovery address."""
 
 from __future__ import annotations
 
@@ -98,6 +98,11 @@ class AccessStore:
         self._write(path, pem + cert.public_bytes(serialization.Encoding.PEM))
         return key, cert
 
+    def fingerprint(self) -> str:
+        """Public identity for provisioning an isolated test pair or managed device."""
+        _, cert = self.identity()
+        return cert.fingerprint(hashes.SHA256()).hex()
+
     def _records(self):
         if not self.file.exists():
             return {"incoming": {}, "outgoing": {}}
@@ -111,7 +116,21 @@ class AccessStore:
     def lookup(self, role, peer):
         return self._records()["incoming" if role == "host" else "outgoing"].get(peer)
 
-    def remember(self, role, peer, fingerprint, control):
+    def verified_mode(self, role: str, peer: str, fingerprint: str) -> str:
+        """Read the local grant for this direction. A handshake cannot create one."""
+        side = "主控端" if role == "host" else "被控端"
+        try:
+            grant = self.lookup(role, peer)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{side}身份记录不可用") from exc
+        if not isinstance(grant, dict) or grant.get("mode") not in ("view", "control"):
+            raise ValueError(f"{side}身份未获授权")
+        if not fingerprint or grant.get("fingerprint") != fingerprint:
+            raise ValueError(f"{side}身份已变化，已停止连接")
+        return grant["mode"]
+
+    def remember(self, role: str, peer: str, fingerprint: str, control: bool) -> None:
+        """Provision an owner-supplied peer pin, never called by session messages."""
         records = self._records()
         records["incoming" if role == "host" else "outgoing"][peer] = {
             "fingerprint": fingerprint,
@@ -133,8 +152,7 @@ class DesktopTLS:
         context.use_certificate(cert)
         context.use_privatekey(key)
         context.check_privatekey()
-        # Admit self-signed leaves to the consent step only. TLS proves key possession;
-        # authorization requires an exact certificate pin or explicit local consent.
+        # The handshake proves key possession; both peers must also match a local pin.
         context.set_verify(
             SSL.VERIFY_PEER | SSL.VERIFY_FAIL_IF_NO_PEER_CERT,
             lambda _, leaf, error, depth, ok: depth == 0 and (ok or error == 18),
@@ -145,7 +163,6 @@ class DesktopTLS:
         else:
             self.conn.set_connect_state()
         self.fingerprint = ""
-        self.code = ""
 
     def flush(self, socket):
         while True:
@@ -163,10 +180,6 @@ class DesktopTLS:
                 self.conn.do_handshake()
                 cert = self.conn.get_peer_certificate(as_cryptography=True)
                 self.fingerprint = cert.fingerprint(hashes.SHA256()).hex()
-                value = (
-                    self.conn.export_keying_material(b"EXPORTER-Elink-desktop-v1", 4).hex().upper()
-                )
-                self.code = value[:4] + " " + value[4:]
             while True:
                 plain.extend(self.conn.recv(65536))
         except SSL.WantReadError:

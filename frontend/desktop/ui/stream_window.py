@@ -371,7 +371,7 @@ class StreamWindow(QWidget):
             group = self.codec_impl_groups[role] = QActionGroup(menu)
             group.triggered.connect(self._submit_picture)
         self.capture_menu, self.capture_choices = self._picture_choices(
-            "桌面采集方式（被控端）",
+            "桌面采集方式",
             (
                 ("自动", "auto"),
                 ("D3D11", "d3d11"),

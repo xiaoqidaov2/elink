@@ -2,16 +2,16 @@
 
 Elink 是一款远程桌面与低延迟串流工具。Windows 和 Linux 客户端都可以观看或控制远程桌面。Linux 共享本机桌面为实验功能，取决于桌面环境和系统授权。
 
-[下载 Windows 或 Linux 版](https://github.com/yuyuyu501/elink/releases/latest) · [0.7.7 更新说明](releases/v0.7.7.md) · [历史版本](https://github.com/yuyuyu501/elink/releases)
+[下载 Windows、Linux 或 Android 版](https://github.com/yuyuyu501/elink/releases/latest) · [0.7.9 更新说明](releases/v0.7.9.md) · [历史版本](https://github.com/yuyuyu501/elink/releases)
 
-[Android 原生工程](frontend/android/) 提供主控端源码。Android 12 及以上可在局域网内发现支持移动会话的 Windows 电脑，经核对和授权后观看桌面或使用触控和键盘操作。旧系统保留发现和连接验证。本版仅发布桌面安装包，不提供正式 APK。各端共用 [v1 互通约定](protocol/v1.md)。
+[Android 原生工程](frontend/android/) 提供主控端源码。Android 12 及以上可在局域网内发现支持移动会话的 Windows 电脑，在设备身份与权限匹配时直接观看桌面或使用触控和键盘操作。旧系统保留发现和连接验证。手机安装请选择正式签名的通用 APK。各端共用 [v1 互通约定](protocol/v1.md)。
 
 ## Linux 安装与远控
 
-Ubuntu 24.04 amd64 可在下载目录执行 `sudo apt install ./Elink-0.7.7-linux-amd64.deb`，从应用菜单启动 Elink。卸载用 `sudo apt remove elink`。其他兼容的 x86_64 桌面系统可使用便携包：
+Ubuntu 24.04 amd64 可在下载目录执行 `sudo apt install ./Elink-0.7.9-linux-amd64.deb`，从应用菜单启动 Elink。卸载用 `sudo apt remove elink`。其他兼容的 x86_64 桌面系统可使用便携包：
 
 ```bash
-tar -xzf Elink-0.7.7-linux-x64.tar.gz
+tar -xzf Elink-0.7.9-linux-x64.tar.gz
 ./Elink/Elink
 ```
 
@@ -22,16 +22,20 @@ tar -xzf Elink-0.7.7-linux-x64.tar.gz
 - **Wayland**：需要系统 Python 3、PyGObject、libportal、GStreamer、PipeWire 插件和桌面 Portal 后端。在系统窗口选择要共享的屏幕；授权仅包含画面时只能观看。重连时系统可能再次要求确认。
 - **原生 X11**：需要本地图形会话、支持 `x11grab` 的 FFmpeg 和 XTest。该模式尚未完成原生 X11 实机验收。
 
-## 桌面共享授权
+## 跨网络连接桌面
 
-两端支持加密桌面连接时，请核对两边显示的核对码。被控端可拒绝、仅允许观看或允许控制。勾选「记住这次授权」后，同一设备按原权限重连可省去 Elink 确认；仅观看不会自动升级为控制。可在设置中清除已记住的桌面授权。此选项不代替 Wayland 系统授权。旧版普通连接每次都要确认。
+在「我的设备」中选择在线电脑，点击「进入桌面」或「观看模式」。Android 主控选择「远程控制」或「仅观看」。设备双方的本地身份记录和访问权限匹配时，首次连接和重连都直接协商画面，电脑无需从托盘打开，手机也无需对码。
+
+局域网、Radmin VPN、Tailscale 或其他可互通的 IPv4 网络使用同一规则。切换网络不会改变权限。仅允许观看或被控端关闭「允许远端键鼠」时只传画面，不接管输入。Wayland 的系统选屏和输入权限仍由本机桌面环境管理。
+
+设备发现不等于获得访问权限。双方需要已有或由设备所有者预置的对端证书指纹，访问方向分别校验。全新安装且没有身份记录、证书不符或对端仅支持明文共享时，连接会直接结束并显示原因，不会等人处理或自动建立授权。旧客户端自身的询问仍由旧客户端控制。
 
 能发现设备但连接超时时，请检查被控端是否正在监听，以及路由和防火墙是否允许主控端访问会话端口（默认 `49321/TCP`）。Elink 不会自动修改防火墙。
 
 ## Windows 第一次连接
 
 1. **两台电脑都安装或解压 Elink。** 安装版选择 `Elink-<版本>-windows-x64-setup.exe`。便携版选择 `Elink-<版本>-windows-x64.zip`，完整解压后运行 `Elink/Elink.exe`，不要单独复制 EXE。两种版本均内置 Python 运行时和 FFmpeg。
-2. **让两台电脑处于互通的可信网络中。** 在两端启动 Elink，保持被控端运行。客户端会自动发现设备，无需先在被控端手动推流。
+2. **让两台电脑处于互通的可信网络中。** 在两端启动 Elink，保持被控端运行。客户端会自动发现设备，无需先在被控端手动推流。连接条件见上方「跨网络连接桌面」。
 3. **在主控端打开「我的设备」。** 点击目标电脑进入详情，选择「进入桌面」接管键鼠，或选择「观看模式」只看画面、听声音。多台电脑名称相似时，可在每台电脑左下角点击「本机」修改名称。
 4. **连接后按 `F8` 打开控制中心。** 首次使用可以保留自动设置，按 `F10` 查看实际表现，再根据需要调整画面。
 
@@ -43,7 +47,7 @@ tar -xzf Elink-0.7.7-linux-x64.tar.gz
 
 | 设置 | 在哪里生效 | 如何选择 |
 | --- | --- | --- |
-| 桌面采集方式（被控端） | B 采集桌面 | 自动、D3D11、DXCam、DXGI 或 Windows Graphics Capture（WGC）。菜单会显示实际使用的方式。 |
+| 桌面采集方式 | B 采集桌面 | 自动、D3D11、DXCam、DXGI 或 Windows Graphics Capture（WGC）。菜单会显示实际使用的方式。 |
 | 视频格式 | 两端协商 | H.264、H.265（HEVC）或 AV1。可用选项取决于两端能力。 |
 | 视频编解码 → 编码器 | B 压缩画面 | 根据被控端的设备能力选择自动、软件或可用的硬件编码器。 |
 | 视频编解码 → 解码器 | A 解码画面 | 根据主控端的设备能力选择。H.265 的软件解码统一显示为「软件 · hevc」。 |
@@ -52,7 +56,7 @@ tar -xzf Elink-0.7.7-linux-x64.tar.gz
 
 **在线切换采集方式需要两端均为 0.7.2 或更高版本。** 选中后自动应用，无需手动断开。主控端按设备记住成功应用的偏好。切换失败时，程序会尝试在同一块屏幕上恢复原采集方式，并提示原因。连接旧版时沿用被控端原有设置。
 
-自动模式在必要时可以回退到同一显示器的 GDI 采集。部分 NVIDIA 设备支持把 WGC 采集的 D3D11 纹理直接交给 H.264 NVENC 编码；其他组合可能仍需将画面读回内存。
+Windows 混合显卡电脑会为所选采集方式匹配目标屏幕，可由核显采集、独显编码，无需更改系统显卡设置。跨显卡时先将画面读回内存。部分 NVIDIA 设备可将 WGC 采集的 D3D11 纹理直接交给 H.264 NVENC 编码。自动模式在必要时可以回退到同一显示器的 GDI 采集。
 
 ### 远控窗口快捷键
 
@@ -121,6 +125,6 @@ New-Item -ItemType Directory -Force -Path $demo | Out-Null
 
 ## 构建与发布
 
-正式桌面版本由 [Desktop Release 工作流](.github/workflows/windows-release.yml) 分平台构建并验证。两端全部通过后，统一发布 Windows ZIP、EXE、Linux tar.gz、deb、`SHA256SUMS.txt` 和 `verification.json`。
+正式版本由 [Desktop Release 工作流](.github/workflows/windows-release.yml) 分平台构建并验证。三端全部通过后，统一发布 Windows ZIP、EXE、Linux tar.gz、deb、Android APK、AAB、`SHA256SUMS.txt` 和 `verification.json`。
 
 本地构建说明见 [RELEASING.md](RELEASING.md)，第三方组件说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

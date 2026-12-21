@@ -120,15 +120,10 @@ internal class RemoteSession(
     private var closed = false
     private var stopping = false
     private var offered = false
-    var confirmed by mutableStateOf(false)
-        private set
-    private var hasCapabilities = false
     private var channels = false
     private var foreground = false
     private var connected = false
     var status by mutableStateOf("正在建立加密连接…")
-        private set
-    var code by mutableStateOf("")
         private set
     var renderer by mutableStateOf<org.webrtc.SurfaceViewRenderer?>(null)
         private set
@@ -222,11 +217,9 @@ internal class RemoteSession(
                         withContext(Dispatchers.Main) { finish("信令发送失败") }
                     }
                 }
-                confirmed = tls.known
-                code = tls.code
-                status = "等待电脑确认…"
-                deadline(30000, "等待电脑确认超时")
-                send(wire.request(confirmed))
+                status = "正在连接电脑…"
+                deadline(30000, "连接超时，请检查电脑和网络")
+                send(wire.request(tls.known))
                 while (isActive) {
                     val msg = withContext(Dispatchers.IO) { Wire.read(source) }
                     handle(msg)
@@ -234,7 +227,7 @@ internal class RemoteSession(
             } catch (_: CancellationException) {
                 // Closed by the screen or the peer.
             } catch (_: SSLException) {
-                finish(if (tls.identityChanged) "电脑身份已变化，已停止连接" else "电脑忙碌或加密连接失败，请检查设备身份和时间")
+                finish(tls.identityError ?: "电脑忙碌或加密连接失败，请检查设备身份和时间")
             } catch (_: SocketTimeoutException) {
                 finish("连接超时，请检查电脑和网络")
             } catch (_: java.io.IOException) {
@@ -262,12 +255,6 @@ internal class RemoteSession(
     }
     private fun send(bytes: ByteArray) {
         if (!closed && outgoing.trySend(bytes).isFailure) finish("信令队列已满")
-    }
-    fun confirm() {
-        if (confirmed || stopping || closed || code.isEmpty()) return
-        confirmed = true
-        code = ""
-        if (hasCapabilities) negotiate() else status = "等待电脑确认…"
     }
     private fun negotiate() {
         try {
@@ -324,8 +311,9 @@ internal class RemoteSession(
             val reason = m["message"]?.jsonPrimitive?.content.orEmpty()
             finish(when {
                 "使用中" in reason -> "电脑正在使用中"
-                "超时" in reason -> "电脑确认或会话超时"
-                "未允许" in reason -> "电脑未允许共享"
+                "超时" in reason -> "电脑会话超时"
+                "未允许" in reason || "未获授权" in reason -> "电脑未允许共享"
+                "身份" in reason -> "设备身份校验失败"
                 else -> "电脑拒绝或未能启动共享"
             })
             return
@@ -339,15 +327,10 @@ internal class RemoteSession(
             "capabilities" -> {
                 require(m["revision"] == JsonPrimitive(0))
                 wire.capabilities(m)
-                hasCapabilities = true
-                status = "请核对本次连接码"
-                if (confirmed) {
-                    code = ""
-                    negotiate()
-                }
+                negotiate()
             }
             "candidate_failed" -> {
-                require(confirmed && wire.revision > 0 && !showing)
+                require(wire.revision > 0 && !showing)
                 negotiate()
             }
             "ready" -> {
@@ -376,7 +359,7 @@ internal class RemoteSession(
                     qualityStatus = "已应用"
                 } else qualityStatus = "调整失败，保留上次画质"
             }
-            "remembered" -> if (wire.active && confirmed) tls.remember()
+            "remembered" -> Unit // Legacy acknowledgements do not change device permissions.
             "mode" -> {
                 val control = m["control"]
                 require(control == JsonPrimitive(false) || control == JsonPrimitive(true))
