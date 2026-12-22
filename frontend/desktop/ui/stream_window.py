@@ -339,6 +339,7 @@ class StreamWindow(QWidget):
         self.preview = PreviewWidget(self, show_frame_info=False)
         self.preview.set_edge_padding(0)
         self.preview.capture_changed.connect(self._capture_changed)
+        self.preview.local_shortcut.connect(self._local_shortcut)
         self.toolbar = StreamTitleBar(self)
         self.title = self.toolbar.title
         self.pill = self.toolbar.pill
@@ -482,6 +483,7 @@ class StreamWindow(QWidget):
             ("Ctrl+Alt+Shift+Z", self.release_input),
         ):
             shortcut = QShortcut(QKeySequence(keys), self)
+            shortcut.setAutoRepeat(False)
             shortcut.activated.connect(callback)
             self._shortcuts.append(shortcut)
 
@@ -703,6 +705,14 @@ class StreamWindow(QWidget):
     def release_input(self) -> None:
         self.preview.release_input()
         self._layout()
+
+    def _local_shortcut(self, action: str) -> None:
+        if not self.preview.captured:
+            return
+        if action == "release":
+            self.release_input()
+        elif action == "disconnect":
+            self.close()
 
     def _capture_changed(self, captured: bool) -> None:
         if captured:

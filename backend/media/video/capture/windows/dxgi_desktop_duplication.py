@@ -46,6 +46,7 @@ class DesktopCapture:
         self._retry_at = 0.0
         self._gpu = None
         self._last_cursor = None
+        self._cursor_misses = 0
         self.dxgi_sample = None
         self.wgc_sample = None
         self.gpu_enabled = False
@@ -578,15 +579,30 @@ class DesktopCapture:
 
                 self.cursor_visible = cursor_visible()
             elif self.backend in {"dxcam", "dxgi", "gdi"}:
-                from backend.media.video.cursor.capture import CursorCapture
+                from backend.media.video.cursor.capture import CursorCapture, CursorError
                 from backend.media.video.cursor.overlay import CursorOverlay
 
                 if not hasattr(self, "cursor"):
                     self.cursor = CursorCapture()
                 self.cursor.include_image = mode != "local"
-                state = self.cursor.read()
-                self.cursor_visible = state.visible
-                if not state.is_empty and mode != "local":
+                try:
+                    state = self.cursor.read()
+                except CursorError:
+                    state = None
+                self.cursor_visible = state.visible if state is not None else None
+                # GetCursorInfo 或图标位图偶发缺失时最多沿用两帧。已知位置仍跟随本帧，
+                # 真实隐藏或切换到本机绘制时则立即清空，不能把旧指针留在桌面上。
+                if mode != "local" and (state is None or (state.visible and state.is_empty)):
+                    self._cursor_misses += 1
+                    if self._last_cursor is not None and self._cursor_misses <= 2:
+                        state = (
+                            self._last_cursor
+                            if state is None
+                            else replace(self._last_cursor, x=state.x, y=state.y)
+                        )
+                else:
+                    self._cursor_misses = 0
+                if state is not None and not state.is_empty and mode != "local":
                     if (
                         self.dxgi_sample
                         and self.dxgi_sample[0]
@@ -648,6 +664,8 @@ class DesktopCapture:
         self.route = self._pending_frame = None
         self._last = self._dxcam_frame = None
         self._last_cursor = None
+        self._cursor_misses = 0
+        self.cursor_visible = None
         if self._gpu is not None:
             self._gpu.close()
             self._gpu = None

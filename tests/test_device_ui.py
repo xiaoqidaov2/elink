@@ -700,6 +700,31 @@ class WindowConnectionTests(unittest.TestCase):
         self.assertIsNone(self.window._picture_dialog)
         APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
+    def test_stream_controls_release_before_popup_and_ignore_stale_shortcuts(self):
+        from frontend.desktop.diagnostics import _synthetic_frame
+
+        # The offscreen runner may have no display server. Exercise Qt's normal controller path.
+        self.enterContext(patch.dict(os.environ, {"DISPLAY": ":0"}))
+        self.window._session_connected(ViewerSettings(control_enabled=True))
+        stream = self.window._stream_window
+        self.assertTrue(all(not shortcut.autoRepeat() for shortcut in stream._shortcuts))
+        stream.set_session_active(True)
+        stream.set_input_available(True)
+        stream.set_frame(_synthetic_frame(0))
+        stream.preview.set_cursor_state({"mode": stream.preview.mouse_mode, "visible": True})
+        stream.preview.bind_input(lambda event: True, lambda enabled: True)
+        stream.activateWindow()
+        APP.processEvents()
+        self.assertTrue(stream.preview.capture_input())
+        QTest.keyClick(stream.preview, Qt.Key.Key_F8)
+        self.assertTrue(stream.panel.isVisible())
+        self.assertFalse(stream.preview.captured)
+        self.assertFalse(stream.preview._hover_resume)
+        with patch.object(stream, "close") as close:
+            stream.preview.local_shortcut.emit("disconnect")
+            close.assert_not_called()
+        stream.panel.close()
+
     def test_hover_submenus_switch_keep_slider_input_local_and_fit_screen(self):
         self.window._session_connected(ViewerSettings())
         stream = self.window._stream_window

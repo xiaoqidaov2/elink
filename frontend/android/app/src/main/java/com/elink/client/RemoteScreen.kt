@@ -34,7 +34,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 internal fun RemoteScreen(session: RemoteSession) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val activity = LocalContext.current as Activity
-    var expanded by remember { mutableStateOf(false) }
+    val controls = remember(session) { RemoteControlsState() }
+    var keyboardRequested by remember(session) { mutableStateOf(false) }
     var canvas by remember { mutableStateOf<RemoteCanvas?>(null) }
     val prefs = session.prefs
     var preferred by remember(session) { mutableStateOf(prefs.mode) }
@@ -42,9 +43,7 @@ internal fun RemoteScreen(session: RemoteSession) {
     val inputMode = if (fallback) InputMode.SCREEN_TOUCH else preferred
     var immersive by remember(session) { mutableStateOf(prefs.fullscreen) }
     var orientation by remember(session) { mutableIntStateOf(prefs.orientation) }
-    var adjusting by remember { mutableStateOf(false) }
-    var options by remember { mutableStateOf(false) }
-    var keys by remember { mutableStateOf(false) }
+    val adjusting = controls.layer == ControlLayer.ZOOM
     var fill by remember { mutableStateOf(false) }
     var viewport by remember(session.video, orientation) { mutableStateOf(Viewport()) }
     val bars = remember(activity) { WindowCompat.getInsetsController(activity.window, activity.window.decorView) }
@@ -52,8 +51,9 @@ internal fun RemoteScreen(session: RemoteSession) {
     DisposableEffect(session) {
         val window = activity.window
         val oldBehavior = bars.systemBarsBehavior
+        val oldStatusIcons = bars.isAppearanceLightStatusBars
+        bars.isAppearanceLightStatusBars = false
         bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        bars.hide(WindowInsetsCompat.Type.systemBars())
         val oldOrientation = activity.requestedOrientation
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val observer = LifecycleEventObserver { _, event ->
@@ -78,6 +78,7 @@ internal fun RemoteScreen(session: RemoteSession) {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             activity.requestedOrientation = oldOrientation
             bars.systemBarsBehavior = oldBehavior
+            bars.isAppearanceLightStatusBars = oldStatusIcons
             bars.show(WindowInsetsCompat.Type.systemBars())
         }
     }
@@ -90,14 +91,14 @@ internal fun RemoteScreen(session: RemoteSession) {
         if (immersive) bars.hide(WindowInsetsCompat.Type.systemBars())
         else bars.show(WindowInsetsCompat.Type.systemBars())
     }
-    BackHandler {
-        when {
-            typing -> canvas?.hideKeyboard()
-            adjusting -> adjusting = false
-            options -> options = false
-            expanded -> expanded = false
-            else -> session.disconnect()
+    LaunchedEffect(session.controlling) {
+        if (!session.controlling) {
+            keyboardRequested = false
+            if (controls.panelOpen && controls.page == ControlPage.INPUT) controls.show(ControlPage.PICTURE)
         }
+    }
+    BackHandler {
+        controls.back(typing, { canvas?.hideKeyboard() }, session::disconnect)
     }
     Box(Modifier.fillMaxSize().background(Color(0xff0b101b)).safeDrawingPadding().imePadding()) {
         session.renderer?.let { renderer ->
@@ -114,13 +115,27 @@ internal fun RemoteScreen(session: RemoteSession) {
                         layout(w,h) { child.place(rect.left, rect.top) }
                     }) {
                         AndroidView(factory = { renderer }, modifier = Modifier.fillMaxSize())
-                        if (session.controlling && !adjusting && !options) {
-                            AndroidView(factory = { context ->
-                                RemoteCanvas(context, session).also { view ->
-                                    canvas = view
-                                    view.post { view.requestFocus() }
-                                }
-                            }, update = { it.geometry = session.video; it.inputMode = inputMode }, modifier = Modifier.fillMaxSize())
+                        if (controls.canvasEnabled(session.controlling)) {
+                            AndroidView(
+                                factory = { context ->
+                                    RemoteCanvas(context, session).also { view ->
+                                        canvas = view
+                                        view.post {
+                                            if (view.isAttachedToWindow && canvas === view &&
+                                                controls.canvasEnabled(session.controlling)) {
+                                                view.requestFocus()
+                                                if (keyboardRequested) {
+                                                    keyboardRequested = false
+                                                    view.showKeyboard()
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize(),
+                                onRelease = { if (canvas === it) canvas = null },
+                                update = { it.geometry = session.video; it.inputMode = inputMode }
+                            )
                         }
                     }
                     if (adjusting) Box(Modifier.fillMaxSize().pointerInput(aspect) {
@@ -139,118 +154,52 @@ internal fun RemoteScreen(session: RemoteSession) {
                 CircularProgressIndicator()
                 TextButton(session::disconnect) { Text("取消连接", color = Color.White) }
             }
-        } else {
-            Column(Modifier.align(Alignment.TopCenter).padding(6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Surface(shape = RoundedCornerShape(24.dp), color = Color(0xe5202b3e), contentColor = Color.White) {
-                    Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                        TextButton({ expanded = !expanded; options = false; adjusting = false }) {
-                            Text(if (expanded) "收起" else "${session.status}  ▾", color = Color.White)
-                        }
-                        if (expanded) {
-                            if (session.controlling) {
-                                TextButton({
-                                    preferred = InputMode.entries[(preferred.ordinal + 1) % InputMode.entries.size]
-                                    prefs.mode = preferred
-                                }) { Text(inputMode.label, color = Color.White) }
-                            }
-                            TextButton({ options = !options; adjusting = false }) { Text("画面与声音", color = Color.White) }
-                            TextButton({ adjusting = !adjusting; options = false; fill = false }) {
-                                Text(if (adjusting) "完成缩放" else "缩放平移", color = Color.White)
-                            }
-                            TextButton({ viewport = Viewport(); fill = !fill; adjusting = false }) {
-                                Text(if (fill) "适应窗口" else "填充窗口", color = Color.White)
-                            }
-                            TextButton({ immersive = !immersive; prefs.fullscreen = immersive }) {
-                                Text(if (immersive) "退出全屏" else "全屏", color = Color.White)
-                            }
-                            TextButton({
-                                orientation = (orientation + 1) % 3
-                                prefs.orientation = orientation
-                            }) {
-                                Text(when (orientation) {
-                                    1 -> "锁定横屏"
-                                    2 -> "锁定竖屏"
-                                    else -> "跟随系统"
-                                }, color = Color.White)
-                            }
-                            if (session.controlling) {
-                                TextButton({ keys = !keys }) { Text("虚拟按键", color = Color.White) }
-                                TextButton({ if (typing) canvas?.hideKeyboard() else canvas?.showKeyboard() }, enabled = session.textAllowed) {
-                                    Text(when {
-                                        !session.textAllowed -> "不支持文本"
-                                        typing -> "收键盘"
-                                        else -> "键盘"
-                                    }, color = Color.White)
-                                }
-                                TextButton(session::watchOnly) { Text("退出控制", color = Color.White) }
-                            }
-                            TextButton(session::disconnect) { Text("断开", color = Color(0xffffa99d)) }
-                        }
-                    }
+        } else if (adjusting) {
+            Surface(Modifier.align(Alignment.BottomCenter).padding(12.dp),
+                shape = RoundedCornerShape(20.dp), color = Color(0xE51D2D48), contentColor = Color.White) {
+                Row(Modifier.padding(start = 16.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("双指缩放，滑动平移", Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyMedium)
+                    TextButton(controls::close) { Text("完成缩放", color = Color.White) }
                 }
-                if (fallback && session.controlling) Text(session.touchError.ifBlank { "电脑不支持平板触控，已使用屏幕触控" },
-                    Modifier.background(Color.Black), color = Color.White)
-                if (adjusting) Text("双指缩放、滑动平移，完成后恢复远控", Modifier.background(Color.Black), color = Color.White)
-                if (expanded && options) MediaPanel(session)
-                if (expanded && keys && session.controlling && !adjusting && !options) KeyStrip(session.input)
             }
-        }
-    }
-}
-
-@Composable
-private fun KeyStrip(input: InputChannel) {
-    val modifiers = remember { mutableStateListOf<Int>() }
-    val keys = remember { listOf("Ctrl" to 17, "Shift" to 16, "Alt" to 18, "A" to 65, "C" to 67,
-        "V" to 86, "Z" to 90, "Esc" to 27, "Tab" to 9, "Enter" to 13, "退格" to 8, "Del" to 46,
-        "←" to 37, "↑" to 38, "↓" to 40, "→" to 39) }
-    Row(Modifier.padding(top = 5.dp).background(Color(0xe5202b3e), RoundedCornerShape(16.dp))
-        .horizontalScroll(rememberScrollState())) {
-        for ((label, vk) in keys) {
-            TextButton(onClick = {
-                if (vk in 16..18) {
-                    if (!modifiers.remove(vk)) modifiers.add(vk)
-                } else {
-                    modifiers.forEach { input.key(it, true) }
-                    input.tapKey(vk)
-                    modifiers.asReversed().forEach { input.key(it, false) }
-                    modifiers.clear()
-                }
-            }) { Text(label, color = if (vk in modifiers) Color(0xff79baff) else Color.White) }
-        }
-    }
-}
-
-@Composable
-private fun MediaPanel(session: RemoteSession) {
-    Surface(Modifier.widthIn(max = 440.dp).padding(6.dp), shape = RoundedCornerShape(16.dp)) {
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(14.dp)) {
-            Text("协商画质 · ${session.actual.summary}", style = MaterialTheme.typography.titleSmall)
-            if (session.runtimeInfo.isNotBlank()) Text(session.runtimeInfo, style = MaterialTheme.typography.bodySmall)
-            Text(session.metrics, style = MaterialTheme.typography.bodySmall)
-            if (session.canAdjust) {
-                val q = session.quality
-                @Composable fun choices(name: String, values: List<Int>, selected: Int, change: (Int) -> DisplaySettings) {
-                    Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                        Text(name)
-                        for (v in values) if (session.supports(change(v))) {
-                            TextButton({ session.configure(change(v)) }, enabled = !session.applying) {
-                                Text((if (v == selected) "✓" else "") + if (v == 0) "自动" else v.toString())
+        } else if (controls.panelOpen) {
+            RemotePanel(session, controls) { page ->
+                when (page) {
+                    ControlPage.PICTURE -> PicturePage(session)
+                    ControlPage.DISPLAY -> {
+                        val fit = when {
+                            fill -> "填充窗口"
+                            viewport != Viewport() -> "自定义缩放"
+                            else -> "适应窗口"
+                        }
+                        ChoiceRow("画面比例", fit, listOf("适应窗口", "填充窗口"), { it }) {
+                            fill = it == "填充窗口"
+                            viewport = Viewport()
+                        }
+                        TextButton({ fill = false; controls.zoom() }, Modifier.padding(horizontal = 6.dp)) {
+                            Text("缩放平移")
+                        }
+                        SwitchRow("全屏", immersive) { immersive = it; prefs.fullscreen = it }
+                        OrientationRow(orientation) { orientation = it; prefs.orientation = it }
+                    }
+                    ControlPage.INPUT -> InputPage(session, controls, preferred, inputMode,
+                        onMode = { preferred = it; prefs.mode = it },
+                        onKeyboard = {
+                            if (session.textAllowed) {
+                                keyboardRequested = true
+                                controls.close()
                             }
                         }
-                    }
+                    )
+                    ControlPage.SOUND -> SoundPage(session, controls)
                 }
-                choices("分辨率 p", DisplaySettings.heights, q.height) { q.copy(height = it) }
-                choices("帧率 fps", DisplaySettings.rates, q.fps) { q.copy(fps = it) }
-                choices("码率 kbps", DisplaySettings.bitrates, q.rate) { q.copy(rate = it) }
-                if (session.qualityStatus.isNotEmpty()) Text(session.qualityStatus)
-            } else Text("电脑未开放实时画质调整")
-            Text(session.sound)
-            if (session.canPlay) Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton({ session.changeVolume(if (session.volume == 0) 100 else 0) }) {
-                    Text(if (session.volume == 0) "开启声音" else "静音")
-                }
-                Slider(session.volume.toFloat(), { session.changeVolume(it.toInt()) }, Modifier.weight(1f), valueRange = 0f..100f)
+            }
+        } else {
+            FloatingControl(prefs) {
+                canvas?.cancelInput()
+                keyboardRequested = false
+                val page = controls.page.takeIf { it in ControlPage.available(session.controlling) }
+                controls.show(page ?: ControlPage.PICTURE)
             }
         }
     }

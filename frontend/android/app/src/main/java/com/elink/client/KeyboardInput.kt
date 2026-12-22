@@ -40,6 +40,13 @@ internal fun virtualKey(code: Int): Int? = when (code) {
     else -> null
 }
 
+internal fun cancelCanvasInput(pointer: PointerInput, touch: TouchInput, input: InputChannel) {
+    input.discardPendingMotion()
+    pointer.cancel()
+    touch.cancel()
+    input.releaseKeys()
+}
+
 /** Only events delivered to the visible remote canvas are forwarded. */
 internal class RemoteCanvas(context: Context, private val session: RemoteSession) : View(context) {
     private val input = session.input
@@ -49,11 +56,11 @@ internal class RemoteCanvas(context: Context, private val session: RemoteSession
     var inputMode: InputMode = InputMode.SCREEN_TOUCH
         set(value) {
             if (field != value) {
-                pointer.cancel(); touch.cancel()
-                input.releaseKeys()
+                cancelCanvasInput(pointer, touch, input)
                 field = value
             }
         }
+    private var editing = false
     private val ime get() = context.getSystemService(InputMethodManager::class.java)
     var geometry = session.video
         set(value) { if (field != value) { pointer.cancel(); touch.cancel() }; field = value }
@@ -81,15 +88,19 @@ internal class RemoteCanvas(context: Context, private val session: RemoteSession
         return if (inputMode == InputMode.POINTER) pointer.onEvent(event, geometry, width, height) else false
     }
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        pointer.cancel(); touch.cancel()
-        input.releaseKeys()
+        cancelCanvasInput(pointer, touch, input)
     }
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
-        if (!hasWindowFocus) { pointer.cancel(); touch.cancel() }
+        if (!hasWindowFocus) cancelCanvasInput(pointer, touch, input)
+    }
+    fun cancelInput() {
+        cancelCanvasInput(pointer, touch, input)
+        hideKeyboard()
+        clearFocus()
     }
     override fun onDetachedFromWindow() {
-        pointer.cancel(); touch.cancel(); input.releaseKeys(); hideKeyboard()
+        cancelInput()
         super.onDetachedFromWindow()
     }
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -106,32 +117,42 @@ internal class RemoteCanvas(context: Context, private val session: RemoteSession
         return false
     }
     fun showKeyboard() {
-        if (session.textAllowed && requestFocus()) ime?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+        if (session.textAllowed && isAttachedToWindow && hasWindowFocus() && requestFocus()) {
+            // A newly attached canvas takes hardware focus without automatically opening the IME.
+            editing = true
+            ime?.restartInput(this)
+            ime?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+        }
     }
-    fun hideKeyboard() { ime?.hideSoftInputFromWindow(windowToken, 0) }
-    override fun onCheckIsTextEditor() = session.textAllowed
+    fun hideKeyboard() {
+        if (!editing) return
+        editing = false
+        ime?.hideSoftInputFromWindow(windowToken, 0)
+    }
+    override fun onCheckIsTextEditor() = editing && session.textAllowed
+    private fun acceptsText() = onCheckIsTextEditor() && isAttachedToWindow && hasFocus()
     override fun onCreateInputConnection(info: EditorInfo): InputConnection? {
-        if (!session.textAllowed) return null
+        if (!onCheckIsTextEditor()) return null
         info.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         info.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_NONE or
             EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
         return object : BaseInputConnection(this, true) {
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                if (!session.textAllowed || !isAttachedToWindow) return false
+                if (!acceptsText()) return false
                 super.finishComposingText(); editable?.clear()
                 input.commit(text?.toString().orEmpty())
                 return true
             }
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                if (!session.textAllowed || !isAttachedToWindow) return false
+                if (!acceptsText()) return false
                 if (!editable.isNullOrEmpty()) return super.deleteSurroundingText(beforeLength, afterLength)
                 repeat(beforeLength.coerceIn(0, 32)) { input.tapKey(8) }
                 repeat(afterLength.coerceIn(0, 32)) { input.tapKey(46) }
                 return true
             }
-            override fun sendKeyEvent(event: KeyEvent) = isAttachedToWindow && dispatchKeyEvent(event)
+            override fun sendKeyEvent(event: KeyEvent) = acceptsText() && dispatchKeyEvent(event)
             override fun performEditorAction(actionCode: Int): Boolean {
-                if (!session.textAllowed || !isAttachedToWindow) return false
+                if (!acceptsText()) return false
                 input.tapKey(13); return true
             }
         }

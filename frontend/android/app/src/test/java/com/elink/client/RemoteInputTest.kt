@@ -66,6 +66,44 @@ class RemoteInputTest {
         }
     }
 
+    @Test fun openingControlsCancelsDragAndModifiersWithoutRestartingTheSession() {
+        val controls = RemoteControlsState()
+        val touch = TouchInput(input)
+        input.start(true)
+        input.key(17, true)
+        pointer.directDrag = true
+        pointer.down(1, 0f, 0f, 0, center)
+        pointer.move(50f, 40f, 100, center)
+        cancelCanvasInput(pointer, touch, input)
+        controls.show(ControlPage.PICTURE)
+        cancelCanvasInput(pointer, touch, input) // View detach must be idempotent.
+        pointer.up(200, center)
+        assertEquals(listOf(true, false), events("mouse_button").map { it.getValue("pressed").jsonPrimitive.boolean })
+        assertEquals(listOf(true, false), events("key").map { it.getValue("pressed").jsonPrimitive.boolean })
+        assertTrue(input.active)
+        assertFalse(controls.canvasEnabled(true))
+        controls.close()
+        assertTrue(controls.canvasEnabled(true))
+        input.stop()
+        val count = sent.size
+        cancelCanvasInput(pointer, touch, input)
+        input.tapKey(65)
+        assertFalse(controls.canvasEnabled(false))
+        assertEquals(count, sent.size)
+    }
+
+    @Test fun pendingMotionDoesNotLeakIntoThePanel() {
+        input.start(true)
+        input.move(center)
+        blocked = "motion"
+        input.move(Position(1, 1))
+        cancelCanvasInput(pointer, TouchInput(input), input)
+        blocked = ""
+        input.flushMotion()
+        assertEquals(1, events("mouse_move").size)
+        assertTrue(input.active)
+    }
+
     @Test fun onlyMotionCanBeCoalesced() {
         input.start(true); input.move(center)
         blocked = "motion"

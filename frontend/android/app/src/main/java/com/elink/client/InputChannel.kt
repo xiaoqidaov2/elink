@@ -126,6 +126,7 @@ internal class InputChannel(private val write: (String, ByteBuffer) -> Boolean) 
     }
 
     fun flushMotion() { pending?.let { move(it) } }
+    fun discardPendingMotion() { pending = null }
 
     fun button(button: Int, down: Boolean) {
         if (!active || recovering || button !in 1..3 || down == (button in buttons)) return

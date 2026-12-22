@@ -944,6 +944,52 @@ class WindowsCaptureFallbackTests(unittest.TestCase):
         desktop._source.close.assert_not_called()
         self.assertEqual(desktop.config.fps, 120)
 
+    def test_cursor_misses_reuse_only_recent_shape_and_never_override_hidden(self):
+        from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
+        from backend.media.video.cursor.capture import CursorError, CursorState
+
+        desktop = DesktopCapture(CaptureConfig(backend="dxgi"))
+        desktop.backend = "dxgi"
+        desktop.cursor_mode = "remote"
+        desktop._source = Mock(reused=True, wait_ms=0.1, copy_ms=0)
+        desktop._source.read.side_effect = lambda: Frame(bytes(16), width=2, height=2)
+        desktop.cursor = Mock()
+        pointer = CursorState(0, 0, 1, 1, image=b"\xff" * 4)
+        missing = CursorState(1, 0)
+        desktop.cursor.read.side_effect = [
+            pointer,
+            missing,
+            CursorError("temporary"),
+            missing,
+            pointer,
+            CursorState(0, 0, visible=False),
+            missing,
+            pointer,
+            missing,
+            missing,
+            pointer,
+        ]
+        original = desktop.read()
+        moved = desktop.read()
+        self.assertTrue(any(moved.data))
+        self.assertNotEqual(original.data, moved.data)
+        self.assertEqual(desktop.read().data, moved.data)
+        self.assertIsNone(desktop.cursor_visible)
+        self.assertFalse(any(desktop.read().data))
+        self.assertEqual(desktop.read().data, original.data)
+        self.assertFalse(any(desktop.read().data))
+        self.assertIs(desktop.cursor_visible, False)
+        self.assertFalse(any(desktop.read().data))
+        self.assertTrue(any(desktop.read().data))
+        desktop.cursor_mode = "local"
+        self.assertFalse(any(desktop.read().data))
+        desktop.cursor_mode = "remote"
+        self.assertFalse(any(desktop.read().data))
+        self.assertTrue(any(desktop.read().data))
+        desktop.close()
+        self.assertIsNone(desktop._last_cursor)
+        self.assertIsNone(desktop.cursor_visible)
+
     def test_pointer_only_notification_releases_dxgi_frame_without_copy(self):
         from backend.media.video.capture.windows import dxgi_capture as dxgi
 

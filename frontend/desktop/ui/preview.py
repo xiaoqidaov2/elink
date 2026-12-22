@@ -38,6 +38,7 @@ class PreviewWidget(QWidget):
     """等比缩放显示帧，并叠加状态与 HUD。"""
 
     capture_changed = Signal(bool)
+    local_shortcut = Signal(str)
     input_error = Signal(object)
     presented = Signal()
     frame_presented = Signal(object)
@@ -66,6 +67,7 @@ class PreviewWidget(QWidget):
         self._send_input = None
         self._set_input_focus = None
         self._keyboard_hook = None
+        self._qt_keys_down: set[int] = set()
         self._raw_mouse = self._confinement = None
         if detect().is_windows:
             from backend.input_capture.windows.raw_mouse import CursorConfinement, RawMouseInput
@@ -306,6 +308,7 @@ class PreviewWidget(QWidget):
         self.setCursor(
             Qt.CursorShape.ArrowCursor if self._native_pointer() else Qt.CursorShape.BlankCursor
         )
+        self._refresh_pointer()
 
     def request_mouse_mode(self) -> None:
         self.release_input()
@@ -326,13 +329,42 @@ class PreviewWidget(QWidget):
         relative = self._raw_mouse is not None and relative_mouse(
             self.mouse_mode, self._cursor_visible
         )
-        if relative != self._relative:
-            captured = self.captured
-            self.release_input()
-            self._relative = relative
-            if captured:
-                self.capture_input()
-        self.update()
+        if relative == self._relative:
+            return
+        self._relative = relative
+        if self.captured:
+            # 显隐只切换鼠标资源，不重建输入代次，也不短暂恢复系统箭头。
+            self._absolute_last = self._absolute_position = self._warp_position = None
+            self._sensitivity.remainder = [0.0, 0.0]
+            self._software_position = self.mapFromGlobal(QCursor.pos())
+            self._sync_pointer()
+            try:
+                if relative:
+                    self._start_relative_mouse()
+                else:
+                    self._stop_relative_mouse()
+            except Exception as exc:
+                self.release_input(reason="切换鼠标模式失败")
+                self.input_error.emit(exc)
+
+    def _start_relative_mouse(self) -> None:
+        if self._raw_mouse is not None and QApplication.platformName() == "windows":
+            self.grabMouse(QCursor(Qt.CursorShape.BlankCursor))
+            self._raw_mouse.start(int(self.winId()))
+            self._confine_cursor()
+
+    def _stop_relative_mouse(self) -> None:
+        if self._raw_mouse is not None:
+            self._raw_mouse.stop()
+            self._confinement.release()
+        if QWidget.mouseGrabber() is self:
+            self.releaseMouse()
+
+    def _refresh_pointer(self) -> None:
+        if self._overlay is not None and self._overlay.isVisible():
+            self._overlay.update()
+        else:
+            self.update()
 
     def video_contains(self, position) -> bool:
         rect = self._target_rect()
@@ -374,12 +406,17 @@ class PreviewWidget(QWidget):
         self._absolute_last = self._absolute_position = None
         self._software_position = self.mapFromGlobal(QCursor.pos())
         self._sync_pointer()
-        self._input_timer.start()
         try:
             if self._raw_mouse is not None and QApplication.platformName() == "windows":
                 from backend.input_capture.windows.send_input_hook import SendInputHookCapture
 
-                hook = SendInputHookCapture(keyboard_only=True, active=lambda: self.captured)
+                hook = SendInputHookCapture(
+                    keyboard_only=True,
+                    active=lambda: self.captured
+                    and self.control_enabled
+                    and self._keyboard_hook is hook,
+                    foreground_window=int(self.window().winId()),
+                )
                 try:
                     hook.open()
                     self._keyboard_hook = hook
@@ -387,10 +424,8 @@ class PreviewWidget(QWidget):
                 except Exception as exc:
                     # Qt continues to supply ordinary keys if the shell hook is unavailable.
                     self.input_error.emit(exc)
-                if self._relative:
-                    self.grabMouse(QCursor(Qt.CursorShape.BlankCursor))
-                    self._raw_mouse.start(int(self.winId()))
-                    self._confine_cursor()
+            if self._relative:
+                self._start_relative_mouse()
         except Exception as exc:
             self.release_input()
             self.input_error.emit(exc)
@@ -403,19 +438,16 @@ class PreviewWidget(QWidget):
         self._hover_resume = resume and (was_captured or self._hover_resume)
         self.captured = False
         self._input_timer.stop()
+        self._qt_keys_down.clear()
         hook, self._keyboard_hook = self._keyboard_hook, None
         if hook is not None:
             hook.close()
-        if self._raw_mouse is not None:
-            self._raw_mouse.stop()
-            self._confinement.release()
-        if QWidget.mouseGrabber() is self:
-            self.releaseMouse()
+        self._stop_relative_mouse()
         self.unsetCursor()
         self._sensitivity.remainder = [0.0, 0.0]
         self._absolute_last = self._absolute_position = None
         self._software_position = self._warp_position = None
-        self.update()
+        self._refresh_pointer()
         if was_captured:
             logger.info("预览释放输入: %s", reason)
             if self._set_input_focus is not None:
@@ -423,9 +455,33 @@ class PreviewWidget(QWidget):
             self.capture_changed.emit(False)
 
     def _poll_keyboard(self) -> None:
-        if self._keyboard_hook is not None:
-            for event in self._keyboard_hook.read_all():
-                self._send(event)
+        hook = self._keyboard_hook
+        if hook is None:
+            return
+        if (
+            not self.window().isActiveWindow()
+            or not self.hasFocus()
+            or QApplication.activeModalWidget()
+            or QApplication.activePopupWidget()
+        ):
+            self.release_input(reason="失焦")
+            return
+        # 分辨率或窗口尺寸变化可能让静止的指针落入黑边，不一定再收到 MouseMove。
+        if (
+            not self._relative
+            and QApplication.platformName() == "windows"
+            and not self.video_contains(self.mapFromGlobal(QCursor.pos()))
+        ):
+            self.release_input(reason="离开画面", resume=True)
+            return
+        for event in hook.read_all():
+            if hook is not self._keyboard_hook or not self.captured:
+                break
+            action = event.extra.get("local_shortcut")
+            if action:
+                self.local_shortcut.emit(action)
+                break
+            self._send(event)
 
     def _send(self, event: InputEvent) -> None:
         if self.captured and self._send_input is not None:
@@ -468,8 +524,8 @@ class PreviewWidget(QWidget):
                     extra={"coordinates": "normalized"},
                 )
             )
-        if not self._native_pointer():
-            self.update()
+        if self.mouse_mode == "local" and not self._native_pointer():
+            self._refresh_pointer()
 
     def mouseMoveEvent(self, event) -> None:
         self.resume_hover_input(event.position())
@@ -515,6 +571,9 @@ class PreviewWidget(QWidget):
         event.accept()
 
     def _key(self, event, pressed: bool) -> None:
+        if self.captured and self._keyboard_hook is not None:
+            # 先处理已经入队的组合键，避免随后到达的普通 Qt 按键抢在修饰键释放之前。
+            self._poll_keyboard()
         if self.captured and not event.isAutoRepeat():
             windows = detect().is_windows
             vk = int(event.nativeVirtualKey() or 0) if windows else 0
@@ -557,6 +616,15 @@ class PreviewWidget(QWidget):
                     vk = 0x30 + ")!@#$%^&*(".index(chr(event.key()))
             scan = int(event.nativeScanCode() or 0) if windows else 0
             if 0 < vk <= 255 and vk not in (0x77, 0x79, 0x7A):
+                if self._keyboard_hook is not None:
+                    # 离开再返回后，旧按键的抬起不属于新会话。
+                    if pressed:
+                        self._qt_keys_down.add(vk)
+                    elif vk in self._qt_keys_down:
+                        self._qt_keys_down.remove(vk)
+                    else:
+                        event.accept()
+                        return
                 self._send(
                     InputEvent(
                         EventType.KEY,

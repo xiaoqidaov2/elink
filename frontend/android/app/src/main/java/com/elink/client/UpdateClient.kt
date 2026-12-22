@@ -81,7 +81,9 @@ internal object UpdateClient {
             metadata("SHA256SUMS.txt"), PackageInfoCompat.getLongVersionCode(current), Build.SUPPORTED_ABIS.toList())
     }
 
-    suspend fun downloadAndInstall(activity: Activity, update: AndroidUpdate) = withContext(Dispatchers.IO) {
+    suspend fun downloadAndInstall(
+        activity: Activity, update: AndroidUpdate, onProgress: (Int) -> Unit
+    ) = withContext(Dispatchers.IO) {
         if (!activity.packageManager.canRequestPackageInstalls()) {
             withContext(Dispatchers.Main) {
                 activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}")))
@@ -99,6 +101,7 @@ internal object UpdateClient {
                 connection.inputStream.use { input -> temporary.outputStream().use { output ->
                     val buffer = ByteArray(64 * 1024)
                     var total = 0L
+                    var lastPercent = 0
                     while (true) {
                         ensureActive()
                         val count = input.read(buffer)
@@ -107,6 +110,11 @@ internal object UpdateClient {
                         require(total <= update.size) { "更新文件超过大小限制" }
                         digest.update(buffer, 0, count)
                         output.write(buffer, 0, count)
+                        val percent = (total * 100 / update.size).toInt()
+                        if (percent != lastPercent) {
+                            lastPercent = percent
+                            withContext(Dispatchers.Main) { onProgress(percent) }
+                        }
                     }
                     require(total == update.size && digest.digest().hex() == update.sha256) { "更新文件校验失败" }
                 } }

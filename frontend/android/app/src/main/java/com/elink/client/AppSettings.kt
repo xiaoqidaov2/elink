@@ -16,6 +16,12 @@ internal class AppSettings(context: Context) {
     var fullscreen: Boolean
         get() = prefs.getBoolean("fullscreen", true)
         set(value) { prefs.edit().putBoolean("fullscreen", value).apply() }
+    var ball: BallPosition
+        get() = BallPosition(prefs.getFloat("ballX", 1f), prefs.getFloat("ballY", 1f)).bounded()
+        set(value) {
+            val point = value.bounded()
+            prefs.edit().putFloat("ballX", point.x).putFloat("ballY", point.y).apply()
+        }
     var orientation: Int
         get() = prefs.getInt("orientation", 0).coerceIn(0, 2)
         set(value) { prefs.edit().putInt("orientation", value).apply() }

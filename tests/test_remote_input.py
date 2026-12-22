@@ -717,6 +717,106 @@ class WindowInputTests(unittest.TestCase):
         self.assertTrue(self.preview.capture_input())
         self.assertFalse(self.preview._relative)
 
+    def test_remote_visibility_switches_mouse_without_releasing_input(self):
+        view = self.preview
+        view.set_mouse_mode("remote")
+        view.set_cursor_state({"mode": "remote", "visible": True})
+        self.assertTrue(view.capture_input())
+        changed = []
+        view.capture_changed.connect(changed.append)
+        with (
+            patch.object(view, "_start_relative_mouse") as start,
+            patch.object(view, "_stop_relative_mouse") as stop,
+            patch.object(view, "unsetCursor") as restore,
+        ):
+            for visible in (False, None, False, True, True, False, True):
+                view.set_cursor_state({"mode": "remote", "visible": visible})
+                self.assertTrue(view.captured)
+                self.assertEqual(view.cursor().shape(), Qt.CursorShape.BlankCursor)
+            self.assertEqual((start.call_count, stop.call_count), (2, 2))
+            restore.assert_not_called()
+        self.assertEqual(changed, [])
+        self.assertEqual(self.focuses, [True])
+
+    def test_mouse_transition_failure_releases_once(self):
+        view = self.preview
+        self.assertTrue(view.capture_input())
+        errors = []
+        view.input_error.connect(errors.append)
+        with patch.object(view, "_start_relative_mouse", side_effect=OSError("unavailable")):
+            view.set_cursor_state({"mode": "smart", "visible": False})
+        self.assertFalse(view.captured)
+        self.assertEqual(self.focuses, [True, False])
+        self.assertEqual(len(errors), 1)
+
+    def test_release_shortcut_discards_queued_input_and_requires_new_click(self):
+        view = self.preview
+        self.assertTrue(view.capture_input())
+        hook = view._keyboard_hook = Mock()
+        hook.read_all.return_value = [
+            InputEvent(EventType.KEY, key_code=18, pressed=True),
+            InputEvent(
+                EventType.KEY, key_code=90, pressed=True, extra={"local_shortcut": "release"}
+            ),
+            InputEvent(EventType.KEY, key_code=90, pressed=False),
+        ]
+        view._poll_keyboard()
+        self.assertFalse(view.captured)
+        self.assertFalse(view._hover_resume)
+        hook.close.assert_called_once()
+        self.assertEqual([e.key_code for e in self.events], [18])
+        self.assertTrue(view.capture_input())
+        view._poll_keyboard()
+        self.assertEqual([e.key_code for e in self.events], [18])
+
+    def test_windows_shortcuts_and_qt_keys_have_one_owner_across_leave_and_reentry(self):
+        from backend.input_capture.windows import send_input_hook as impl
+
+        view = self.preview
+        self.assertTrue(view.capture_input())
+        hook = view._keyboard_hook = impl.SendInputHookCapture(keyboard_only=True)
+        with patch.object(impl.user32, "CallNextHookEx", return_value=0):
+            for vk, down in ((0xA4, True), (90, True), (90, False), (0xA4, False)):
+                data = impl._KBDLLHOOKSTRUCT(vkCode=vk)
+                msg = impl.WM_SYSKEYDOWN if down else impl.WM_SYSKEYUP
+                self.assertEqual(hook._keyboard_callback(0, msg, ctypes.addressof(data)), 1)
+        QTest.keyClick(view, Qt.Key.Key_A)
+        self.assertEqual([e.key_code for e in self.events], [0xA4, 90, 90, 0xA4, 65, 65])
+        self.assertTrue(view.captured)
+        QTest.keyPress(view, Qt.Key.Key_B)
+        hook._enqueue(InputEvent(EventType.KEY, key_code=18, pressed=True))
+        APP.sendEvent(view, QEvent(QEvent.Type.Leave))
+        self.assertFalse(view.captured)
+        self.assertEqual(hook.read_all(), [])
+        with patch.object(QApplication, "widgetAt", return_value=view):
+            self.assertTrue(view.resume_hover_input(QPointF(view._target_rect().center())))
+        view._keyboard_hook = impl.SendInputHookCapture(keyboard_only=True)
+        self.events.clear()
+        QTest.keyRelease(view, Qt.Key.Key_B)
+        self.assertEqual(self.events, [])
+        self.window.set_input_available(False)
+        self.assertFalse(view.captured)
+        QTest.keyClick(view, Qt.Key.Key_R, Qt.KeyboardModifier.AltModifier)
+        self.assertEqual(self.events, [])
+
+    def test_stationary_pointer_outside_resized_video_loses_shortcuts(self):
+        view = self.preview
+        self.assertTrue(view.capture_input())
+        hook = view._keyboard_hook = Mock()
+        with (
+            patch.object(QApplication, "platformName", return_value="windows"),
+            patch(
+                "frontend.desktop.ui.preview.QCursor.pos",
+                return_value=view.mapToGlobal(QPoint(-1, 0)),
+            ),
+        ):
+            view._poll_keyboard()
+        hook.close.assert_called_once()
+        hook.read_all.assert_not_called()
+        self.assertFalse(view.captured)
+        self.assertTrue(view._hover_resume)
+        self.assertFalse(self.events)
+
     def test_local_mode_waits_for_cursor_free_video_before_capture(self):
         self.preview.set_mouse_mode("local")
         self.preview.request_mouse_mode()
@@ -1232,6 +1332,54 @@ class WindowsAdapterTests(unittest.TestCase):
             hook.active = lambda: False
             self.assertEqual(hook._keyboard_callback(0, impl.WM_KEYUP, ctypes.addressof(data)), 0)
             self.assertEqual(hook.read_all(), [])
+
+    def test_shortcuts_own_both_edges_only_in_the_foreground_preview(self):
+        from backend.input_capture.windows import send_input_hook as impl
+
+        hook = impl.SendInputHookCapture(keyboard_only=True, foreground_window=123)
+
+        def key(vk, down=True, flags=0):
+            msg = impl.WM_SYSKEYDOWN if down else impl.WM_SYSKEYUP
+            data = impl._KBDLLHOOKSTRUCT(vkCode=vk, flags=flags)
+            return hook._keyboard_callback(0, msg, ctypes.addressof(data))
+
+        with (
+            patch.object(impl.user32, "CallNextHookEx", return_value=0),
+            patch.object(impl.user32, "GetForegroundWindow", return_value=123) as foreground,
+        ):
+            for mod, vk in ((0xA4, 82), (0xA5, 90), (0x12, 9), (0x5B, 69), (0xA2, 67), (0xA1, 65)):
+                self.assertEqual(
+                    [key(mod), key(vk), key(vk), key(mod, False), key(vk, False)], [1] * 5
+                )
+                events = hook.read_all()
+                self.assertEqual(
+                    [(e.key_code, e.pressed) for e in events],
+                    [(mod, True), (vk, True), (mod, False), (vk, False)],
+                )
+                self.assertFalse(any("local_shortcut" in e.extra for e in events))
+            self.assertEqual([key(65), key(0xA4), key(65), key(65, False)], [0, 1, 0, 0])
+            self.assertEqual(
+                [key(82), key(82, False), key(90), key(90, False), key(0xA4, False)], [1] * 5
+            )
+            self.assertEqual([e.key_code for e in hook.read_all()], [0xA4, 82, 82, 90, 90, 0xA4])
+            self.assertEqual(key(0xA4, flags=impl.LLKHF_INJECTED), 0)
+            foreground.return_value = 456
+            self.assertEqual([key(0xA4), key(90), key(0x5B)], [0, 0, 0])
+            self.assertFalse(hook.read_all())
+
+    def test_only_full_elink_chords_are_local_actions(self):
+        from backend.input_capture.windows.send_input_hook import SendInputHookCapture
+
+        for vk, action in ((90, "release"), (81, "disconnect")):
+            hook = SendInputHookCapture(keyboard_only=True)
+            for modifier in (0xA3, 0xA4, 0x10):
+                self.assertEqual(hook._shortcut_route(modifier, True), "remote")
+            self.assertEqual(hook._shortcut_route(vk, True), action)
+            self.assertEqual(hook._shortcut_route(vk, True), "repeat")
+        for vk in (0x77, 0x79, 0x7A):
+            self.assertEqual(
+                SendInputHookCapture(keyboard_only=True)._shortcut_route(vk, True), "qt"
+            )
 
     def test_raw_input_uses_signed_hardware_deltas(self):
         raw = _RawInput()
