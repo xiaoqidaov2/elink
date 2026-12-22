@@ -19,11 +19,65 @@ from PySide6.QtGui import QColor, QFont, QImage, QPainter, QSurfaceFormat
 from PySide6.QtNetwork import QHostAddress
 from PySide6.QtWidgets import QApplication
 
-from frontend.desktop.access import AccessStore
+from frontend.desktop.access import DesktopIdentity
 from frontend.desktop.connection import DesktopConnection
 from frontend.desktop.service import HostSettings, SessionService, ViewerSettings
 from frontend.desktop.ui.preview import PreviewWidget
 from frontend.desktop.ui.video_surface import video_surface_format
+
+
+def isolated_identities(
+    root: Path, host_id: str, mode: str = "view"
+) -> tuple[DesktopIdentity, DesktopIdentity]:
+    """Ephemeral issuer for a single isolated benchmark. No pairing files or global trust."""
+    from datetime import datetime, timedelta, timezone
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    now = datetime.now(timezone.utc)
+    issuer = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "Elink loopback test CA")])
+    template = (
+        x509.CertificateBuilder()
+        .issuer_name(name)
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(hours=1))
+    )
+    ca = (
+        template.subject_name(name)
+        .public_key(issuer.public_key())
+        .serial_number(x509.random_serial_number())
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .sign(issuer, hashes.SHA256())
+    )
+    pem = serialization.Encoding.PEM
+
+    def issue(role, scope):
+        store = DesktopIdentity(root / role)
+        directory = store.managed = root / "issuer" / role
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        key = ec.generate_private_key(ec.SECP256R1())
+        certificate = (
+            template.subject_name(x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, role)]))
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .add_extension(
+                x509.SubjectAlternativeName([x509.UniformResourceIdentifier("urn:elink:" + scope)]),
+                critical=False,
+            )
+            .sign(issuer, hashes.SHA256())
+        )
+        (directory / "ca.pem").write_bytes(ca.public_bytes(pem))
+        (directory / "cert.pem").write_bytes(certificate.public_bytes(pem))
+        (directory / "key.pem").write_bytes(
+            key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+        )
+        (directory / "key.pem").chmod(0o600)
+        return store
+
+    return issue("host", "host:" + host_id), issue("viewer", mode)
 
 
 def direct_quality(seconds, width, height, fps, bitrate, codec, encoder):
@@ -315,7 +369,6 @@ def paired(
     capture_backend="auto",
     frame_marker=False,
     frame_route="auto",
-    access_dir=None,
 ):
     """One loopback signalling endpoint per machine, joined by local port forwarding."""
     from types import SimpleNamespace
@@ -447,11 +500,8 @@ def paired(
     service = Recorder()
     settings = HostSettings(capture_backend="auto" if capture_backend == "gdi" else capture_backend)
     connection = DesktopConnection(service, "bbbbbbbb" if host else "aaaaaaaa", settings)
-    if access_dir is None:
-        raise ValueError("双机测试需要独立的测试身份目录")
-    connection.access = AccessStore(access_dir)
-    if not connection.access.lookup(role, "aaaaaaaa" if host else "bbbbbbbb"):
-        raise ValueError("双机测试目录未配置对端身份")
+    if connection.credentials.managed is None:
+        raise ValueError("回环转发双机基准需要独立的受管测试证书（ELINK_TLS_DIR）")
     connection.error.connect(fail)
     service.log.connect(lambda text, level: log("message", text=text, level=level))
     view = None
@@ -897,12 +947,8 @@ def run(
                 break
         else:
             raise RuntimeError("没有可用的测试端口")
-        # Per-run test identities restrict this loopback listener to its own viewer.
         root = Path(patches.enter_context(tempfile.TemporaryDirectory()))
-        host.access = AccessStore(root / "host")
-        viewer.access = AccessStore(root / "viewer")
-        host.access.remember("host", viewer.identity, viewer.access.fingerprint(), False)
-        viewer.access.remember("viewer", host.identity, host.access.fingerprint(), False)
+        host.credentials, viewer.credentials = isolated_identities(root, host.identity)
         settings = ViewerSettings(
             stream_width=width,
             stream_height=height,
@@ -1112,9 +1158,6 @@ def main():
         help="Paired 1080p120, 10 Mbps via loopback signalling",
     )
     parser.add_argument(
-        "--paired-access", type=Path, help="Isolated directory with preconfigured benchmark pins"
-    )
-    parser.add_argument(
         "--capture-backend",
         choices=("auto", "wgc", "dxgi", "d3d11", "dxcam", "gdi"),
         default="auto",
@@ -1162,9 +1205,6 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("out/remote-benchmark.json"))
     args = vars(parser.parse_args())
     role, port = args.pop("paired"), args.pop("port")
-    access_dir = args.pop("paired_access")
-    if bool(role) != bool(access_dir):
-        parser.error("--paired and --paired-access must be used together")
     scenarios, pressure = args.pop("scenario"), args.pop("pressure")
     capture_backend = args.pop("capture_backend")
     frame_marker = args.pop("frame_marker")
@@ -1193,7 +1233,6 @@ def main():
                 capture_backend,
                 frame_marker,
                 frame_route,
-                access_dir,
             )
         )
     if pressure or scenarios:

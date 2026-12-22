@@ -18,9 +18,9 @@ from backend.input_injection.linux.portal_input import InjectionError, PortalInj
 from backend.input_injection.session import InputSession
 from backend.media.video.capture.linux import portal
 from backend.platform import Platform, PlatformInfo
-from frontend.desktop.access import AccessStore
 from frontend.desktop.connection import DesktopConnection, saved_picture
 from frontend.desktop.service import HostSettings, SessionService, ViewerSettings
+from scripts.benchmark_remote import isolated_identities
 
 APP = QApplication.instance() or QApplication([])
 
@@ -187,12 +187,7 @@ class PortalConnectionTests(unittest.TestCase):
         self.addCleanup(setattr, conn, "socket", None)
         self.start = self.enterContext(patch.object(conn.service, "start_host"))
         self.enterContext(patch.object(conn, "_report"))
-        conn._tls = Mock(fingerprint="fixture")
-        self.enterContext(
-            patch.object(
-                conn.access, "lookup", return_value={"fingerprint": "fixture", "mode": "control"}
-            )
-        )
+        conn._tls = Mock(established=True, mode="control")
         conn._message(
             dict(
                 kind="request",
@@ -254,9 +249,7 @@ class PortalConnectionTests(unittest.TestCase):
         self.addCleanup(viewer.close)
         errors, frames = [], []
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        host.access, viewer.access = AccessStore(root / "host"), AccessStore(root / "viewer")
-        host.access.remember("host", viewer.identity, viewer.access.fingerprint(), True)
-        viewer.access.remember("viewer", host.identity, host.access.fingerprint(), True)
+        host.credentials, viewer.credentials = isolated_identities(root, host.identity)
         host.error.connect(errors.append)
         viewer.error.connect(errors.append)
         viewer.service.frame_ready.connect(frames.append)

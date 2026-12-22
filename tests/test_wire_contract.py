@@ -30,6 +30,9 @@ class WireTests(unittest.TestCase):
 
     def test_mobile_messages(self):
         cases = CASES["mobile"]
+        for key in ("request", "watch"):
+            self.assertNotIn("pinned", cases[key])
+            self.assertIs(cases["legacy_" + key]["pinned"], False)
         self.assertTrue(wire.valid_discovery(cases["announcement"]))
         self.assertFalse(wire.valid_discovery(dict(cases["announcement"], mobile_session_v1=1)))
         for message in cases.values():

@@ -15,6 +15,14 @@ class RemoteSessionTest {
     private fun session(control: Boolean = true) = Negotiation("bbbbbbbb", peer, control)
     private fun Negotiation.message(key: String) = JsonObject(sample(key) + ("session" to JsonPrimitive(id)))
 
+    @Test fun desktopIdentityMustMatchSignedUriExactly() {
+        val uri = "urn:elink:host:${peer.id}"
+        assertTrue(matchesDesktop(listOf(listOf(6, uri)), peer.id))
+        assertFalse(matchesDesktop(listOf(listOf(2, uri)), peer.id))
+        assertFalse(matchesDesktop(listOf(listOf(6, uri + "a")), peer.id))
+        assertFalse(matchesDesktop(null, peer.id))
+    }
+
     @Test fun freshSessionMatchesSharedRequestAndSelection() {
         val n = session()
         assertNotEquals(n.id, session().id)
@@ -32,8 +40,8 @@ class RemoteSessionTest {
     @Test fun trustedInitialAndRepeatSessionsNegotiateOnceWithoutAnApprovalMessage() {
         repeat(2) {
             val n = session()
-            val request = Wire.read(n.request(pinned = true).inputStream())
-            assertEquals(JsonPrimitive(true), request["pinned"])
+            val request = Wire.read(n.request().inputStream())
+            assertFalse("pinned" in request)
             n.capabilities(sample("capabilities"))
             assertEquals(n.message("select"), Wire.read(n.select().inputStream()))
             assertThrows(IllegalArgumentException::class.java) { n.capabilities(sample("capabilities")) }

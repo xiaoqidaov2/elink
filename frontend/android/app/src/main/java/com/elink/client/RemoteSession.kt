@@ -45,10 +45,10 @@ internal class Negotiation(val local: String, val peer: Peer, val requested: Boo
         require(data.size <= Wire.LINE)
         return data + 10.toByte()
     }
-    fun request(pinned: Boolean = false): ByteArray {
+    fun request(): ByteArray {
         check(peer.remoteError == null && peer.id != local)
         return frame("request") {
-            put("mobile_session_v1", true); put("mobile_audio_v1", true); put("pinned", pinned)
+            put("mobile_session_v1", true); put("mobile_audio_v1", true)
             put("control", requested); put("picture", initial.json())
             put("mobile_picture_v1", true); put("mobile_touch_v1", requested)
             put("transport", "webrtc"); put("codec_selection", true)
@@ -219,7 +219,7 @@ internal class RemoteSession(
                 }
                 status = "正在连接电脑…"
                 deadline(30000, "连接超时，请检查电脑和网络")
-                send(wire.request(tls.known))
+                send(wire.request())
                 while (isActive) {
                     val msg = withContext(Dispatchers.IO) { Wire.read(source) }
                     handle(msg)
@@ -312,7 +312,7 @@ internal class RemoteSession(
             finish(when {
                 "使用中" in reason -> "电脑正在使用中"
                 "超时" in reason -> "电脑会话超时"
-                "未允许" in reason || "未获授权" in reason -> "电脑未允许共享"
+                "未允许" in reason -> "电脑未允许共享"
                 "身份" in reason -> "设备身份校验失败"
                 else -> "电脑拒绝或未能启动共享"
             })

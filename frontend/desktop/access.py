@@ -1,4 +1,4 @@
-"""Local permissions bound to a TLS identity, never a discovery address."""
+"""TLS identities and live transport verification. No per-peer pairing database."""
 
 from __future__ import annotations
 
@@ -14,7 +14,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from OpenSSL import SSL
-from PySide6.QtCore import QIODevice, QSaveFile
+from PySide6.QtCore import QIODevice, QProcess, QSaveFile, QTimer, Signal
+from PySide6.QtNetwork import QNetworkInterface
 
 
 def _protect(data: bytes, *, read=False) -> bytes:
@@ -36,10 +37,11 @@ def _protect(data: bytes, *, read=False) -> bytes:
         ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(out.data))
 
 
-class AccessStore:
+class DesktopIdentity:
     def __init__(self, root: Path):
         self.directory = root / "config" / "desktop-access"
-        self.file = self.directory / "permissions"
+        managed = os.environ.get("ELINK_TLS_DIR")
+        self.managed = Path(managed) if managed is not None else None
 
     def _write(self, path, data):
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -60,9 +62,9 @@ class AccessStore:
         data = _protect(data)
         output = QSaveFile(str(path))
         if not output.open(QIODevice.OpenModeFlag.WriteOnly):
-            raise OSError("无法保存本机访问配置")
+            raise OSError("无法保存本机身份")
         if output.write(data) != len(data) or not output.commit():
-            raise OSError("无法保存本机访问配置")
+            raise OSError("无法保存本机身份")
 
     def identity(self):
         path = self.directory / "identity"
@@ -98,71 +100,151 @@ class AccessStore:
         self._write(path, pem + cert.public_bytes(serialization.Encoding.PEM))
         return key, cert
 
-    def fingerprint(self) -> str:
-        """Public identity for provisioning an isolated test pair or managed device."""
-        _, cert = self.identity()
-        return cert.fingerprint(hashes.SHA256()).hex()
 
-    def _records(self):
-        if not self.file.exists():
-            return {"incoming": {}, "outgoing": {}}
-        data = json.loads(_protect(self.file.read_bytes(), read=True))
-        if not isinstance(data, dict) or not all(
-            isinstance(data.get(k), dict) for k in ("incoming", "outgoing")
+def same_owner(status: dict, local: str, remote: str) -> bool:
+    """Match both socket ends to direct, active user nodes in the local daemon's map."""
+    try:
+        return _match_nodes(status, local, remote)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def _match_nodes(status: dict, local: str, remote: str) -> bool:
+    if status.get("BackendState") != "Running" or status.get("TUN") is not True or local == remote:
+        return False
+    me = status["Self"]
+    owner = me["UserID"]
+    if type(owner) is not int or owner <= 0 or status["User"][str(owner)]["ID"] != owner:
+        return False
+    peers = [p for p in status["Peer"].values() if remote in p.get("TailscaleIPs", ())]
+    if len(peers) != 1 or not me.get("ID") or not peers[0].get("ID") or peers[0]["ID"] == me["ID"]:
+        return False
+    for node, address in ((me, local), (peers[0], remote)):
+        if (
+            type(node.get("UserID")) is not int
+            or node.get("UserID") != owner
+            or not isinstance(node.get("TailscaleIPs"), list)
+            or not isinstance(node.get("AllowedIPs"), list)
+            or node.get("Online") is not True
+            or node.get("InNetworkMap") is not True
+            or node.get("Tags")
+            or node.get("ShareeNode")
+            or node.get("Expired")
+            or address not in node["TailscaleIPs"]
+            or address + "/32" not in node["AllowedIPs"]
         ):
-            raise ValueError("本机授权记录无效")
-        return data
+            return False
+        if node.get("KeyExpiry") and datetime.fromisoformat(node["KeyExpiry"]) <= datetime.now(
+            timezone.utc
+        ):
+            return False
+    return True
 
-    def lookup(self, role, peer):
-        return self._records()["incoming" if role == "host" else "outgoing"].get(peer)
 
-    def verified_mode(self, role: str, peer: str, fingerprint: str) -> str:
-        """Read the local grant for this direction. A handshake cannot create one."""
-        side = "主控端" if role == "host" else "被控端"
-        try:
-            grant = self.lookup(role, peer)
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"{side}身份记录不可用") from exc
-        if not isinstance(grant, dict) or grant.get("mode") not in ("view", "control"):
-            raise ValueError(f"{side}身份未获授权")
-        if not fingerprint or grant.get("fingerprint") != fingerprint:
-            raise ValueError(f"{side}身份已变化，已停止连接")
-        return grant["mode"]
+class OwnerCheck(QProcess):
+    """One local daemon query per socket. Never pass peer-supplied text to the CLI."""
 
-    def remember(self, role: str, peer: str, fingerprint: str, control: bool) -> None:
-        """Provision an owner-supplied peer pin, never called by session messages."""
-        records = self._records()
-        records["incoming" if role == "host" else "outgoing"][peer] = {
-            "fingerprint": fingerprint,
-            "mode": "control" if control else "view",
-        }
-        self._write(self.file, json.dumps(records).encode())
+    checked = Signal(bool)
 
-    def clear(self):
-        self.file.unlink(missing_ok=True)
+    def __init__(self, socket):
+        super().__init__(socket)
+        self.local = socket.localAddress().toString()
+        self.remote = socket.peerAddress().toString()
+        self.finished.connect(self._finished)
+        self.errorOccurred.connect(lambda _: self._finish(False))
+        self._done = False
+
+    def verify(self) -> None:
+        if not any(
+            interface.humanReadableName().lower() in ("tailscale", "tailscale0")
+            and any(entry.ip().toString() == self.local for entry in interface.addressEntries())
+            for interface in QNetworkInterface.allInterfaces()
+        ):
+            self._finish(False)
+            return
+        cli = (
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Tailscale/tailscale.exe"
+            if sys.platform == "win32"
+            else Path("/usr/bin/tailscale")
+        )
+        if not cli.is_file():
+            self._finish(False)
+            return
+        self.start(str(cli), ["status", "--json"])
+        QTimer.singleShot(4000, self, lambda: self._finish(False))
+
+    def _finished(self, code, status):
+        ok = False
+        if code == 0 and status == QProcess.ExitStatus.NormalExit:
+            try:
+                ok = same_owner(
+                    json.loads(bytes(self.readAllStandardOutput())), self.local, self.remote
+                )
+            except (ValueError, RecursionError):
+                pass
+        self._finish(ok)
+
+    def _finish(self, ok: bool) -> None:
+        if self._done:
+            return
+        self._done = True
+        if self.state() != QProcess.ProcessState.NotRunning:
+            self.kill()
+        self.checked.emit(ok)
+        self.deleteLater()
+
+
+def _scopes(cert: x509.Certificate) -> set[str]:
+    try:
+        names = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        return set(names.get_values_for_type(x509.UniformResourceIdentifier))
+    except x509.ExtensionNotFound:
+        return set()
 
 
 class DesktopTLS:
     """Run mutual TLS over the existing non-blocking Qt socket, before v1 frames."""
 
-    def __init__(self, store, server):
-        key, cert = store.identity()
+    def __init__(self, store: DesktopIdentity, server: bool, target: str = ""):
+        self.server = server
+        self.target = target
+        self.managed = store.managed is not None
+        self.mode = ""
         context = SSL.Context(SSL.TLS_METHOD)
         context.set_min_proto_version(SSL.TLS1_3_VERSION)
-        context.use_certificate(cert)
-        context.use_privatekey(key)
+        flags = SSL.VERIFY_PEER | SSL.VERIFY_FAIL_IF_NO_PEER_CERT
+        if store.managed is not None:
+            # Explicitly managed deployments never fall back to a network identity.
+            directory = store.managed
+            if not directory.is_absolute():
+                raise ValueError("需要绝对路径")
+            keyfile = directory / "key.pem"
+            if sys.platform != "win32":
+                info = keyfile.lstat()
+                if keyfile.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                    raise OSError("受管私钥文件权限不安全")
+            context.load_verify_locations(str(directory / "ca.pem"))
+            context.use_certificate_chain_file(str(directory / "cert.pem"))
+            context.use_privatekey(
+                serialization.load_pem_private_key(keyfile.read_bytes(), password=None)
+            )
+            context.set_verify(flags)
+        else:
+            key, cert = store.identity()
+            context.use_certificate(cert)
+            context.use_privatekey(key)
+            # Self-signed certificates prove possession only. The socket owner must
+            # also be verified independently before any session data is consumed.
+            context.set_verify(
+                flags, lambda _, leaf, error, depth, ok: depth == 0 and (ok or error == 18)
+            )
         context.check_privatekey()
-        # The handshake proves key possession; both peers must also match a local pin.
-        context.set_verify(
-            SSL.VERIFY_PEER | SSL.VERIFY_FAIL_IF_NO_PEER_CERT,
-            lambda _, leaf, error, depth, ok: depth == 0 and (ok or error == 18),
-        )
         self.conn = SSL.Connection(context, None)
         if server:
             self.conn.set_accept_state()
         else:
             self.conn.set_connect_state()
-        self.fingerprint = ""
+        self.established = False
 
     def flush(self, socket):
         while True:
@@ -176,10 +258,21 @@ class DesktopTLS:
             self.conn.bio_write(data)
         plain = bytearray()
         try:
-            if not self.fingerprint:
+            if not self.established:
                 self.conn.do_handshake()
-                cert = self.conn.get_peer_certificate(as_cryptography=True)
-                self.fingerprint = cert.fingerprint(hashes.SHA256()).hex()
+                if self.managed:
+                    scopes = _scopes(self.conn.get_peer_certificate(as_cryptography=True))
+                    if not self.server:
+                        if not self.target or "urn:elink:host:" + self.target not in scopes:
+                            raise ValueError("被控端身份与目标设备不匹配")
+                        scopes = _scopes(self.conn.get_certificate(as_cryptography=True))
+                    if "urn:elink:view" in scopes:
+                        self.mode = "view"
+                    elif "urn:elink:control" in scopes:
+                        self.mode = "control"
+                    else:
+                        raise ValueError("主控端证书不含桌面访问权限")
+                self.established = True
             while True:
                 plain.extend(self.conn.recv(65536))
         except SSL.WantReadError:

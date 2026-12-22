@@ -18,7 +18,7 @@ from PySide6.QtWidgets import QApplication
 
 from backend.platform import Platform, detect
 from backend.transport.webrtc.peer_connection import RtcSession
-from frontend.desktop.access import AccessStore, DesktopTLS
+from frontend.desktop.access import DesktopTLS
 from frontend.desktop.connection import DesktopConnection, saved_picture
 from frontend.desktop.diagnostics import _runtime_imports, _synthetic_frame
 from frontend.desktop.discovery import DiscoveryService
@@ -26,6 +26,7 @@ from frontend.desktop.service import HostSettings, SessionService, ViewerSetting
 from frontend.desktop.ui.settings_page import SettingsPage
 from frontend.desktop.ui.stream_window import StreamWindow
 from frontend.desktop.wire import encode_session
+from scripts.benchmark_remote import isolated_identities
 
 APP = QApplication.instance() or QApplication([])
 
@@ -141,12 +142,7 @@ class LinuxViewerTests(unittest.TestCase):
         conn.socket = Mock()
         self.addCleanup(setattr, conn, "socket", None)
         self.start = self.enterContext(patch.object(self.service, "start_host"))
-        conn._tls = Mock(fingerprint="fixture")
-        self.enterContext(
-            patch.object(
-                conn.access, "lookup", return_value={"fingerprint": "fixture", "mode": mode}
-            )
-        )
+        conn._tls = Mock(established=True, mode=mode)
         conn._message(
             dict(
                 kind="request",
@@ -170,8 +166,8 @@ class LinuxViewerTests(unittest.TestCase):
         conn._message(dict(kind="mode", control=True, session="cccccccc"))
         self.assertFalse(conn._control)
 
-    def test_host_rejects_without_local_grant(self):
-        with self.assertRaisesRegex(ValueError, "未获授权"):
+    def test_host_rejects_without_verified_session_scope(self):
+        with self.assertRaisesRegex(ValueError, "无法验证主控端"):
             self.request_share(mode=None)
         self.start.assert_not_called()
         self.assertFalse(self.connection._share_allowed)
@@ -340,9 +336,7 @@ class LinuxViewerTests(unittest.TestCase):
         )
         conn = self.connection
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        remote = AccessStore(root / "remote")
-        conn.access = AccessStore(root / "viewer")
-        conn.access.remember("viewer", peer["id"], remote.fingerprint(), False)
+        remote, conn.credentials = isolated_identities(root, peer["id"])
         self.enterContext(patch.object(self.service, "refresh_codecs"))
         start = self.enterContext(patch.object(self.service, "start_viewer"))
         running = self.enterContext(
@@ -406,9 +400,7 @@ class LinuxViewerTests(unittest.TestCase):
         self.addCleanup(viewer.close)
         errors, frames = [], []
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        host.access, viewer.access = AccessStore(root / "host"), AccessStore(root / "viewer")
-        host.access.remember("host", viewer.identity, viewer.access.fingerprint(), False)
-        viewer.access.remember("viewer", host.identity, host.access.fingerprint(), True)
+        host.credentials, viewer.credentials = isolated_identities(root, host.identity)
         host.error.connect(errors.append)
         viewer.error.connect(errors.append)
         viewer.service.frame_ready.connect(frames.append)

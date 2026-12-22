@@ -12,6 +12,13 @@ class WireTest {
     private val session = fixtures.getValue("session").jsonObject
     private fun line(name: String) = (session.getValue(name).toString() + "\n").encodeToByteArray()
 
+    @Test fun onlyLegacyRequestsCarryPairingState() {
+        for (key in listOf("request", "watch")) {
+            assertFalse("pinned" in sample(key))
+            assertEquals(JsonPrimitive(false), sample("legacy_$key")["pinned"])
+        }
+    }
+
     @Test fun discovery() {
         for (case in fixtures.getValue("discovery").jsonArray) {
             val data = case.jsonObject.getValue("message").toString().encodeToByteArray()
