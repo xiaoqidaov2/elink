@@ -1063,10 +1063,6 @@ class MainWindow(QMainWindow):
         actual_startup = startup.is_enabled()
         self.ui_settings.start_on_login = actual_startup
         self.settings_page.set_startup_state(actual_startup)
-        self.settings_page.set_runtime(
-            version=__version__,
-            build="打包版" if getattr(sys, "frozen", False) else "源码运行",
-        )
         self.settings_page.set_ui(self.ui_settings)
         self._setup_tray(self.ui_settings.close_to_tray)
         if "host" in detect().desktop_roles:

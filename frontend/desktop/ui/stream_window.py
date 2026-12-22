@@ -377,7 +377,7 @@ class StreamWindow(QWidget):
                 ("D3D11", "d3d11"),
                 ("DXCam", "dxcam"),
                 ("DXGI", "dxgi"),
-                ("Windows Graphics Capture（WGC）", "wgc"),
+                ("WGC", "wgc"),
             ),
         )
         self.capture_menu.addSeparator()

@@ -378,6 +378,10 @@ class WindowConnectionTests(unittest.TestCase):
         labels = [label.text() for label in page.findChildren(QLabel)]
         self.assertIn("常规", labels)
         self.assertIn("数据与诊断", labels)
+        self.assertIn("版本", labels)
+        self.assertTrue(page.version_value.text())
+        self.assertFalse({"运行环境", "构建方式", "打包版", "源码运行"} & set(labels))
+        self.assertFalse(any(text.startswith("Python ") for text in labels))
         self.assertNotIn("桌面访问", labels)
         self.assertFalse(any("Tailscale" in text or "并记住" in text for text in labels))
         self.assertFalse({"可信设备", "设备发现"} & set(labels))
@@ -420,6 +424,7 @@ class WindowConnectionTests(unittest.TestCase):
         connection.capture_changed.emit()
         actions = {a.data(): a for a in stream.capture_choices.actions()}
         self.assertEqual(set(actions), {"auto", "d3d11", "dxcam", "dxgi", "wgc"})
+        self.assertEqual(actions["wgc"].text(), "WGC")
         self.assertFalse(actions["dxcam"].isEnabled())
         self.assertEqual(stream.capture_status.text(), "当前使用：GDI")
         with patch.object(connection, "configure") as submit:

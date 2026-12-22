@@ -84,7 +84,8 @@ class _INPUT(ctypes.Structure):
 
 user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
 user32.GetSystemMetrics.argtypes = [ctypes.c_int]
-user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+user32.GetPhysicalCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+user32.GetPhysicalCursorPos.restype = wintypes.BOOL
 
 SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
@@ -105,6 +106,7 @@ class SendInputInjector:
         self.use_scan_codes = use_scan_codes
         self.region = region
         self.injected = 0
+        self._motion_sample = None
         self._touch_injector = None
         self._touch_checked = False
 
@@ -151,15 +153,46 @@ class SendInputInjector:
     def _mouse_move(self, event: protocol.InputEvent) -> bool:
         mode = event.extra.get("coordinates", "pixels")
         if mode == "relative":
+            self._motion_sample = None
             return self._send_mouse(flags=MOUSEEVENTF_MOVE, data=0, dx=event.x, dy=event.y)
         if mode == "normalized":
             region = self.region or (0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1))
             x, y, width, height = region
-            return self._absolute_move(
+            target = (
                 x + round(event.x * max(0, width - 1) / 65535),
                 y + round(event.y * max(0, height - 1) / 65535),
             )
+            sent = self._absolute_move(*target)
+            epoch = event.extra.get("epoch")
+            if sent and type(epoch) is int:
+                self._observe_motion(epoch, target)
+            return sent
         return self._absolute_move(event.x, event.y)
+
+    def _observe_motion(self, epoch: int, target: tuple[int, int]) -> None:
+        # SendInput 成功只表示已入队。低频对比连续采样，不等光标到位，不重发输入。
+        now = time.monotonic()
+        previous = self._motion_sample
+        if previous and previous[0] == epoch and now - previous[1] < 0.1:
+            return
+        point = wintypes.POINT()
+        if not user32.GetPhysicalCursorPos(ctypes.byref(point)):
+            self._motion_sample = epoch, now, target, None, 0
+            return
+        position = point.x, point.y
+        stationary = 0
+        if previous:
+            last_epoch, when, requested, observed, count = previous
+            if (
+                last_epoch == epoch
+                and now - when <= 0.35
+                and target != requested
+                and position == observed
+            ):
+                stationary = count + 1
+                if stationary == 5:
+                    logger.warning("连续移动已入队但系统指针位置未变 epoch=%d", epoch)
+        self._motion_sample = epoch, now, target, position, stationary
 
     def _mouse_button(self, event: protocol.InputEvent) -> bool:
         flags = {

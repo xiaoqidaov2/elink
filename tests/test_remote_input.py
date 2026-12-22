@@ -1101,6 +1101,62 @@ class WindowsAdapterTests(unittest.TestCase):
             injector.inject(InputEvent(EventType.MOUSE_MOVE, x=30, y=40))
             move.assert_called_with(30, 40)
 
+    def test_absolute_motion_warns_only_on_sustained_stationary_system_pointer(self):
+        from backend.input_injection.windows import send_input as impl
+
+        injector = impl.SendInputInjector(region=(0, 0, 1920, 1080))
+        with (
+            patch.object(impl.time, "monotonic", return_value=0.0) as clock,
+            patch.object(impl.user32, "GetPhysicalCursorPos", return_value=True) as position,
+            patch.object(injector, "_send_mouse", return_value=True) as send,
+            patch.object(impl.logger, "warning") as warning,
+        ):
+
+            def move(x, epoch=1):
+                clock.return_value += 0.125
+                event = InputEvent(
+                    EventType.MOUSE_MOVE,
+                    x=x,
+                    y=5000,
+                    extra={"coordinates": "normalized", "epoch": epoch},
+                )
+                self.assertTrue(injector.inject(event))
+
+            for _ in range(8):
+                move(1000)
+            for i in range(4):
+                move(2000 + i * 1000)
+            for i in range(4):
+                move(6000 + i * 1000, epoch=3)
+            warning.assert_not_called()
+            position.return_value = False
+            move(10000, epoch=3)
+            samples = position.call_count
+            clock.return_value -= 0.1
+            move(10500, epoch=3)
+            self.assertEqual(position.call_count, samples)
+            position.return_value = True
+            for i in range(9):
+                move(11000 + i * 1000, epoch=3)
+            warning.assert_called_once()
+            self.assertEqual(warning.call_args.args[1:], (3,))
+            self.assertEqual(send.call_count, 27)
+            warning.reset_mock()
+
+            def moving(ptr):
+                ptr._obj.x = position.call_count
+                return True
+
+            position.side_effect = moving
+            for i in range(9):
+                move(21000 + i * 1000, epoch=3)
+            warning.assert_not_called()
+            position.reset_mock()
+            injector.inject(
+                InputEvent(EventType.MOUSE_MOVE, x=8, extra={"coordinates": "relative"})
+            )
+            position.assert_not_called()
+
     def test_relative_move_buttons_and_sendinput_failure(self):
         from backend.input_injection.windows import send_input as impl
 

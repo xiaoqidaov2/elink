@@ -40,8 +40,19 @@ class _BitmapInfo(ctypes.Structure):
     _fields_ = [("bmiHeader", _BitmapInfoHeader), ("bmiColors", wintypes.DWORD * 3)]
 
 
+class _CursorInfo(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hCursor", wintypes.HANDLE),
+        ("ptScreenPos", wintypes.POINT),
+    ]
+
+
 if hasattr(ctypes, "WinDLL"):
     user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetCursorInfo.argtypes = [ctypes.POINTER(_CursorInfo)]
+    user32.GetCursorInfo.restype = wintypes.BOOL
     gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
     gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
     gdi32.CreateCompatibleDC.restype = wintypes.HDC
@@ -60,6 +71,19 @@ if hasattr(ctypes, "WinDLL"):
     gdi32.DeleteObject.restype = wintypes.BOOL
     gdi32.DeleteDC.argtypes = [wintypes.HDC]
     gdi32.DeleteDC.restype = wintypes.BOOL
+
+
+def _cursor_info() -> _CursorInfo | None:
+    if not hasattr(ctypes, "WinDLL"):
+        return None
+    info = _CursorInfo(cbSize=ctypes.sizeof(_CursorInfo))
+    return info if user32.GetCursorInfo(ctypes.byref(info)) else None
+
+
+def cursor_visible() -> bool | None:
+    """只查询系统指针是否可见；暂时读不到状态时不推断为隐藏。"""
+    info = _cursor_info()
+    return bool(info.flags & 1) if info is not None else None
 
 
 class CursorError(ElinkError):
@@ -102,14 +126,6 @@ class CursorCapture:
         return self._read_win32()
 
     def _read_win32(self) -> CursorState:
-        class CURSORINFO(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", wintypes.DWORD),
-                ("flags", wintypes.DWORD),
-                ("hCursor", wintypes.HANDLE),
-                ("ptScreenPos", wintypes.POINT),
-            ]
-
         class ICONINFO(ctypes.Structure):
             _fields_ = [
                 ("fIcon", wintypes.BOOL),
@@ -130,8 +146,6 @@ class CursorCapture:
                 ("data", ctypes.c_void_p),
             ]
 
-        user32.GetCursorInfo.argtypes = [ctypes.POINTER(CURSORINFO)]
-        user32.GetCursorInfo.restype = wintypes.BOOL
         user32.GetIconInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(ICONINFO)]
         user32.GetIconInfo.restype = wintypes.BOOL
         user32.GetPhysicalCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
@@ -150,9 +164,8 @@ class CursorCapture:
         user32.DrawIconEx.restype = wintypes.BOOL
         gdi32.GetObjectW.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p]
         gdi32.GetObjectW.restype = ctypes.c_int
-        info = CURSORINFO()
-        info.cbSize = ctypes.sizeof(CURSORINFO)
-        if not user32.GetCursorInfo(ctypes.byref(info)):
+        info = _cursor_info()
+        if info is None:
             raise CursorError("GetCursorInfo 失败", detail=ctypes.get_last_error())
 
         # CURSOR_SHOWING = 1

@@ -572,16 +572,21 @@ class DesktopCapture:
                 cursor_start = time.perf_counter()
             elif self.backend == "dxgi":
                 self.dxgi_sample = (self._source.reused, self._source.wait_ms, self._source.copy_ms)
-            if self.backend in {"dxcam", "dxgi", "gdi", "wgc"}:
+            if self.backend in ("d3d11", "wgc"):
+                # 原生采集器已按模式绘制指针，仍需同步显隐供主控切换绝对/相对移动。
+                from backend.media.video.cursor.capture import cursor_visible
+
+                self.cursor_visible = cursor_visible()
+            elif self.backend in {"dxcam", "dxgi", "gdi"}:
                 from backend.media.video.cursor.capture import CursorCapture
                 from backend.media.video.cursor.overlay import CursorOverlay
 
                 if not hasattr(self, "cursor"):
                     self.cursor = CursorCapture()
-                self.cursor.include_image = mode != "local" and self.backend != "wgc"
+                self.cursor.include_image = mode != "local"
                 state = self.cursor.read()
                 self.cursor_visible = state.visible
-                if not state.is_empty and mode != "local" and self.backend != "wgc":
+                if not state.is_empty and mode != "local":
                     if (
                         self.dxgi_sample
                         and self.dxgi_sample[0]

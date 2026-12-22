@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import platform
-import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
@@ -134,28 +132,14 @@ class SettingsPage(QWidget):
 
         about = Card("关于")
         self.version_value = label(__version__, "mono")
-        runtime = f"Python {platform.python_version()} · {platform.system()} {platform.release()}"
-        self.runtime_value = label(runtime, "muted")
-        self.build_value = label(
-            "源码运行" if not getattr(sys, "frozen", False) else "打包版", "muted"
-        )
-        for index, (name, value) in enumerate(
-            (
-                ("版本", self.version_value),
-                ("运行环境", self.runtime_value),
-                ("构建方式", self.build_value),
-            )
-        ):
-            if index:
-                about.add(divider())
-            row = QHBoxLayout()
-            row.setSpacing(12)
-            row.addWidget(hint(name))
-            row.addStretch(1)
-            value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            value.setWordWrap(True)
-            row.addWidget(value, 1)
-            about.body().addLayout(row)
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        row.addWidget(hint("版本"))
+        row.addStretch(1)
+        self.version_value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.version_value.setWordWrap(True)
+        row.addWidget(self.version_value, 1)
+        about.body().addLayout(row)
         self.update_previews = QCheckBox("包含预览版本")
         about.add(self.update_previews)
         update_buttons = QHBoxLayout()
@@ -226,7 +210,3 @@ class SettingsPage(QWidget):
         self.startup_row.toggle.blockSignals(True)
         self.startup_row.toggle.setChecked(enabled)
         self.startup_row.toggle.blockSignals(False)
-
-    def set_runtime(self, *, version: str, build: str) -> None:
-        self.version_value.setText(version)
-        self.build_value.setText(build)

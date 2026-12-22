@@ -852,6 +852,44 @@ class WindowsCaptureFallbackTests(unittest.TestCase):
             self.assertEqual(source.read().data, frame)
             self.assertTrue(source.reused)
 
+    def test_native_pointer_visibility_refreshes_on_d3d11_switch_without_redrawing(self):
+        from backend.media.frame import PixelFormat
+        from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
+        from backend.media.video.cursor import capture
+        from backend.media.video.cursor.overlay import CursorOverlay
+
+        desktop = DesktopCapture(CaptureConfig(backend="d3d11"))
+        desktop._source = Mock(timings={})
+        desktop._draw_mouse = True
+        states = iter([0, 1, 0, None, 1])
+
+        def query(ptr):
+            flags = next(states)
+            if flags is None:
+                return False
+            ptr._obj.flags = flags
+            return True
+
+        with (
+            patch.object(capture.user32, "GetCursorInfo", side_effect=query),
+            patch.object(capture.user32, "GetIconInfo") as bitmap,
+            patch.object(CursorOverlay, "composite") as draw,
+        ):
+            for backend, visible in (
+                ("wgc", False),
+                ("d3d11", True),
+                ("d3d11", False),
+                ("d3d11", None),
+                ("d3d11", True),
+            ):
+                desktop.backend = backend
+                frame = Frame(bytes(6), width=2, height=2, pixel_format=PixelFormat.NV12)
+                desktop._pending_frame = frame
+                self.assertIs(desktop.read(), frame)
+                self.assertIs(desktop.cursor_visible, visible)
+            bitmap.assert_not_called()
+            draw.assert_not_called()
+
     def test_gdi_composites_owned_pixels_without_changing_other_frames(self):
         from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
         from backend.media.video.cursor.capture import CursorState
