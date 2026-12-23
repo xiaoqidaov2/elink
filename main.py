@@ -1,4 +1,5 @@
-"""程序入口。
+# Copyright (c) 2026 Elink contributors
+"""程序入口.
 
 两套前端共用这一个入口：
 
@@ -16,30 +17,30 @@ from __future__ import annotations
 
 import sys
 
+from frontend.desktop import __version__
+
 
 def main() -> int:
+    """按启动参数选择命令行、桌面或本地自检入口.
+
+    Returns:
+        当前入口的进程退出码。
+
+    """
     argv = sys.argv[1:]
     if argv and argv[0] in {"--version", "-V"}:
-        from frontend.desktop import __version__
-
-        print(__version__)
+        sys.stdout.write(__version__ + "\n")
         return 0
 
-    if argv and argv[0] in {"--ui", "--gui"}:
+    launch_ui = not argv and getattr(sys, "frozen", False)
+    if launch_ui or (argv and argv[0] in {"--ui", "--gui", "--self-test"}):
         from frontend.desktop.app import main as ui_main
 
+        if launch_ui:
+            return ui_main([sys.argv[0], "--ui"])
+        if argv[0] == "--self-test":
+            return ui_main(sys.argv)
         return ui_main([sys.argv[0], *argv[1:]])
-
-    if argv and argv[0] == "--self-test":
-        from frontend.desktop.app import main as ui_main
-
-        return ui_main([sys.argv[0], *argv])
-
-    if not argv and getattr(sys, "frozen", False):
-        # 双击打包后的 Elink.exe：默认进图形界面，而不是静默跑命令行链路
-        from frontend.desktop.app import main as ui_main
-
-        return ui_main([sys.argv[0], "--ui"])
 
     from backend.app import run
 

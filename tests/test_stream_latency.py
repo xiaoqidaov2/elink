@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tests._raises import raises
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QCoreApplication
@@ -25,10 +26,47 @@ from backend.media.packet import Packet
 from backend.media.stream import StreamInfo
 from backend.media.video.codec.base import FfmpegDecoderBase
 from backend.media.video.codec.encoding.h264.libx264 import Libx264Encoder
-from backend.media.video.codec.probe import _sample_packets
+from backend.media.video.codec.probe import sample_packets
 from backend.pipeline.receive_pipeline import ReceivePipeline
 from backend.pipeline.video_pipeline import VideoPipeline
 from frontend.desktop.service import SessionService, _QtRenderer
+import ctypes as ct
+import struct
+import weakref
+from concurrent.futures import ThreadPoolExecutor
+from ctypes import wintypes
+from dataclasses import dataclass, field, replace
+from functools import partial
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
+from aiortc import RTCPeerConnection
+from aiortc.mediastreams import MediaStreamError
+from aiortc.rtp import RtpPacket
+from backend.bootstrap import build_send_resources
+from backend.config.schema import AppConfig, CaptureConfig, VideoEncodeConfig
+from backend.control_channel.protocol import ControlCommand, EventType, FrameDecoder, InputEvent, decode_json, encode_json
+from backend.control_channel.tcp import TcpControlChannel
+from backend.errors.codec import CodecOpenError, DecodeError
+from backend.event.bus import EventBus
+from backend.event.events import FrameDropped
+from backend.media.container.demuxer import Demuxer
+from backend.media.container.muxer import Muxer
+from backend.media.device.display import DisplayInfo
+from backend.media.frame import Frame, PixelFormat
+from backend.media.packet import Packet, split_annexb
+from backend.media.timebase import Timebase
+from backend.media.video.capture.windows.errors import CaptureDeniedError, CaptureError
+from backend.media.video.codec.base import BaseDecoder, FfmpegDecoderBase, SwitchableDecoder
+from backend.media.video.codec.inprocess import InprocessDecoder, InprocessEncoder
+from backend.media.video.codec.probe import sample_packets
+from backend.media.video.filter.framerate import FrameRateAdapter
+from backend.pipeline.receive_pipeline import ReceivePipeline, ReceivePipelineStats
+from backend.pipeline.video_pipeline import VideoPipeline, VideoPipelineStats
+from backend.qos.pacing import RtpPacer, install_rtp_pacer
+from backend.qos.stats import VideoMetrics
+from backend.transport.webrtc.media_track import DecodeQueue, DesktopTrack, EncodeAhead, SelectedEncoder, VideoJitterBuffer, tune_receiver
+from frontend.desktop.service import QtRenderer, SessionService
+from scripts.benchmark_remote import border_times, frame_sequence, p95, pressure_events, pressure_ok, worst_gap
 
 APP = QCoreApplication.instance() or QCoreApplication([])
 
@@ -1070,6 +1108,59 @@ class VideoBudgetTests(unittest.IsolatedAsyncioTestCase):
             encoder.encode(frame)
             self.assertEqual(context.bit_rate, 3000000)
 
+    async def test_worker_failure_resolves_pending_update_and_waiting_receiver(self) -> None:
+
+        release = threading.Event()
+        failure = OSError("capture failed")
+        errors: list[Exception] = []
+        capture = Mock(config=CaptureConfig(), _source=None)
+
+        def open_device() -> None:
+            if not release.wait(3):
+                raise TimeoutError
+            raise failure
+
+        capture.open.side_effect = open_device
+        track = DesktopTrack(capture, errors.append)
+        picture: CaptureUpdate = {"width": 320, "height": 240, "fps": 30}
+        try:
+            pending = track.request_update(picture)
+            receive = asyncio.create_task(track.recv())
+            await asyncio.sleep(0)
+            release.set()
+            with raises(MediaStreamError):
+                await asyncio.wait_for(asyncio.wrap_future(pending), 2)
+            with raises(MediaStreamError):
+                await asyncio.wait_for(receive, 2)
+            late = track.request_update(picture)
+            self.assertTrue(late.done())
+            self.assertIsInstance(late.exception(), MediaStreamError)
+        finally:
+            release.set()
+            await track.close()
+        self.assertEqual(errors, [failure])
+        capture.reconfigure.assert_not_called()
+        capture.close.assert_called_once_with()
+
+    async def test_stop_does_not_resurrect_a_cancelled_capture_update(self) -> None:
+
+        release = threading.Event()
+        capture = Mock(config=CaptureConfig(), _source=None)
+        capture.open.side_effect = lambda: release.wait(3)
+        failures: list[Exception] = []
+        track = DesktopTrack(capture, failures.append)
+        try:
+            pending = track.request_update({"width": 320, "height": 240, "fps": 30})
+            self.assertTrue(pending.cancel())
+            track.stop()
+            self.assertTrue(pending.cancelled())
+        finally:
+            release.set()
+            await track.close()
+        capture.reconfigure.assert_not_called()
+        self.assertEqual(len(failures), 1)
+        self.assertIsInstance(failures[0], RuntimeError)
+
 
 class VideoProgressTests(unittest.TestCase):
     def test_frame_marker_checks_signature_and_inverse_with_row_padding(self):
@@ -1206,6 +1297,20 @@ class VideoProgressTests(unittest.TestCase):
         self.assertFalse(_pressure_ok(events, 88))
         self.assertFalse(_pressure_ok(events + [dict(kind="guard")], 91))
 
+    def test_pressure_requires_first_ordered_transitions_and_full_recovery(self) -> None:
+        load: PressureEvent = {"kind": "loaded", "at": 14}
+        unload: PressureEvent = {"kind": "unloaded", "at": 54, "mb": 64}
+        guard: PressureEvent = {"kind": "guard"}
+        self.assertTrue(pressure_ok([load, unload], 89))
+        self.assertFalse(pressure_ok([load, unload], 88.999))
+        self.assertFalse(pressure_ok([unload, load, unload], 89))
+        self.assertFalse(pressure_ok([guard, load, unload], 89))
+        self.assertFalse(pressure_ok([load, guard, unload], 89))
+        self.assertFalse(pressure_ok([{"kind": "loaded"}, load, unload], 89))
+        self.assertFalse(pressure_ok([load, {"kind": "unloaded", "mb": 64}, unload], 89))
+        self.assertFalse(pressure_ok([load, {**unload, "at": 14}], 89))
+        self.assertFalse(pressure_ok([load, {**unload, "mb": 0}, unload], 89))
+
 
 class RtcRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -1222,7 +1327,7 @@ class RtcRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.receiver, self.adapter, self.failures.append, ReceivePipelineStats()
         )
         self.q = self.receiver._RTCRtpReceiver__decoder_queue
-        self.packets = _sample_packets("h264")
+        self.packets = sample_packets("h264")
 
     async def asyncTearDown(self):
         self.cleanup()
@@ -1363,6 +1468,15 @@ class RtcRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(caught.exception, original)
         self.assertEqual(self.failures, [original])
 
+    def _dequeue(self) -> _EncodedFrame:
+        item = self.q.get_nowait()
+        if item is None:
+            self.fail("expected a frame, received end of stream")
+        _, encoded = item
+        if not isinstance(encoded, _EncodedFrame):
+            self.fail("unexpected frame type in decode queue")
+        return encoded
+
 
 class H264Decoder(FfmpegDecoderBase):
     """Exercise the shared subprocess path still used by hardware adapters."""
@@ -1370,6 +1484,23 @@ class H264Decoder(FfmpegDecoderBase):
     name = codec = input_format = "h264"
     ffmpeg_decoder = None
     hardware = False
+
+    @property
+    def output_frames(self) -> queue.Queue[Frame]:
+        return self._frames
+
+    @property
+    def inflight(self) -> int:
+        with self._pts_lock:
+            return len(self._pending_pts)
+
+    def open_pipe(self, stdin: io.BytesIO) -> None:
+        proc = Mock(stdin=stdin)
+        proc.poll.return_value = None
+        self._proc = proc
+
+    def output_pixel(self) -> Frame:
+        return self._build_frame(b"\0\0\0\xff")
 
 
 def frame(index=0):
@@ -1435,7 +1566,7 @@ class StreamLatencyTests(unittest.TestCase):
         from dataclasses import replace
 
         entered, received = threading.Event(), threading.Event()
-        first, delta, _ = _sample_packets("h264")
+        first, delta, _ = sample_packets("h264")
         packets = [replace(first, pts=0)]
         packets += [replace(delta, pts=index * 3000) for index in range(1, 9)]
         packets += [replace(first, pts=27000), replace(delta, pts=30000)]
@@ -1503,7 +1634,7 @@ class StreamLatencyTests(unittest.TestCase):
 
         original = OSError(22, "original decoding failure")
         release = threading.Event()
-        packet = _sample_packets("h264")[0]
+        packet = sample_packets("h264")[0]
 
         class Demux:
             streams = [StreamInfo(width=320, height=240)]
@@ -1710,6 +1841,104 @@ class StreamLatencyTests(unittest.TestCase):
             finally:
                 decoder.close()
 
+    def test_stop_cancels_queued_and_late_changes_and_drains_last_frame(self) -> None:
+        reading, release = threading.Event(), threading.Event()
+        capture = Mock(config=CaptureConfig(fps=1))
+        encoder = Mock()
+        encoder.encode.return_value = []
+        encoder.flush.return_value = [Packet(data=b"last", pts=0)]
+        muxer = Mock(spec=Muxer)
+        muxer.write.return_value = 4
+        pipeline = VideoPipeline(
+            capture,
+            Mock(return_value=encoder),
+            muxer,
+            VideoEncodeConfig(realtime=True),
+        )
+
+        def read() -> Frame:
+            reading.set()
+            if not release.wait(2):
+                raise TimeoutError
+            return frame()
+
+        capture.read.side_effect = read
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            finished = worker.submit(pipeline.run, None, 1)
+            try:
+                self.assertTrue(reading.wait(1))
+                with raises(RuntimeError, match="管线正在运行"):
+                    pipeline.run(max_frames=1)
+                queued = pipeline.request_update({"width": 320, "height": 240, "fps": 30})
+                pipeline.stop()
+                self.assertTrue(queued.cancelled())
+                late = pipeline.request_update({"width": 640, "height": 480, "fps": 60})
+                self.assertTrue(late.cancelled())
+            finally:
+                release.set()
+            stats = finished.result(timeout=2)
+        self.assertEqual((stats.frames_encoded, stats.frames_dropped), (1, 0))
+        self.assertEqual((stats.packets_written, stats.bytes_written), (1, 4))
+        capture.reconfigure.assert_not_called()
+        capture.close.assert_called_once_with()
+        encoder.close.assert_called_once_with()
+
+    def test_capture_eof_cancels_change_requested_inside_the_last_read(self) -> None:
+        capture = Mock(config=CaptureConfig(fps=120))
+        encoder = Mock()
+        encoder.encode.return_value = encoder.flush.return_value = []
+        pipeline = VideoPipeline(capture, Mock(return_value=encoder), Mock(spec=Muxer))
+        cancelled = threading.Event()
+
+        def read() -> Frame:
+            change = pipeline.request_update({"width": 320, "height": 240, "fps": 60})
+            change.add_done_callback(lambda done: cancelled.set() if done.cancelled() else None)
+            return frame()
+
+        capture.read.side_effect = read
+        result = pipeline.run(max_frames=1)
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(result.frames_encoded, 1)
+        capture.reconfigure.assert_not_called()
+
+    def test_cancelled_update_frees_slot_and_switch_frame_is_delivered_once(self) -> None:
+        capture = Mock(config=CaptureConfig(fps=120))
+        capture.reconfigure.return_value = frame(7)
+        encoder = Mock()
+        encoder.encode.return_value = encoder.flush.return_value = []
+        pipeline = VideoPipeline(capture, Mock(return_value=encoder), Mock(spec=Muxer))
+        skipped = pipeline.request_update({"width": 640, "height": 480, "fps": 60})
+        self.assertTrue(skipped.cancel())
+        accepted = pipeline.request_update({"width": 64, "height": 48, "fps": 120})
+        with raises(queue.Full):
+            pipeline.request_update({"width": 640, "height": 480, "fps": 60})
+        pipeline.run(max_frames=1)
+        self.assertIsNone(accepted.result(timeout=0))
+        capture.reconfigure.assert_called_once_with(64, 48, 120)
+        capture.read.assert_not_called()
+        encoder.encode.assert_called_once()
+        self.assertEqual(encoder.encode.call_args.args[0].data, frame(7).data)
+
+    def test_worker_setup_failure_reaches_consumer_and_cancels_change(self) -> None:
+        capture = Mock(config=CaptureConfig(fps=float("nan")))
+        pipeline = VideoPipeline(capture, Mock(), Mock(spec=Muxer))
+        pending = pipeline.request_update({"width": 640, "height": 480, "fps": 30})
+        with raises(ValueError, match="采集帧率"):
+            pipeline.run(max_frames=1)
+        self.assertTrue(pending.cancelled())
+        capture.read.assert_not_called()
+        capture.close.assert_called_once_with()
+
+    def test_abort_rejects_packets_even_before_the_queue_fills(self) -> None:
+        decoder = H264Decoder(StreamInfo(width=1, height=1), VideoEncodeConfig(realtime=True))
+        pipe = self.enterContext(io.BytesIO())
+        decoder.open_pipe(pipe)
+        decoder.abort()
+        with raises(DecodeError):
+            decoder.decode(Packet(data=b"late", pts=123))
+        self.assertEqual(pipe.getvalue(), b"")
+        self.assertEqual(decoder.inflight, 0)
+
 
 class LiveCodecTests(unittest.TestCase):
     def test_encoder_replaces_on_keyframe_and_failed_switch_keeps_previous(self):
@@ -1757,7 +1986,7 @@ class LiveCodecTests(unittest.TestCase):
         original = InprocessDecoder(stream)
         original.open()
         decoder = SwitchableDecoder(original)
-        packets = _sample_packets("h264")
+        packets = sample_packets("h264")
         try:
             self.assertTrue(decoder.decode(packets[0]))
             future = decoder.request_switch(
@@ -1786,6 +2015,51 @@ class LiveCodecTests(unittest.TestCase):
             self.assertIsNot(decoder.current, original)
         finally:
             decoder.close()
+
+    def test_shutdown_resolves_running_decoder_and_queued_changes_even_if_close_fails(self) -> None:
+        current, candidate = Mock(), Mock()
+        candidate.decode.return_value = []
+        current.decode.return_value = [frame()]
+        current.close.side_effect = OSError("original close")
+        decoder = SwitchableDecoder(current)
+        running = decoder.request_switch(lambda: candidate)
+        self.assertEqual(len(decoder.decode(sample_packets("h264")[0])), 1)
+        self.assertTrue(running.running())
+        pending = decoder.request_switch(Mock())
+        with raises(OSError, match="original close"):
+            decoder.close()
+        with raises(DecodeError, match="切换已停止"):
+            running.result(timeout=0)
+        self.assertTrue(pending.cancelled())
+        self.assertTrue(decoder.request_switch(Mock()).cancelled())
+        candidate.close.assert_called_once_with()
+
+    def test_failed_candidate_cleanup_keeps_primary_decoder_and_error(self) -> None:
+        current, candidate = Mock(), Mock()
+        current.decode.return_value = [frame()]
+        original = OSError("bad replacement")
+        candidate.open.side_effect = original
+        candidate.close.side_effect = OSError("bad cleanup")
+        decoder = SwitchableDecoder(current)
+        self.addCleanup(decoder.close)
+        change = decoder.request_switch(lambda: candidate)
+        self.assertEqual(len(decoder.decode(sample_packets("h264")[0])), 1)
+        self.assertIs(change.exception(timeout=0), original)
+        self.assertIs(decoder.current, current)
+        self.assertFalse(decoder.switching)
+
+    def test_encoder_shutdown_rejects_late_updates_even_after_a_route_error(self) -> None:
+        stream = StreamInfo(width=64, height=48, framerate=30)
+        config = VideoEncodeConfig()
+        delegate = Mock()
+        delegate.close.side_effect = OSError("route cleanup")
+        encoder = InprocessEncoder(stream, config, delegate=delegate)
+        encoder.open()
+        pending = encoder.request_update(stream, config)
+        with raises(OSError, match="route cleanup"):
+            encoder.close()
+        self.assertTrue(pending.cancelled())
+        self.assertTrue(encoder.request_update(stream, config).cancelled())
 
 
 class EncodeAheadTests(unittest.IsolatedAsyncioTestCase):
@@ -1842,6 +2116,14 @@ class EncodeAheadTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(running, 1)
         self.assertIsNone(pipeline._task)
 
+    async def test_settings_change_after_sender_exit_fails_without_waiting(self) -> None:
+
+        pipeline = _EncodeAhead(_Sender(_next_encoded_frame=AsyncMock(), _run_rtp=AsyncMock()))
+        await pipeline.close()
+        with raises(MediaStreamError):
+            async with asyncio.timeout(1), pipeline.ordered_update():
+                self.fail("closed sender allowed reconfiguration")
+
 
 class PacingTests(unittest.IsolatedAsyncioTestCase):
     async def test_repeated_install_updates_budget_and_priority_bypasses_debt(self):
@@ -1873,6 +2155,447 @@ class PacingTests(unittest.IsolatedAsyncioTestCase):
             wait.assert_not_called()
         original.assert_awaited_once_with(packet)
 
+
+class _ManualTrack(DesktopTrack):
+    def publish(self, item: Frame, *, age: float = 0) -> None:
+        with self._lock:
+            self._latest = item
+            self._captured_at = time.perf_counter() - age
+        self.ready.set()
+
+class _Encoder(InprocessEncoder):
+    @property
+    def active_context(self) -> VideoCodecContext:
+        if self._context is None:
+            message = "encoder has no active context"
+            raise AssertionError(message)
+        return self._context
+
+class _VideoPacket(RtpPacket):
+    _data: bytes = b"x"
+
+@dataclass
+class _EncodedFrame:
+    data: bytes
+    timestamp: int | None
+    _elink_reset: bool = field(default=False, init=False)
+
+    @property
+    def reset(self) -> bool:
+        return self._elink_reset
+
+@dataclass
+class _Receiver:
+    _RTCRtpReceiver__active_ssrc: dict[int, None]
+    _send_rtcp_pli: AsyncMock
+    _RTCRtpReceiver__decoder_queue: DecodeQueue = field(init=False, repr=False)
+
+    @property
+    def queue(self) -> DecodeQueue:
+        return self._RTCRtpReceiver__decoder_queue
+
+    @property
+    def pli(self) -> AsyncMock:
+        return self._send_rtcp_pli
+
+def _without_parameter_sets(packet: Packet) -> bytes:
+    return b"".join(
+        b"\0\0\0\1" + nal for nal in split_annexb(packet.data) if nal[0] & 31 not in {7, 8}
+    )
+
+class _PacketSource(Demuxer):
+    def __init__(self) -> None:
+        super().__init__(io.BytesIO())
+        self.index = 0
+
+    def open(self) -> None:
+        self._streams = [StreamInfo(width=320, height=240)]
+        self._opened = True
+
+class _ReceivePipeline(ReceivePipeline):
+    def join_abort(self) -> None:
+        worker = self._abort_thread
+        if worker is None:
+            message = "source termination worker did not start"
+            raise AssertionError(message)
+        worker.join(2)
+        if worker.is_alive():
+            message = "source termination worker did not stop"
+            raise AssertionError(message)
+
+    @property
+    def receiving(self) -> bool:
+        worker = self._receiver
+        if worker is None:
+            message = "receiver worker did not start"
+            raise AssertionError(message)
+        return worker.is_alive()
+
+    @property
+    def packet_capacity(self) -> int:
+        return self._packets.maxsize
+
+class _Service(SessionService):
+    @property
+    def media_stopped(self) -> bool:
+        return self.stop_event.is_set()
+
+    def begin_viewer(self) -> None:
+        self._begin("viewer")
+
+    def observe_frames(
+        self,
+        received: list[Frame],
+        notifications: list[int],
+    ) -> Callable[[Frame], None]:
+        self.frame_ready.connect(received.append)
+        self._frame_pending.connect(notifications.append)
+        return self._frame_sink()
+
+    def replace_sink(self) -> Callable[[Frame], None]:
+        self._clear_frames()
+        return self._frame_sink()
+
+class _TimedCapture(VideoPipeline):
+    def __init__(self, fps: int) -> None:
+        capture = Mock(config=CaptureConfig(fps=fps))
+        capture.read.side_effect = frame
+        super().__init__(capture, Mock(), Mock(spec=Muxer), VideoEncodeConfig(realtime=True))
+        self.elapsed = 0.0
+        self.captured: list[tuple[Frame, float]] = []
+
+    def _offer(self, item: tuple[Frame, float]) -> None:
+        assert isinstance(item[0], Frame)
+        assert isinstance(item[1], float)
+        self.captured.append(item)
+
+    def advance(self, delay: float) -> bool:
+        self.elapsed += delay
+        return False
+
+    def collect(self, count: int) -> None:
+        with (
+            patch("backend.pipeline.video_pipeline.time", wraps=time) as clock,
+            patch.object(self._stop_event, "wait", side_effect=self.advance),
+        ):
+            clock.perf_counter.side_effect = lambda: self.elapsed
+            self._capture_loop(None, count)
+
+class _ControlChannel(TcpControlChannel):
+    @property
+    def messages(self) -> queue.Queue[InputEvent | bytes | None]:
+        return self._outbox
+
+class FileQueueTests(unittest.TestCase):
+    def test_full_queue_keeps_the_configured_frame_and_drains_before_eof(self) -> None:
+        for drop_oldest, expected in ((True, [0, 2]), (False, [0, 1])):
+            with self.subTest(drop_oldest=drop_oldest):
+                self.assertEqual(self._encode_while_full(drop_oldest=drop_oldest), expected)
+
+    def _encode_while_full(self, *, drop_oldest: bool) -> list[int]:
+        started, dropped = threading.Event(), threading.Event()
+        bus = EventBus()
+        bus.subscribe(FrameDropped, lambda _event: dropped.set())
+        indices = iter(range(3))
+        encoded: list[int] = []
+
+        def read() -> Frame:
+            index = next(indices)
+            if index == 1:
+                self.assertTrue(started.wait(timeout=2))
+            return frame(index)
+
+        def encode(image: Frame) -> list[Packet]:
+            encoded.append(image.data[0])
+            started.set()
+            self.assertTrue(dropped.wait(timeout=2))
+            return []
+
+        config = AppConfig.from_dict({
+            "capture": {"fps": 120},
+            "pipeline": {"queue_size": 1, "drop_oldest": drop_oldest},
+        })
+        folder = self.enterContext(TemporaryDirectory())
+        config.transport.path = str(Path(folder) / "queue.ts")
+        capture = Mock(config=config.capture)
+        capture.read.side_effect = read
+        registry = Mock()
+        encoder = registry.create_encoder.return_value
+        encoder.encode.side_effect = encode
+        encoder.flush.return_value = []
+        with patch("backend.bootstrap.build_capture", return_value=capture):
+            runtime = build_send_resources(config, registry, bus)
+        self.addCleanup(runtime.close)
+        stats = runtime.pipeline.run(max_frames=3)
+        counts = stats.frames_captured, stats.frames_dropped, stats.frames_encoded
+        self.assertEqual(counts, (3, 1, 2))
+        return encoded
+
+class PipelineTimingTests(unittest.TestCase):
+    def test_pipeline_skips_held_images_and_labels_the_encoded_grid(self) -> None:
+        capture = Mock(config=CaptureConfig(fps=60))
+        bus = Mock()
+        source = Frame(bytes(4), width=1, height=1, timebase=Timebase.milliseconds(), duration=17)
+        capture.read.side_effect = [source.with_data(bytes([i]) * 4) for i in range(6)]
+        encoder = Mock()
+        encoder.encode.return_value = encoder.flush.return_value = []
+        muxer = Mock(spec=Muxer)
+        pipeline = VideoPipeline(
+            capture,
+            Mock(return_value=encoder),
+            muxer,
+            filters=[FrameRateAdapter(24)],
+            queue_size=6,
+            bus=bus,
+        )
+        stats = pipeline.run(max_frames=6)
+        frames = [call.args[0] for call in encoder.encode.call_args_list]
+        self.assertEqual([item.pts for item in frames], [0, 4500, 7500])
+        self.assertEqual([item.duration for item in frames], [1530] * 3)
+        self.assertEqual([item.timebase for item in frames], [Timebase.mpegts()] * 3)
+        self.assertEqual([item.data[0] for item in frames], [0, 3, 5])
+        counts = stats.frames_captured, stats.frames_dropped, stats.frames_encoded
+        self.assertEqual(counts, (6, 3, 3))
+        events = [call.args[0] for call in bus.publish.call_args_list]
+        reasons = [event.reason for event in events if isinstance(event, FrameDropped)]
+        self.assertEqual(reasons, ["framerate"] * 3)
+        self.assertEqual(muxer.open.call_args.args[0][0].framerate, 24)
+        encoder.flush.assert_called_once_with()
+
+    def test_reopened_sender_starts_a_new_grid_and_preserves_previous_totals(self) -> None:
+        capture = Mock(config=CaptureConfig(fps=120))
+        capture.read.side_effect = [frame(i) for i in (1, 2, 3, 9)]
+        encoder = Mock()
+        encoder.encode.return_value = encoder.flush.return_value = []
+        pipeline = VideoPipeline(
+            capture,
+            Mock(return_value=encoder),
+            Mock(spec=Muxer),
+            filters=[FrameRateAdapter(60)],
+        )
+        first = pipeline.run(max_frames=3)
+        second = pipeline.run(max_frames=1)
+        self.assertEqual(
+            (first.frames_captured, first.frames_encoded, first.frames_dropped),
+            (3, 2, 1),
+        )
+        self.assertEqual(
+            (second.frames_captured, second.frames_encoded, second.frames_dropped),
+            (1, 1, 0),
+        )
+        encoded = [call.args[0] for call in encoder.encode.call_args_list]
+        self.assertEqual(
+            [(item.data[0], item.pts) for item in encoded],
+            [(1, 0), (3, 1500), (9, 0)],
+        )
+
+    def test_reused_decoder_keeps_empty_and_completed_timing_windows_independent(self) -> None:
+        stream = StreamInfo(width=320, height=240)
+        decoder = InprocessDecoder(stream)
+        with decoder:
+            empty_decode, empty_convert = decoder.decode_ms, decoder.convert_ms
+        source = Mock(streams=[stream])
+        renderer = Mock(spec=["open", "render", "close"])
+        pipeline = ReceivePipeline(
+            source,
+            Mock(return_value=decoder),
+            renderer,
+            VideoEncodeConfig(realtime=True),
+        )
+        packets = sample_packets("h264")
+        source.read.side_effect = [packets[0], None]
+        first = pipeline.run()
+        calls, conversions = decoder.decode_ms, decoder.convert_ms
+        self.assertIs(first.extra["decode_call_ms"], calls)
+        self.assertIs(first.extra["pixel_convert_ms"], conversions)
+        source.read.side_effect = [*packets, None]
+        second = pipeline.run()
+        self.assertFalse(empty_decode or empty_convert)
+        self.assertEqual((len(calls), len(conversions)), (2, 1))
+        self.assertIs(second.extra["decode_call_ms"], decoder.decode_ms)
+        self.assertEqual(len(decoder.convert_ms), len(packets))
+        self.assertEqual((first.frames_rendered, second.frames_rendered), (1, len(packets)))
+
+    def test_reopened_receiver_discards_old_backlog_and_late_output(self) -> None:
+        source = Mock(streams=[StreamInfo(width=64, height=48)])
+        old, new = Mock(), Mock()
+        old.decode.side_effect = DecodeError("first stream failed")
+        new.flush.return_value = []
+        renderer = Mock(spec=["open", "render", "close"])
+        pipeline = ReceivePipeline(
+            source,
+            Mock(side_effect=[old, new]),
+            renderer,
+            VideoEncodeConfig(realtime=True),
+        )
+        pipeline.abort_source = Mock()
+        source.read.side_effect = [
+            Packet(data=b"old", pts=900),
+            Packet(data=b"stale", pts=1800),
+            None,
+        ]
+        with raises(DecodeError, match="first stream failed"):
+            pipeline.run()
+        failed = pipeline.stats
+
+        def decode(packet: Packet) -> list[Frame]:
+            old.output_callback(frame(7))
+            new.output_callback(frame(2))
+            self.assertEqual(packet.data, b"new")
+            return []
+
+        source.read.side_effect = [Packet(data=b"new", pts=1500), None]
+        new.decode.side_effect = decode
+        stats = pipeline.run()
+        self.assertEqual(failed.first_pts, 900)
+        self.assertEqual((stats.first_pts, stats.last_pts), (1500, 1500))
+        self.assertEqual((stats.packets_read, stats.frames_rendered), (1, 1))
+        renderer.render.assert_called_once_with(frame(2))
+        self.assertEqual(pipeline.abort_source.call_count, 2)
+
+    def test_capture_pacing_and_pts_support_30_60_120_fps(self) -> None:
+        for fps in (30, 60, 120):
+            pipeline = _TimedCapture(fps)
+            pipeline.collect(10)
+            frames = [item[0] for item in pipeline.captured]
+            self.assertEqual(len(frames), 10)
+            self.assertEqual(
+                [item.pts for item in frames],
+                [round(index * 90000 / fps) for index in range(10)],
+            )
+            self.assertAlmostEqual(pipeline.elapsed, 9 / fps)
+            self.assertEqual(pipeline.queue_size, 1)
+
+    def test_adjacent_motion_coalesces_without_crossing_buttons_or_epochs(self) -> None:
+        messages = _ControlChannel().messages
+
+        def move(x: int, mode: str = "normalized", epoch: int = 1) -> InputEvent:
+            return InputEvent(
+                EventType.MOUSE_MOVE,
+                x=x,
+                y=x,
+                extra={"coordinates": mode, "epoch": epoch},
+            )
+
+        messages.put(move(10))
+        messages.put(move(20))
+        button = InputEvent(EventType.MOUSE_BUTTON, button=1, pressed=True)
+        messages.put(button)
+        messages.put(move(2, "relative"))
+        messages.put(move(3, "relative"))
+        command = ControlCommand("input_focus", {"active": False, "epoch": 2})
+        release = encode_json(command)
+        messages.put(release)
+        messages.put(move(30, epoch=2))
+        messages.put(move(40, epoch=3))
+        result: list[InputEvent | bytes] = []
+        for _ in range(messages.qsize()):
+            item = messages.get_nowait()
+            if not isinstance(item, (InputEvent, bytes)):
+                self.fail("unexpected control message in outbox")
+            result.append(item)
+            messages.task_done()
+        self.assertEqual(messages.unfinished_tasks, 0)
+        self.assertEqual(
+            [
+                item.x
+                for item in result
+                if isinstance(item, InputEvent) and item.event_type is EventType.MOUSE_MOVE
+            ],
+            [20, 5, 30, 40],
+        )
+        self.assertIs(result[1], button)
+        self.assertIs(result[3], release)
+        ((_, payload),) = FrameDecoder().push(release)
+        self.assertEqual(decode_json(payload), command)
+        messages.put(move(30000, "relative"))
+        messages.put(move(30000, "relative"))
+        self.assertEqual(messages.qsize(), 2)
+
+    def test_realtime_decode_feeds_without_waiting_and_assigns_pts_at_output(self) -> None:
+        decoder = H264Decoder(StreamInfo(width=1, height=1), VideoEncodeConfig(realtime=True))
+        decoder.open_pipe(self.enterContext(io.BytesIO()))
+        packet = Packet(data=b"test", pts=900)
+
+        def get(*, block: bool = True, timeout: float | None = None) -> Never:
+            self.assertFalse(block, "real-time decode must not wait for output")
+            self.assertIsNone(timeout)
+            raise queue.Empty
+
+        with patch.object(decoder.output_frames, "get", side_effect=get):
+            self.assertEqual(decoder.decode(packet), [])
+        output = decoder.output_pixel()
+        self.assertEqual(output.pts, 900)
+        self.assertGreaterEqual(decoder.output_wait_ms[-1], 0)
+
+    def test_real_decoder_outputs_during_feed_and_file_decode_keeps_every_frame(self) -> None:
+        stream = StreamInfo(width=64, height=48, framerate=120, metadata={"pixel_format": "bgra"})
+        config = VideoEncodeConfig(preset="ultrafast", gop=30, max_b_frames=0)
+        encoder = Libx264Encoder(stream, config)
+        packets: list[Packet] = []
+        with encoder:
+            for index in range(60):
+                packets.extend(encoder.encode(frame(index)))
+            packets.extend(encoder.flush())
+        self.assertEqual(len(packets), 60)
+
+        def output(frames: list[Frame], available: threading.Event, item: Frame) -> None:
+            frames.append(item)
+            available.set()
+
+        for realtime in (True, False):
+            config.realtime = realtime
+            decoder = H264Decoder(stream, config)
+            frames: list[Frame] = []
+            available = threading.Event()
+            if realtime:
+                callback = partial(output, frames, available)
+                decoder.output_callback = callback
+            with self.subTest(realtime=realtime), decoder:
+                for packet in packets:
+                    frames.extend(decoder.decode(packet))
+                if realtime:
+                    self.assertTrue(available.wait(3), "output must precede stdin EOF")
+                    command = decoder.diagnostics()["command"]
+                    if not isinstance(command, list):
+                        self.fail("decoder did not retain its FFmpeg command")
+                    self.assertLess(command.index("-threads"), command.index("-i"))
+                    self.assertIn("-probesize", command)
+                frames.extend(decoder.flush())
+                self.assertEqual([item.pts for item in frames], [item.pts for item in packets])
+                self.assertLessEqual(decoder.output_frames.qsize(), 1)
+
+@dataclass
+class _Sender:
+    _next_encoded_frame: Callable[[None], Coroutine[None, None, int]]
+    _run_rtp: Callable[[None], Coroutine[None, None, None]]
+
+    async def next_frame(self) -> int:
+        return await self._next_encoded_frame(None)
+
+    async def send(self) -> None:
+        await self._run_rtp(None)
+
+class _EncodeAhead(EncodeAhead[None, int]):
+    @property
+    def pending(self) -> asyncio.Task[int] | None:
+        return self._task
+
+@dataclass(eq=False)
+class _Transport:
+    _send_rtp: Callable[[bytes], Awaitable[None]]
+    _elink_pacer: RtpPacer | None = None
+
+    @property
+    def send(self) -> Callable[[bytes], Awaitable[None]]:
+        return self._send_rtp
+
+    @property
+    def pacer(self) -> RtpPacer:
+        if self._elink_pacer is None:
+            message = "RTP pacer was not installed"
+            raise AssertionError(message)
+        return self._elink_pacer
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend.qos.congestion_control import VideoAdaptation
 from backend.qos.stats import HostResources, QualitySample
+import ctypes
+from threading import Event
+from typing import TypedDict, Unpack
+from backend.qos.pacing import CaptureActivity, FrameClock
 
 
 class ResourceTests(unittest.TestCase):
@@ -175,6 +179,31 @@ class AdaptationTests(unittest.TestCase):
             reason = self.tick(available_mb=1000, actual_fps=40)
         self.assertEqual((reason, self.fps, self.rate), ("resource", 51, 6400))
 
+    def test_network_hold_precedes_load_and_missing_fps_blocks_recovery(self) -> None:
+        self.assertIsNone(self.tick(loss_rate=0.1, cpu_busy=98, capture_ms=30))
+        self.assertEqual(self.control.hold_reason, "network")
+        self.assertEqual(self.tick(feedback_age=4, cpu_busy=98, capture_ms=30), "network")
+        self.assertEqual(self.control.hold_reason, "feedback")
+        for _ in range(8):
+            self.assertIsNone(self.tick(actual_fps=None))
+        self.assertEqual(self.control.hold_reason, "no-fps")
+        for _ in range(5):
+            self.assertIsNone(self.tick())
+        self.assertEqual(self.tick(), "recover")
+
+
+class _SampleChanges(TypedDict, total=False):
+    actual_fps: float | None
+    activity_fps: float
+    cpu_busy: float
+    available_mb: int
+    capture_ms: float
+    encode_ms: float
+    feedback_age: float | None
+    jitter_ms: float
+    loss_rate: float
+    rtt_ms: float
+    send_wait_ms: float
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,35 @@ from frontend.desktop.connection import PROTOCOL, DesktopConnection, picture_set
 from frontend.desktop.service import HostSettings, ViewerSettings
 from frontend.desktop.settings import UiSettings, _merge
 from scripts.benchmark_remote import isolated_identities
+import asyncio
+import secrets
+from collections import OrderedDict, deque
+from concurrent.futures import Future
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, ClassVar, Generic, Literal, NotRequired, Protocol, Self, TypedDict, TypeGuard, TypeVar, Unpack
+from unittest.mock import AsyncMock, PropertyMock, patch
+from aiortc import RTCDtlsTransport, RTCPeerConnection
+from PySide6.QtCore import QByteArray, QObject, QTimer, Signal
+from backend.bootstrap import FFmpegUnavailableError, prepare_environment
+from backend.config.schema import AppConfig, CaptureConfig, VideoEncodeConfig
+from backend.media.lifecycle import codec_diagnostics
+from backend.media.stream import StreamInfo
+from backend.media.video.codec.inprocess import InprocessEncoder
+from backend.media.video.codec.probe import CodecCapabilities, CodecCapability, ProbeResult
+from backend.qos.congestion_control import VideoAdaptation
+from backend.qos.stats import VideoMetrics
+from backend.transport.webrtc.ice import describe_runtime_ice
+from backend.transport.webrtc.media_track import CaptureUpdate, EncodeAhead, VideoJitterBuffer
+from backend.transport.webrtc.peer_connection import RtcSession
+from frontend.desktop import error_report
+from frontend.desktop import settings as desktop_settings
+from frontend.desktop.access import AccessStore
+from frontend.desktop.connection import DesktopConnection, saved_picture
+from frontend.desktop.paths import error_dir
+from frontend.desktop.service import HostSettings, SessionService, SessionStats, ViewerSettings
+from frontend.desktop.wire import SESSION_PROTOCOL, encode_session
+from scripts.benchmark_remote import run as benchmark_remote
 
 APP = QApplication.instance() or QApplication([])
 
@@ -93,6 +122,27 @@ class Media(QObject):
 
     def set_host_control(self, enabled):
         self.inject = enabled
+
+    def host_start(self, index: int) -> HostSettings:
+        start = self.starts[index]
+        assert isinstance(start, HostSettings)
+        return start
+
+    def viewer_start(self, index: int) -> ViewerSettings:
+        start = self.starts[index]
+        assert isinstance(start, ViewerSettings)
+        return start
+
+    def source_failure(self) -> None:
+        source = _FailingSource()
+        try:
+            source.read()
+        except OSError as exc:
+            codec_diagnostics(source, exc)
+            self.failure_id = error_report.save_error(exc)
+            self.failure_message = str(exc)
+            self.failure_details = error_report.error_details(exc)
+        self.state_changed.emit("error", self.failure_message)
 
 
 class ConnectionTests(unittest.TestCase):
@@ -823,6 +873,98 @@ class ConnectionTests(unittest.TestCase):
         self.assertTrue(self.errors)
         self.assertFalse(self.host_media.running)
 
+    def secure_pair(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.host.access = AccessStore(self.root / "host")
+        self.viewer.access = AccessStore(self.root / "viewer")
+        self.peer["desktop_tls"] = True
+        self.remember = True
+
+    def test_tls_reconnect_and_revocation(self) -> None:
+        self.secure_pair()
+        with patch("backend.network_access.grant") as grant:
+            self.connect()
+            wait_until(self.viewer.access.file.exists)
+            self.assertTrue(self.host.verification_code)
+            self.assertEqual(self.host.verification_code, self.viewer.verification_code)
+            if sys.platform == "linux":
+                for file in (self.host.access.directory / "identity", self.host.access.file):
+                    self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+            self.hangup()
+            self.host.access = AccessStore(self.root / "host")
+            self.viewer.access = AccessStore(self.root / "viewer")
+            self.choice = "deny"
+            self.connect()
+            self.assertEqual(len(self.approvals), 1)
+            self.assertTrue(self.host_media.inject)
+            self.host.forget_access()
+            self.wait_idle()
+            self.assertFalse(self.host.access.file.exists())
+            self.viewer.connect_peer(self.peer, ViewerSettings(), control=True)
+            wait_until(lambda: len(self.approvals) == 2 and self.viewer.phase == "idle")
+            self.assertFalse(self.host.access.file.exists())
+            grant.assert_not_called()
+
+    def test_tls_watch_scope_and_single_use(self) -> None:
+        self.secure_pair()
+        self.remember = False
+        self.connect()
+        self.hangup()
+        self.assertFalse(self.host.access.file.exists())
+        self.remember = True
+        self.choice = "view"
+        self.connect()
+        self.hangup()
+        self.connect(control=False)
+        self.assertFalse(self.host_media.inject)
+        self.assertEqual(len(self.approvals), 2)
+        self.hangup()
+        self.connect(control=True)
+        self.assertEqual(len(self.approvals), 3)
+        self.assertFalse(self.host_media.inject)
+
+    def test_tls_changed_identity_and_downgrade_fail_closed(self) -> None:
+        self.secure_pair()
+        self.connect()
+        wait_until(self.viewer.access.file.exists)
+        self.hangup()
+        original = self.viewer.access
+        self.viewer.access = AccessStore(self.root / "other")
+        self.viewer.connect_peer(self.peer, ViewerSettings(), control=True)
+        self.wait_idle()
+        self.assertEqual(len(self.host_media.starts), 1)
+        self.assertEqual(len(self.approvals), 1)
+        self.viewer.access = original
+        self.viewer.connect_peer(dict(self.peer, desktop_tls=False), ViewerSettings(), control=True)
+        self.wait_idle()
+        self.assertEqual(len(self.approvals), 1)
+        self.assertTrue(any("加密连接" in error for error in self.errors))
+
+    def test_reconnect_requires_fresh_consent_after_rejection_and_cancel(self) -> None:
+        self.choice = None
+        for i in range(3):
+            self.viewer.connect_peer(self.peer, ViewerSettings(), control=True)
+
+            def received(expected: int = i + 1) -> bool:
+                return len(self.approvals) == expected
+
+            wait_until(received)
+            token, allowed = self.approvals[-1]
+            self.assertTrue(allowed)
+            self.assertFalse(self.host_media.starts)
+            if i == 0:
+                self.host.answer_share(token, "deny")
+            elif i == 1:
+                self.viewer.disconnect_session()
+            else:
+                self.host.answer_share(self.approvals[1][0], "control")
+                self.assertFalse(self.host_media.starts)
+                self.host.answer_share(token, "view")
+                wait_until(lambda: self.host.phase == self.viewer.phase == "active")
+                self.assertFalse(self.host_media.inject or self.viewer.control_enabled)
+                self.host.disconnect_session()
+            wait_until(lambda: not self.host.busy and not self.viewer.busy)
+
 
 class SettingsAndTransportTests(unittest.TestCase):
     def test_saved_disabled_input_preferences_and_decoder_are_migrated(self):
@@ -923,6 +1065,13 @@ class SettingsAndTransportTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 picture_settings({**picture, "bitrate_kbps": value})
 
+    def check_invalid_picture(self, picture: dict[str, object]) -> None:
+        try:
+            picture_settings(picture)
+        except ValueError:
+            return
+        self.fail(f"Invalid picture accepted: {picture}")
+
 
 class CapableMedia(Media):
     capabilities_changed = Signal()
@@ -981,6 +1130,15 @@ class CapableMedia(Media):
             )
         else:
             super().start_viewer(settings)
+
+    @staticmethod
+    def available(**codecs: str) -> dict[str, CodecCapability]:
+        return {name: {"codec": codec, "state": "available"} for name, codec in codecs.items()}
+
+    def negotiated_codecs(self) -> dict[str, object]:
+        selection = self.error_context["codec_selection"]
+        assert _is_record(selection)
+        return selection
 
 
 class CodecConnectionTests(unittest.TestCase):
@@ -1273,6 +1431,23 @@ class CodecConnectionTests(unittest.TestCase):
         wait_until(lambda: len(self.applied) == 2 and self.host.phase == "active")
         self.assertEqual([p["fps"] for p in self.applied], [60, 120])
 
+    def test_capture_failure_is_terminal_and_preserves_original_detail(self) -> None:
+        detail = "DXGI DuplicateOutput 0x887A0004"
+
+        def fail_capture(_settings: HostSettings) -> None:
+            self.host_media.running = True
+            self.host_media.failure_message = detail
+            self.host_media.failure_details = {"type": "CaptureError", "detail": detail}
+            self.host_media.state_changed.emit("error", "track ended")
+
+        with patch.object(self.host_media, "start_host", side_effect=fail_capture) as start:
+            self.viewer.connect_peer(self.peer, ViewerSettings(), control=True)
+            wait_until(lambda: bool(self.errors) and self.host.phase == self.viewer.phase == "idle")
+            start.assert_called_once()
+            self.assertTrue(self.host_media.validations)
+            self.assertEqual(self.errors, [detail])
+            self.assertFalse(self.host_media.running)
+
 
 class LiveMedia(CapableMedia):
     live_updated = Signal(int, str)
@@ -1541,6 +1716,20 @@ class LiveConnectionTests(unittest.TestCase):
         self.assertEqual(len(self.viewer_media.starts), 1)
         self.assertFalse(self.errors)
 
+    def test_preferences_edited_during_live_update_survive_first_frame(self) -> None:
+        self.connect()
+        picture = dict(self.applied[-1], width=640, height=360)
+        self.viewer.configure(picture)
+        self.assertTrue(self.viewer.live_update_active)
+        self.assertTrue(self.viewer.set_viewer_preference("volume", 37))
+        self.assertTrue(self.viewer.set_viewer_preference("clipboard_enabled", value=False))
+        self.assertFalse(self.viewer.set_viewer_preference("stream_width", 1))
+        self.deliver_live_frame(640, 360)
+        settings = self.viewer.viewer_settings
+        self.assertEqual((settings.volume, settings.stream_width), (37, 640))
+        self.assertFalse(settings.clipboard_enabled)
+        self.assertFalse(self.viewer.live_update_active)
+
 
 class AdaptiveConnectionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -1650,6 +1839,23 @@ class AdaptiveConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((rtc._effective_fps, rtc.config.encode.bitrate_kbps), (60, 10000))
         self.assertFalse(rtc.service._stop.is_set())
         self.assertEqual(rtc.service.stats.extra["adaptation_reason"], "resource-failed")
+
+    def failing_update(
+        self,
+        fps: float,
+        kbps: int,
+        message: str,
+        *,
+        capture: _Capture | None = None,
+    ) -> _VideoTrack:
+        self.rtc.apply_limits(fps, kbps)
+        failure: Future[None] = Future()
+        failure.set_exception(RuntimeError(message))
+        video = _VideoTrack(capture)
+        self.enterContext(patch.object(self.rtc, "tracks", [video]))
+        self.enterContext(patch.object(EncodeAhead, "ordered_update", return_value=nullcontext()))
+        self.enterContext(patch.object(self.rtc.encoder, "request_update", return_value=failure))
+        return video
 
 
 requires_host = unittest.skipUnless(sys.platform == "win32", "实媒体双端集成需要 Windows 被控服务")
@@ -1895,6 +2101,619 @@ class MediaIntegrationTests(unittest.TestCase):
         self.assertGreater(measurement["drawn_fps"], 0)
         self.assertLessEqual(measurement["drawn_fps"], measurement["delivered_fps"] + 2)
 
+    async def check_transport_failure(self, connection: str, ice: str, dtls: str) -> None:
+        service = SessionService()
+        session = RtcSession(service, AppConfig(), HostSettings())
+        try:
+            session.pc.addTransceiver("video")
+            self.assertEqual(describe_runtime_ice(session.pc), [])
+            with (
+                patch.object(
+                    RTCPeerConnection,
+                    "connectionState",
+                    PropertyMock(return_value=connection),
+                ),
+                patch.object(
+                    RTCPeerConnection,
+                    "iceConnectionState",
+                    PropertyMock(return_value=ice),
+                ),
+                patch.object(RTCDtlsTransport, "state", PropertyMock(return_value=dtls)),
+            ):
+                session.fail(RuntimeError("transport interrupted"))
+            diagnostic = service.stats.extra["rtc_transport"]
+            self.assertIsInstance(diagnostic, dict, connection)
+            assert _is_record(diagnostic)
+            self.assertEqual(diagnostic["connection_state"], connection)
+            self.assertEqual(diagnostic["ice_state"], ice)
+            self.assertEqual(diagnostic["dtls_state"], dtls)
+            self.assertEqual(diagnostic["selected_pairs"], [])
+            self.assertEqual(diagnostic["local_candidates"], [])
+            report: _PerformanceReport = json.loads(json.dumps(service.performance_report()))
+            self.assertEqual(report["session"]["extra"]["rtc_transport"], diagnostic)
+        finally:
+            await session.close()
+
+    def test_performance_report_exports_detached_live_timing_samples(self) -> None:
+        service = SessionService()
+        samples: deque[float] = deque([1.0, 2.0], maxlen=2)
+        counts = {"frames": 2}
+        service.stats.extra.update(decode_call_ms=samples, video_window={"counts": counts})
+        report = service.performance_report()
+        samples.append(3.0)
+        counts["frames"] += 1
+        exported: _PerformanceReport = json.loads(json.dumps(report))
+        snapshot = exported["session"]["extra"]
+        self.assertEqual(snapshot["decode_call_ms"], [1.0, 2.0])
+        window = snapshot["video_window"]
+        assert _is_record(window)
+        self.assertEqual(window["counts"], {"frames": 2})
+        self.assertEqual(exported["stages"]["decode_call"]["p95_ms"], 2.0)
+
+    def test_performance_report_detaches_lists_before_nested_updates(self) -> None:
+        service = SessionService()
+        history: list[dict[str, int]] = []
+
+        class Window(OrderedDict[str, int]):
+            def copy(self) -> Self:
+                history.append({"frames": 3})
+                return super().copy()
+
+        history.append(Window(frames=2))
+        service.stats.extra["history"] = history
+        timings: deque[float] = deque([3.0, -1.0, 1.0, 2.0, float("nan")])
+        pipeline = _Pipeline(SessionStats(extra={"capture_ms": timings}))
+        with patch.object(service, "_pipeline", pipeline):
+            report: _PerformanceReport = json.loads(
+                json.dumps(service.performance_report(), allow_nan=False),
+            )
+        self.assertEqual(report["session"]["extra"]["history"], [{"frames": 2}])
+        self.assertEqual(report["stages"]["capture"]["samples"], 3)
+        self.assertEqual(report["stages"]["capture"]["p50_ms"], 2.0)
+        self.assertEqual(report["stages"]["capture"]["max_ms"], 3.0)
+
+    def test_viewer_diagnostics_do_not_retain_join_token_or_settings_references(self) -> None:
+        service = SessionService()
+        settings = ViewerSettings(
+            session_token=secrets.token_hex(16),
+            picture_preferences={"one": {"fps": 30}},
+        )
+        with patch.object(threading.Thread, "start"):
+            service.start_viewer(settings)
+        before = service.performance_report()["settings"]
+        assert _is_record(before)
+        self.assertNotIn("session_token", before)
+        preferences = before["picture_preferences"]
+        assert _is_record(preferences)
+        picture = preferences["one"]
+        assert _is_record(picture)
+        picture["fps"] = 1
+        exported: _PerformanceReport = json.loads(json.dumps(service.performance_report()))
+        after = exported["settings"]
+        assert after is not None
+        self.assertEqual(after["picture_preferences"]["one"]["fps"], 30)
+
+
+class _FailingSource:
+    @staticmethod
+    def read() -> None:
+        raise OSError(22, "host source failure")
+
+    @staticmethod
+    def diagnostics() -> dict[str, object]:
+        return {"exit_code": 22, "stderr": "host stderr"}
+
+class _Peer(TypedDict):
+    id: str
+    ip: str
+    session_port: int
+    desktop_tls: NotRequired[bool]
+
+class _Reply(TypedDict):
+    kind: str
+    target: NotRequired[str]
+    session: NotRequired[str]
+    roles: NotRequired[list[str]]
+    message: NotRequired[str]
+
+def _deliver(sock: QTcpSocket | None, kind: str, **fields: object) -> None:
+    """Deliver a complete record before processing the next queued Qt event."""
+    assert sock is not None
+    data = QByteArray(encode_session(kind, **fields))
+    with patch.object(sock, "readAll", return_value=data):
+        sock.readyRead.emit()
+
+class _Connection(DesktopConnection):
+    def poll_after(self, seconds: float = 0) -> None:
+        now = time.monotonic() + seconds
+        with patch("frontend.desktop.connection.time") as clock:
+            clock.monotonic.return_value = now
+            self._tick()
+
+    @contextmanager
+    def pending_recovery(self) -> Generator[None, None, None]:
+        retry = self._pending_action
+        assert retry is not None
+        try:
+            yield
+        finally:
+            assert self._pending_action is retry
+
+class _ConnectionCase(unittest.TestCase, Generic[_MediaT]):
+    media_type: type[_MediaT]
+
+    def setUp(self) -> None:
+        # These two in-process doubles model a full Windows host/controller pair.
+        if sys.platform != "win32":
+            self.enterContext(
+                patch(
+                    "frontend.desktop.connection.detect",
+                    return_value=PlatformInfo(Platform.WINDOWS, "x86_64"),
+                ),
+            )
+        self.host_media = self.media_type()
+        self.viewer_media = self.media_type()
+        self.host = _Connection(self.host_media, "host", HostSettings())
+        self.viewer = _Connection(self.viewer_media, "aaaaaaaa", HostSettings())
+        self.approvals: list[tuple[object, bool]] = []
+        self.choice: Literal["control", "view", "deny"] | None = "control"
+        self.remember = False
+        self.host.approval_requested.connect(self.answer)
+        self.assertTrue(self.host.start(0))
+        self.assertTrue(self.viewer.start(0))
+        self.peer: _Peer = {
+            "id": "host",
+            "ip": "127.0.0.1",
+            "session_port": self.host.server.serverPort(),
+        }
+        self.applied: list[_Picture] = []
+        self.errors: list[str] = []
+        self.modes: list[bool] = []
+        self.viewer.picture_applied.connect(self.applied.append)
+        self.viewer.error.connect(self.errors.append)
+        self.viewer.mode_applied.connect(self.modes.append)
+
+    def answer(self, token: object, control: object) -> None:
+        assert isinstance(control, bool)
+        self.approvals.append((token, control))
+        if self.choice:
+            self.host.answer_share(token, self.choice, remember=self.remember)
+
+    def tearDown(self) -> None:
+        self.viewer.close()
+        self.host.close()
+        APP.processEvents()
+        self.viewer.deleteLater()
+        self.host.deleteLater()
+        APP.processEvents()
+
+    def connect(self, *, control: bool = True, viewer: ViewerSettings | None = None) -> None:
+        if viewer is None:
+            viewer = ViewerSettings()
+        self.viewer.connect_peer(self.peer, viewer, control=control)
+        wait_until(lambda: self.viewer.phase == self.host.phase == "active")
+
+    @staticmethod
+    def read_reply(client: QTcpSocket) -> _Reply:
+        wait_until(client.canReadLine)
+        reply: _Reply = json.loads(bytes(client.readLine().data()))
+        return reply
+
+    def wait_idle(self) -> None:
+        wait_until(lambda: self.host.phase == self.viewer.phase == "idle")
+
+    def hangup(self) -> None:
+        self.viewer.disconnect_session()
+        self.wait_idle()
+
+class MediaLifecycleTests(_ConnectionCase[Media]):
+    media_type = Media
+
+    def test_picture_restart_preserves_session_and_commits_after_frames(self) -> None:
+        reports = set(error_dir().glob("*.txt"))
+        self.connect()
+        old_socket = self.viewer.socket
+        picture = {"width": 1280, "height": 720, "fps": 60, "bitrate_kbps": 6500}
+        self.viewer.configure(picture)
+        wait_until(lambda: len(self.applied) == 2)
+        self.assertEqual(self.applied[-1], picture)
+        self.assertIs(self.viewer.socket, old_socket)
+        self.assertEqual(len(self.host_media.starts), 2)
+        self.hangup()
+        new_reports = set(error_dir().glob("*.txt")) - reports
+        self.assertFalse(
+            new_reports,
+            "\n".join(path.read_text(encoding="utf-8") for path in new_reports),
+        )
+
+    def test_host_is_marked_before_viewer_closes_and_restart_waits_for_host_worker(self) -> None:
+        self.connect()
+        original_stop = self.viewer_media.stop
+        checked: list[bool] = []
+
+        def stop_viewer() -> None:
+            checked.append(self.host_media.expected_stop)
+            original_stop()
+
+        with patch.object(self.viewer_media, "stop", side_effect=stop_viewer):
+            self.viewer.configure({"width": 1280, "height": 720, "fps": 120, "bitrate_kbps": 4000})
+            wait_until(lambda: len(self.applied) == 2 and self.host.phase == "active")
+        self.assertTrue(checked)
+        self.assertTrue(all(checked))
+        self.assertFalse(self.errors)
+
+    def test_invalid_picture_does_not_stop_current_session(self) -> None:
+        self.connect()
+        self.viewer.configure({"width": 0})
+        self.assertTrue(self.errors)
+        self.assertEqual(self.viewer.phase, "active")
+        self.assertEqual(len(self.host_media.starts), 1)
+
+    def remote_close(self, final: bytes = b"") -> None:
+        # Deliver RemoteHostClosedError before readyRead, as Qt can on Windows.
+        self.host.server.pauseAccepting()
+        self.viewer.connect_peer(self.peer, ViewerSettings(), control=True)
+        sock = self.viewer.socket
+        assert sock is not None
+        with (
+            patch.object(sock, "bytesAvailable", return_value=len(final)),
+            patch.object(sock, "readAll", return_value=QByteArray(final)),
+        ):
+            sock.errorOccurred.emit(QAbstractSocket.SocketError.RemoteHostClosedError)
+            sock.disconnected.emit()
+        wait_until(lambda: bool(self.errors))
+
+    def test_remote_protocol_error_is_kept_when_peer_closes_immediately(self) -> None:
+        self.remote_close(encode_session("error", message="远端编码器初始化失败"))
+        self.assertIn("远端编码器初始化失败", self.errors)
+        self.assertNotIn("对端已关闭会话连接", self.errors)
+
+    def test_remote_host_closed_without_final_frame_keeps_generic_message(self) -> None:
+        self.remote_close()
+        self.assertIn("对端已关闭会话连接", self.errors)
+
+    def test_busy_host_rejection_reaches_viewer(self) -> None:
+        self.host.phase = "active"
+        self.viewer.connect_peer(self.peer, ViewerSettings(), control=True)
+        wait_until(lambda: bool(self.errors))
+        self.assertIn("设备正在使用中", self.errors)
+        self.assertNotIn("对端已关闭会话连接", self.errors)
+
+    def test_picture_applies_50_mbps_to_both_sides(self) -> None:
+        self.connect()
+        picture = {"width": 1920, "height": 1080, "fps": 90, "bitrate_kbps": 50000}
+        self.viewer.configure(picture)
+        wait_until(lambda: len(self.applied) == 2)
+        self.assertEqual(self.applied[-1], picture)
+        self.assertEqual(self.host_media.host_start(-1).bitrate_kbps, 50000)
+        self.assertEqual(self.viewer_media.viewer_start(-1).stream_bitrate_kbps, 50000)
+        self.assertFalse(self.errors)
+
+    def test_delayed_idle_from_previous_pipeline_does_not_stop_current_media(self) -> None:
+        self.connect()
+        self.viewer_media.state_changed.emit("idle", "previous pipeline stopped")
+        self.viewer.poll_after()
+        self.assertEqual(self.viewer.phase, "active")
+        self.assertFalse(self.errors)
+        self.viewer_media.running = False
+        self.viewer.poll_after()
+        self.assertEqual(self.viewer.phase, "stopping")
+
+    def test_failed_update_rolls_back_previous_picture(self) -> None:
+        self.connect()
+        original = self.applied[-1]
+        self.host_media.fail_next = True
+        self.viewer.configure({"width": 1280, "height": 720, "fps": 60, "bitrate_kbps": 6500})
+        wait_until(lambda: len(self.applied) == 2)
+        self.assertEqual(self.applied[-1], original)
+        self.assertTrue(self.errors)
+        self.assertEqual(self.host_media.host_start(-1).width, original["width"])
+
+    def test_viewer_waits_for_bye_ack_but_host_stops_capture_immediately(self) -> None:
+        self.connect(control=False)
+        with patch.object(
+            self.viewer_media,
+            "expect_stop",
+            wraps=self.viewer_media.expect_stop,
+        ) as stop:
+            self.viewer.disconnect_session()
+            stop.assert_called_once_with(stop_media=False)
+            self.assertFalse(self.viewer_media.stop_media)
+            self.wait_idle()
+            stop.assert_called_with()
+            self.assertFalse(self.viewer_media.running)
+        self.connect(control=False)
+        with patch.object(
+            self.host_media,
+            "expect_stop",
+            wraps=self.host_media.expect_stop,
+        ) as stop:
+            self.host.disconnect_session()
+            stop.assert_called_once_with(stop_media=True)
+            self.assertTrue(self.host_media.stop_media)
+            self.wait_idle()
+
+    def test_disconnect_releases_media_and_listener_accepts_next_connection(self) -> None:
+        self.connect()
+        self.viewer.disconnect_session()
+        self.hangup()
+        self.assertFalse(self.host_media.running)
+        self.assertFalse(self.viewer_media.running)
+        self.assertTrue(self.host.server.isListening())
+        self.connect(control=False)
+
+    def test_remote_failure_transmits_original_diagnostic_under_same_fault_id(self) -> None:
+        self.connect()
+        self.host_media.source_failure()
+        self.wait_idle()
+        self.assertEqual(self.viewer.fault_id, self.host_media.failure_id)
+        reports = "\n".join(path.read_text(encoding="utf-8") for path in error_dir().glob("*.txt"))
+        self.assertIn('"remote"', reports)
+        self.assertIn("host source failure", reports)
+        self.assertIn("host stderr", reports)
+
+    def test_either_side_and_simultaneous_close_are_normal_and_reconnectable(self) -> None:
+        reports = set(error_dir().glob("*.txt"))
+        host_errors: list[str] = []
+        self.host.error.connect(host_errors.append)
+        for initiator in ("host", "viewer", "both"):
+            self.connect()
+            session_id = self.viewer_media.viewer_start(-1).session_token
+            self.assertTrue(session_id)
+            self.assertEqual(session_id, self.host_media.host_start(-1).session_token)
+            if initiator in {"viewer", "both"}:
+                self.viewer.disconnect_session()
+            if initiator in {"host", "both"}:
+                self.host.disconnect_session()
+            # Late media errors during an acknowledged shutdown are expected.
+            for connection, media in (
+                (self.viewer, self.viewer_media),
+                (self.host, self.host_media),
+            ):
+                if connection.phase == "stopping":
+                    media.state_changed.emit("error", "closed")
+            self.wait_idle()
+            self.assertFalse(self.viewer_media.running or self.host_media.running)
+        self.assertFalse(self.errors or host_errors)
+        self.assertEqual(set(error_dir().glob("*.txt")), reports)
+
+    def test_cancel_while_connecting_or_updating_does_not_restart_media(self) -> None:
+        reports = set(error_dir().glob("*.txt"))
+        self.viewer.connect_peer(self.peer, ViewerSettings(), control=True)
+        self.hangup()
+        self.connect()
+        self.viewer.configure({"width": 1280, "height": 720, "fps": 120, "bitrate_kbps": 6500})
+        self.hangup()
+        starts = len(self.host_media.starts)
+        for _ in range(5):
+            APP.processEvents()
+        self.assertEqual(len(self.host_media.starts), starts)
+        self.assertEqual(set(error_dir().glob("*.txt")), reports)
+        self.assertFalse(self.errors)
+
+class SignalingFailureTests(_ConnectionCase[Media]):
+    media_type = Media
+
+    def test_unexpected_socket_loss_is_reported_and_old_session_messages_are_ignored(self) -> None:
+        self.connect()
+        _deliver(self.viewer.socket, "bye", session="old-session")
+        self.assertEqual(self.viewer.phase, "active")
+        assert self.viewer.socket is not None
+        self.viewer.socket.abort()
+        self.wait_idle()
+        self.assertTrue(self.viewer.fault_id or self.host.fault_id)
+
+    def test_wrong_target_is_rejected_without_starting_media(self) -> None:
+        self.viewer.connect_peer({**self.peer, "id": "wrong"}, ViewerSettings(), control=True)
+        wait_until(lambda: bool(self.errors))
+        self.assertFalse(self.host_media.starts)
+
+    def test_busy_host_rejects_second_connection(self) -> None:
+        self.connect()
+        other = DesktopConnection(Media(), "other", HostSettings())
+        errors: list[str] = []
+        other.error.connect(errors.append)
+        try:
+            other.connect_peer(self.peer, ViewerSettings(), control=True)
+            wait_until(lambda: bool(errors))
+            self.assertEqual(len(self.host_media.starts), 1)
+        finally:
+            other.close()
+            other.deleteLater()
+
+    def test_fragmented_request_and_invalid_message_cleanup(self) -> None:
+        sock = QTcpSocket()
+        sock.connectToHost("127.0.0.1", self.peer["session_port"])
+        wait_until(lambda: self.host.socket is not None)
+        payload = (
+            json.dumps({
+                "proto": SESSION_PROTOCOL,
+                "kind": "request",
+                "id": "aaaaaaaa",
+                "session": "bbbbbbbb",
+                "target": "host",
+                "control": False,
+                "transport": "webrtc",
+                "picture": {"width": 1280, "height": 720, "fps": 30, "bitrate_kbps": 4000},
+            }).encode()
+            + b"\n"
+        )
+        sock.write(payload[:18])
+        for _ in range(5):
+            APP.processEvents()
+        self.assertFalse(self.host_media.starts)
+        sock.write(payload[18:])
+        wait_until(lambda: bool(self.host_media.starts))
+        sock.write(b"not json\n")
+        wait_until(lambda: self.host.phase == "idle")
+        self.assertFalse(self.host_media.running)
+        sock.abort()
+
+    def test_srt_only_peer_is_rejected_before_media_starts(self) -> None:
+        sock = QTcpSocket()
+        sock.connectToHost("127.0.0.1", self.peer["session_port"])
+        wait_until(lambda: self.host.socket is not None)
+        sock.write(
+            encode_session(
+                "request",
+                id="legacy",
+                target="host",
+                control=False,
+                transport="srt",
+                picture={"width": 1280, "height": 720, "fps": 30, "bitrate_kbps": 4000},
+            ),
+        )
+        wait_until(lambda: self.host.phase == "idle" and sock.canReadLine())
+        replies: list[_Reply] = [
+            json.loads(line) for line in bytes(sock.readAll().data()).splitlines()
+        ]
+        reply = next(item for item in replies if item["kind"] == "error")
+        assert "message" in reply
+        self.assertIn("WebRTC", reply["message"])
+        self.assertFalse(self.host_media.starts)
+        sock.abort()
+
+    def timeout_viewer(self) -> None:
+        self.viewer.poll_after(60)
+        self.wait_idle()
+
+    def test_timeout_stops_both_sides(self) -> None:
+        self.connect()
+        self.timeout_viewer()
+        self.assertTrue(any("超时" in error for error in self.errors))
+        self.assertTrue(self.viewer.fault_id)
+        self.assertEqual(self.host.fault_id, self.viewer.fault_id)
+
+        text = "\n".join(path.read_text(encoding="utf-8") for path in error_dir().glob("*.txt"))
+        self.assertIn(f'"source": "remote:{self.viewer.identity}"', text)
+
+    def test_recovery_starts_a_new_fault_after_rollback(self) -> None:
+        self.connect()
+        self.host_media.fail_next = True
+        picture = {"width": 1280, "height": 720, "fps": 30, "bitrate_kbps": 4000}
+        self.viewer.configure(picture)
+        wait_until(lambda: len(self.applied) == 2 and self.host.phase == "active")
+        previous_reports = set(error_dir().glob("*.txt"))
+        self.assertEqual(self.host.fault_id, "")
+        self.assertEqual(self.viewer.fault_id, "")
+        self.assertEqual(self.host.fault_source, "local")
+        self.timeout_viewer()
+        self.assertEqual(len(set(error_dir().glob("*.txt")) - previous_reports), 1)
+
+    def test_failed_start_releases_both_sides(self) -> None:
+        self.host_media.fail_next = True
+        self.viewer.connect_peer(self.peer, ViewerSettings(), control=True)
+        self.wait_idle()
+        self.assertTrue(self.errors)
+        self.assertFalse(self.host_media.running)
+
+@dataclass
+class _FrameSize:
+    width: int
+    height: int
+
+@dataclass
+class _Capture:
+    backend: str = "dxgi"
+    config: CaptureConfig = field(default_factory=CaptureConfig)
+    gpu_enabled: bool = False
+
+@dataclass
+class _VideoTrack:
+    kind: ClassVar[str] = "video"
+    capture: _Capture | None
+    updates: list[CaptureUpdate] = field(default_factory=list[CaptureUpdate])
+
+    def request_update(self, picture: CaptureUpdate) -> Future[None]:
+        self.updates.append(picture)
+        success: Future[None] = Future()
+        success.set_result(None)
+        return success
+
+class _AdaptiveHost(RtcSession):
+    """Exercise the session's update path without opening a capture device or encoder."""
+
+    def __init__(self) -> None:
+        settings = HostSettings(fps=60, bitrate_kbps=10000)
+        config = AppConfig(encode=VideoEncodeConfig(bitrate_kbps=settings.bitrate_kbps))
+        super().__init__(SessionService(), config, settings)
+        self.service.live_host = settings
+        self._adaptation = VideoAdaptation(settings.fps, settings.bitrate_kbps)
+        self._effective_fps = settings.fps
+        self.encoder = InprocessEncoder(
+            StreamInfo(width=settings.width, height=settings.height, framerate=settings.fps),
+            config.encode,
+        )
+        self._encode_ahead = EncodeAhead(self.pc.addTransceiver("video").sender)
+
+    def plan_adjustment(self, fps: float, kbps: int, reason: str) -> Callable[[], Awaitable[None]]:
+        # The sampler schedules work against its current controller. Manual changes replace it.
+        controller = self._adaptation
+        return lambda: self._adjust_video(controller, fps, kbps, reason)
+
+    @property
+    def target_rate(self) -> tuple[float, int]:
+        return self._adaptation.target_fps, self._adaptation.target_kbps
+
+    @property
+    def effective_rate(self) -> tuple[float, int]:
+        return self._effective_fps, self.config.encode.bitrate_kbps
+
+    def apply_limits(self, fps: float, kbps: int) -> None:
+        assert self.encoder is not None
+        self.encoder.stream.framerate = self._effective_fps = fps
+        self.config.encode.bitrate_kbps = kbps
+
+def _is_record(value: object) -> TypeGuard[dict[str, object]]:
+    return isinstance(value, dict)
+
+class _ReportSettings(TypedDict):
+    picture_preferences: dict[str, _Picture]
+
+class _ReportSession(TypedDict):
+    extra: dict[str, object]
+
+class _PerformanceReport(TypedDict):
+    session: _ReportSession
+    stages: dict[str, dict[str, float]]
+    settings: _ReportSettings | None
+
+@dataclass
+class _Pipeline:
+    stats: SessionStats
+
+def _benchmark(
+    *,
+    seconds: float,
+    fps: int,
+    decoder: str = "h264",
+    bitrate: int = 12,
+    updates: Sequence[Sequence[int]] = (),
+) -> BenchmarkResult:
+    return benchmark_remote(
+        seconds=seconds,
+        width=320,
+        height=240,
+        fps=fps,
+        bitrate=bitrate,
+        synthetic=True,
+        warmup=0,
+        display="cpu",
+        decoder=decoder,
+        updates=updates,
+    )
+
+class _RecoveryQueue(Protocol):
+    last_output: float | None
+    generation: int
+
+class _ChannelOptions(TypedDict, total=False):
+    maxPacketLifeTime: int | None
+    maxRetransmits: int | None
+    ordered: bool
+    protocol: str
+    negotiated: bool
+    id: int | None
 
 if __name__ == "__main__":
     unittest.main()

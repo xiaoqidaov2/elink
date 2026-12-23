@@ -1,4 +1,5 @@
-"""界面主题。
+# Copyright (c) 2026 Elink contributors
+"""界面主题.
 
 视觉语言参考网易 UU 远程新版桌面端（4.x）：
 
@@ -13,8 +14,12 @@ QSS 里的 ``@RES@`` 会被替换成资源目录（打包后路径会变），
 
 from __future__ import annotations
 
+import os
+import sys
+from pathlib import Path
+
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette
 from PySide6.QtWidgets import QApplication, QStyleFactory
 
 from .paths import resource_dir
@@ -75,7 +80,6 @@ QFrame#card { background: #FFFFFF; border: 1px solid #E4E9F0; border-radius: 12p
 QFrame#flatCard { background: #FFFFFF; border: 0; border-radius: 12px; }
 QFrame#metricTile { background: #F7FAFD; border: 1px solid #EDF2F7; border-radius: 10px; }
 QFrame#metricStrip { background: #FFFFFF; border: 1px solid #E4E9F0; border-radius: 12px; }
-QFrame#segmented { background: #EDF2F8; border: 0; border-radius: 9px; }
 QFrame#divider { background: #EDF1F6; border: 0; }
 QFrame#divider[orientation="h"] { min-height: 1px; max-height: 1px; }
 QFrame#divider[orientation="v"] { min-width: 1px; max-width: 1px; }
@@ -124,7 +128,9 @@ QPushButton:focus { border-color: #2B6BFF; }
 QPushButton:disabled, QToolButton:disabled {
     color: #A9B4C4; background: #F5F7FA; border-color: #E9EEF4;
 }
-QPushButton#primary { background: #2B6BFF; border-color: #2B6BFF; color: #FFFFFF; font-weight: 600; }
+QPushButton#primary {
+    background: #2B6BFF; border-color: #2B6BFF; color: #FFFFFF; font-weight: 600;
+}
 QPushButton#primary:hover { background: #1E5AF0; border-color: #1E5AF0; }
 QPushButton#primary:pressed { background: #1749CC; border-color: #1749CC; }
 QPushButton#primary:disabled { background: #A9C1FF; border-color: #A9C1FF; color: #FFFFFF; }
@@ -133,7 +139,9 @@ QPushButton#danger:hover { background: #FFF3F3; border-color: #EDA6A6; }
 QPushButton#ghost { background: transparent; border: 0; padding: 6px 10px; color: #4E5969; }
 QPushButton#ghost:hover { background: #EEF3F9; }
 QPushButton#ghost:disabled { background: transparent; color: #A9B4C4; }
-QPushButton#linkButton { background: transparent; border: 0; padding: 0 2px; color: #2B6BFF; font-size: 13px; }
+QPushButton#linkButton {
+    background: transparent; border: 0; padding: 0 2px; color: #2B6BFF; font-size: 13px;
+}
 QPushButton#linkButton:hover { color: #1E5AF0; text-decoration: underline; }
 QPushButton#navItem {
     text-align: left; border: 0; border-left: 3px solid transparent; border-radius: 0 8px 8px 0;
@@ -151,18 +159,14 @@ QPushButton#windowButton, QPushButton#windowClose {
 }
 QPushButton#windowButton:hover { background: #F1F5FA; }
 QPushButton#windowClose:hover { background: #FFECEC; }
-QPushButton#segment {
-    border: 0; border-radius: 7px; background: transparent; padding: 5px 12px;
-    min-height: 24px; color: #4E5969; font-size: 13px;
-}
-QPushButton#segment:hover { color: #1D2129; }
-QPushButton#segment:checked { background: #FFFFFF; color: #1D2129; font-weight: 600; }
 QPushButton#chip {
     background: #F3F6FA; border: 1px solid transparent; border-radius: 14px;
     padding: 4px 10px; font-size: 13px; color: #4E5969;
 }
 QPushButton#chip:hover { background: #EAF1FF; color: #2B6BFF; }
-QPushButton#chip:checked { background: #EAF1FF; border-color: #C9DBFF; color: #2B6BFF; font-weight: 600; }
+QPushButton#chip:checked {
+    background: #EAF1FF; border-color: #C9DBFF; color: #2B6BFF; font-weight: 600;
+}
 QPushButton#iconButton {
     border: 0; background: transparent; border-radius: 8px; padding: 5px;
     min-width: 30px; max-width: 30px; min-height: 30px; max-height: 30px;
@@ -193,14 +197,20 @@ QSpinBox, QDoubleSpinBox { padding-right: 26px; }
 QSpinBox::up-button, QDoubleSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::down-button {
     width: 22px; background: #F2F5FA; border: 0;
 }
-QSpinBox::up-button, QDoubleSpinBox::up-button { subcontrol-position: top right; border-top-right-radius: 8px; }
+QSpinBox::up-button, QDoubleSpinBox::up-button {
+    subcontrol-position: top right; border-top-right-radius: 8px;
+}
 QSpinBox::down-button, QDoubleSpinBox::down-button {
     subcontrol-position: bottom right; border-bottom-right-radius: 8px;
 }
 QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
 QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover { background: #E4EBF6; }
-QSpinBox::up-arrow, QDoubleSpinBox::up-arrow { image: url('@RES@/lucide/chevron-up.svg'); width: 9px; height: 9px; }
-QSpinBox::down-arrow, QDoubleSpinBox::down-arrow { image: url('@RES@/lucide/chevron-down.svg'); width: 9px; height: 9px; }
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
+    image: url('@RES@/lucide/chevron-up.svg'); width: 9px; height: 9px;
+}
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
+    image: url('@RES@/lucide/chevron-down.svg'); width: 9px; height: 9px;
+}
 
 QCheckBox { spacing: 8px; min-height: 24px; }
 QCheckBox::indicator {
@@ -294,22 +304,42 @@ QToolButton#streamClose:hover { background: #FFECEC; }
 
 
 def stylesheet() -> str:
-    """返回替换过资源路径的样式表。"""
+    """Resolve the resource directory in the shared stylesheet.
+
+    Returns:
+        Qt style rules with platform-independent resource paths.
+
+    """
     return STYLE.replace("@RES@", resource_dir().as_posix())
 
 
+def _load_offscreen_font() -> None:
+    # The Windows offscreen plugin does not enumerate the system font directory.
+    windows = os.environ.get("WINDIR")
+    if not windows or QFontDatabase.families(QFontDatabase.WritingSystem.SimplifiedChinese):
+        return
+    for name in ("msyh.ttc", "simhei.ttf", "simsun.ttc"):
+        path = Path(windows) / "Fonts" / name
+        if path.is_file() and QFontDatabase.addApplicationFont(str(path)) >= 0:
+            return
+
+
 def apply_theme(app: QApplication) -> None:
-    """应用 Fusion 风格 + 调色板 + QSS。"""
+    """Apply the Fusion style, palette and desktop stylesheet."""
+    if sys.platform == "win32" and app.platformName() == "offscreen":
+        _load_offscreen_font()
     app.setStyle(QStyleFactory.create("Fusion"))
 
     palette = QPalette()
+    text = QColor(TEXT)
+    panel = QColor(PANEL)
     palette.setColor(QPalette.ColorRole.Window, QColor(BACKGROUND))
-    palette.setColor(QPalette.ColorRole.WindowText, QColor(TEXT))
-    palette.setColor(QPalette.ColorRole.Base, QColor(PANEL))
+    palette.setColor(QPalette.ColorRole.WindowText, text)
+    palette.setColor(QPalette.ColorRole.Base, panel)
     palette.setColor(QPalette.ColorRole.AlternateBase, QColor(SURFACE_SOFT))
-    palette.setColor(QPalette.ColorRole.Text, QColor(TEXT))
-    palette.setColor(QPalette.ColorRole.Button, QColor(PANEL))
-    palette.setColor(QPalette.ColorRole.ButtonText, QColor(TEXT))
+    palette.setColor(QPalette.ColorRole.Text, text)
+    palette.setColor(QPalette.ColorRole.Button, panel)
+    palette.setColor(QPalette.ColorRole.ButtonText, text)
     palette.setColor(QPalette.ColorRole.Highlight, QColor(ACCENT))
     palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#FFFFFF"))
     palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(SUBTLE))
@@ -319,4 +349,4 @@ def apply_theme(app: QApplication) -> None:
     font = QFont("Microsoft YaHei UI", 10)
     font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
     app.setFont(font)
-    app.setAttribute(Qt.ApplicationAttribute.AA_DontShowIconsInMenus, False)
+    app.setAttribute(Qt.ApplicationAttribute.AA_DontShowIconsInMenus, on=False)

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Elink contributors
 """Elink discovery candidates from the operating system's existing network tables."""
 
 from __future__ import annotations
@@ -5,11 +6,44 @@ from __future__ import annotations
 import ctypes
 import ipaddress
 import os
+import pathlib
 import socket
 import sys
 from ctypes import wintypes
+from itertools import chain
+from typing import TYPE_CHECKING, TypedDict, TypeVar
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Iterator
+
+    from .network_interfaces import NetworkInterface
 
 AF_INET = 2
+_HOST_PREFIX = 32
+_RESOLVED = 2
+_ARP_COLUMNS = 6
+_LIMITED_BROADCAST = ipaddress.IPv4Address("255.255.255.255")
+_Row = TypeVar("_Row", bound=ctypes.Structure)
+_Record = TypeVar("_Record")
+
+
+class CandidateAddress(TypedDict):
+    """Identify an IPv4 target and the interface used to reach it."""
+
+    ip: str
+    interface_index: int
+
+
+class Neighbor(CandidateAddress):
+    """Represent a neighbor with its resolution state."""
+
+    state: int
+
+
+class HostRoute(CandidateAddress):
+    """Represent a routing table destination and its prefix length."""
+
+    prefix_length: int
 
 
 class _SockaddrIn(ctypes.Structure):
@@ -80,69 +114,94 @@ class _MibIpForwardTable2(ctypes.Structure):
     _fields_ = [("count", wintypes.ULONG), ("rows", _MibIpForwardRow2 * 1)]
 
 
-def candidate_addresses(
-    interfaces: list[dict],
-    neighbors: list[dict],
-    routes: list[dict],
-) -> list[dict]:
+def _active_interfaces(interfaces: Iterable[NetworkInterface]) -> Iterator[NetworkInterface]:
+    return (iface for iface in interfaces if iface["up"] and not iface["loopback"])
+
+
+def _discovery_scope(interfaces: list[NetworkInterface]) -> tuple[set[int], set[str]]:
     active = {
-        interface["index"]
-        for interface in interfaces
-        if interface["up"]
-        and not interface["loopback"]
-        and any(_valid_ipv4(entry["ip"]) for entry in interface["addresses"])
+        iface["index"]
+        for iface in _active_interfaces(interfaces)
+        if any(_parse_discovery_ipv4(entry["ip"]) is not None for entry in iface["addresses"])
     }
     local = {
         entry["ip"]
-        for interface in interfaces
-        if interface["index"] in active
-        for entry in interface["addresses"]
+        for iface in interfaces
+        if iface["index"] in active
+        for entry in iface["addresses"]
     }
-    candidates = set()
-    for row in neighbors:
-        if row["interface_index"] in active and row["state"] >= 2:
-            candidates.add((row["ip"], row["interface_index"]))
-    for row in routes:
-        if row["interface_index"] in active and row["prefix_length"] == 32:
-            candidates.add((row["ip"], row["interface_index"]))
-    return [
-        {"ip": address, "interface_index": index}
-        for address, index in sorted(
-            candidates, key=lambda item: (item[1], ipaddress.ip_address(item[0]))
-        )
-        if _valid_ipv4(address) and address not in local
-    ]
+    return active, local
 
 
-def _linux_neighbors(interfaces: list[dict]) -> list[dict]:
-    active = {iface["index"] for iface in interfaces if iface["up"] and not iface["loopback"]}
-    excluded = {entry.get("broadcast") for iface in interfaces for entry in iface["addresses"]}
-    indices = {}
-    neighbors = []
+def candidate_addresses(
+    interfaces: list[NetworkInterface],
+    neighbors: list[Neighbor],
+    routes: list[HostRoute],
+) -> list[CandidateAddress]:
+    """Filter neighbors and host routes to active local interfaces.
+
+    Returns:
+        Unique remote targets sorted by interface index and numeric IPv4 address.
+
+    """
+    active, local = _discovery_scope(interfaces)
+    candidates: set[tuple[int, ipaddress.IPv4Address]] = set()
+    resolved = (row for row in neighbors if row["state"] >= _RESOLVED)
+    host_routes = (row for row in routes if row["prefix_length"] == _HOST_PREFIX)
+    for row in chain(resolved, host_routes):
+        index, ip = row["interface_index"], row["ip"]
+        if index in active and ip not in local and (address := _parse_discovery_ipv4(ip)):
+            candidates.add((index, address))
+    return [{"ip": str(address), "interface_index": index} for index, address in sorted(candidates)]
+
+
+def _linux_neighbors(interfaces: list[NetworkInterface]) -> list[Neighbor]:
     try:
-        with open("/proc/net/arp", encoding="ascii", errors="replace") as rows:
-            for row in rows:
-                fields = row.split()
-                if len(fields) != 6:
-                    continue
-                ip, _, flags, mac, _, device = fields
-                if not _valid_ipv4(ip) or ip in excluded or mac == "00:00:00:00:00:00":
-                    continue
-                try:
-                    if not int(flags, 0) & 0x02:  # ATF_COM: resolved hardware address
-                        continue
-                    if device not in indices:
-                        indices[device] = socket.if_nametoindex(device)
-                except (ValueError, OSError):
-                    continue
-                if indices[device] in active:
-                    neighbors.append({"ip": ip, "interface_index": indices[device], "state": 2})
+        with pathlib.Path("/proc/net/arp").open(encoding="ascii", errors="replace") as rows:
+            return _arp_neighbors(rows, interfaces)
     except OSError:
         return []
+
+
+def _resolved_arp_entries(rows: Iterable[str], excluded: set[str]) -> Iterator[tuple[str, str]]:
+    for row in rows:
+        fields = row.split()
+        if len(fields) != _ARP_COLUMNS:
+            continue
+        ip, _, flags, mac, _, device = fields
+        if ip in excluded or mac == "00:00:00:00:00:00" or not _parse_discovery_ipv4(ip):
+            continue
+        try:
+            resolved = int(flags, 0) & 0x02  # ATF_COM: resolved hardware address
+        except ValueError:
+            continue
+        if resolved:
+            yield ip, device
+
+
+def _arp_neighbors(rows: Iterable[str], interfaces: list[NetworkInterface]) -> list[Neighbor]:
+    active = {iface["index"] for iface in _active_interfaces(interfaces)}
+    excluded = {entry["broadcast"] for iface in interfaces for entry in iface["addresses"]}
+    indices: dict[str, int] = {}
+    neighbors: list[Neighbor] = []
+    for ip, device in _resolved_arp_entries(rows, excluded):
+        try:
+            if device not in indices:
+                indices[device] = socket.if_nametoindex(device)
+        except (ValueError, OSError):
+            continue
+        if indices[device] in active:
+            neighbors.append({"ip": ip, "interface_index": indices[device], "state": _RESOLVED})
     return neighbors
 
 
-def network_candidates(interfaces: list[dict]) -> list[dict]:
+def network_candidates(interfaces: list[NetworkInterface]) -> list[CandidateAddress]:
+    """Read unicast discovery targets from local network tables.
+
+    Returns:
+        Eligible targets, or an empty list if the tables are unavailable.
+
+    """
     if sys.platform == "linux":
         return candidate_addresses(interfaces, _linux_neighbors(interfaces), [])
     if os.name != "nt":
@@ -153,14 +212,24 @@ def network_candidates(interfaces: list[dict]) -> list[dict]:
         api.FreeMibTable.restype = None
         neighbors = _read_table(api, "GetIpNetTable2", _MibIpNetTable2, _MibIpNetRow2, _neighbor)
         routes = _read_table(
-            api, "GetIpForwardTable2", _MibIpForwardTable2, _MibIpForwardRow2, _host_route
+            api,
+            "GetIpForwardTable2",
+            _MibIpForwardTable2,
+            _MibIpForwardRow2,
+            _host_route,
         )
     except (AttributeError, OSError):
         return []
     return candidate_addresses(interfaces, neighbors, routes)
 
 
-def _read_table(api, name, table_type, row_type, convert) -> list[dict]:
+def _read_table(
+    api: ctypes.WinDLL,
+    name: str,
+    table_type: type[_MibIpNetTable2 | _MibIpForwardTable2],
+    row_type: type[_Row],
+    convert: Callable[[_Row], _Record],
+) -> list[_Record]:
     getter = getattr(api, name)
     getter.argtypes = [wintypes.USHORT, ctypes.POINTER(ctypes.c_void_p)]
     getter.restype = wintypes.ULONG
@@ -184,7 +253,7 @@ def _address(sockaddr: _SockaddrInet) -> str:
     return socket.inet_ntoa(bytes(sockaddr.ipv4.address))
 
 
-def _neighbor(row: _MibIpNetRow2) -> dict:
+def _neighbor(row: _MibIpNetRow2) -> Neighbor:
     return {
         "ip": _address(row.address),
         "interface_index": row.interface_index,
@@ -192,7 +261,7 @@ def _neighbor(row: _MibIpNetRow2) -> dict:
     }
 
 
-def _host_route(row: _MibIpForwardRow2) -> dict:
+def _host_route(row: _MibIpForwardRow2) -> HostRoute:
     return {
         "ip": _address(row.destination_prefix.prefix),
         "interface_index": row.interface_index,
@@ -200,14 +269,11 @@ def _host_route(row: _MibIpForwardRow2) -> dict:
     }
 
 
-def _valid_ipv4(value: str) -> bool:
+def _parse_discovery_ipv4(value: str) -> ipaddress.IPv4Address | None:
     try:
-        address = ipaddress.ip_address(value)
-        return address.version == 4 and not (
-            address.is_unspecified
-            or address.is_loopback
-            or address.is_multicast
-            or address == ipaddress.IPv4Address("255.255.255.255")
-        )
-    except ValueError:
-        return False
+        address = ipaddress.IPv4Address(value)
+    except ipaddress.AddressValueError:
+        return None
+    if address.is_unspecified or address.is_loopback or address.is_multicast:
+        return None
+    return address if address != _LIMITED_BROADCAST else None

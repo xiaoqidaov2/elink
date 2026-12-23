@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, mock_open, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from tests._raises import raises
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QCoreApplication
@@ -25,6 +26,15 @@ from backend.platform import Platform, PlatformInfo
 from frontend.desktop.discovery import DISCOVERY_PORTS, PEER_TTL_S, PROTOCOL, DiscoveryService
 from frontend.desktop.network_candidates import candidate_addresses, network_candidates
 from frontend.desktop.network_interfaces import network_interfaces
+from collections.abc import Callable
+from contextlib import closing
+from typing import TypedDict, Unpack
+from PySide6.QtCore import QByteArray, QCoreApplication
+from PySide6.QtNetwork import QAbstractSocket, QHostAddress, QNetworkInterface, QNetworkProxy, QNetworkProxyFactory, QUdpSocket
+from frontend.desktop.discovery import DISCOVERY_PORTS, PEER_TTL_S, DiscoveredPeer, DiscoveryService
+from frontend.desktop.network_candidates import CandidateAddress, HostRoute, Neighbor, candidate_addresses, network_candidates
+from frontend.desktop.network_interfaces import NetworkInterface, network_interfaces
+from frontend.desktop.wire import DISCOVERY_PROTOCOL as PROTOCOL
 
 APP = QCoreApplication.instance() or QCoreApplication([])
 PEER = {
@@ -640,6 +650,84 @@ class DiscoveryTests(unittest.TestCase):
         )
         self.service._bindings.clear()
 
+    def bind_adapters(self, *adapters: NetworkInterface) -> list[MagicMock]:
+        sockets = [MagicMock(spec=QUdpSocket) for _ in adapters]
+        self.service.start_offline()
+        with (
+            patch("frontend.desktop.discovery.QUdpSocket", side_effect=sockets),
+            patch("frontend.desktop.discovery.network_interfaces", return_value=list(adapters)),
+            patch("frontend.desktop.discovery.network_candidates", return_value=[]),
+        ):
+            self.service.refresh()
+        for sock in sockets:
+            sock.writeDatagram.reset_mock()
+        return sockets
+
+    def _listener_ports(self) -> tuple[int, int]:
+        with closing(QUdpSocket()) as primary, closing(QUdpSocket()) as fallback:
+            for sock in (primary, fallback):
+                self.assertTrue(sock.bind(QHostAddress.SpecialAddress.AnyIPv4, 0))
+            return primary.localPort(), fallback.localPort()
+
+
+class _AdapterOptions(TypedDict, total=False):
+    index: int
+    name: str
+    up: bool
+    loopback: bool
+    can_broadcast: bool
+
+class _Discovery(DiscoveryService):
+    """Exercise the service with controlled datagrams, timers and loopback sockets."""
+
+    def receive(self, message: dict[str, object], ip: str, source: str = "") -> None:
+        self._remember(message, ip, source)
+        self._publish()
+
+    def expire_paths(self) -> None:
+        with (
+            patch("frontend.desktop.discovery.network_candidates", return_value=[]),
+            patch("frontend.desktop.discovery.network_interfaces", return_value=[]),
+        ):
+            self._timer.timeout.emit()
+
+    def announcement(self) -> dict[str, object]:
+        return self._payload("announce")
+
+    def start_offline(self) -> None:
+        self._running = True
+
+    def check_confirmation(self, *, expired: bool = False) -> None:
+        if expired:
+            with patch("frontend.desktop.discovery.monotonic", return_value=self._target_deadline):
+                self._retry.timeout.emit()
+        else:
+            self._retry.timeout.emit()
+
+    @property
+    def retrying(self) -> bool:
+        return self._retry.isActive()
+
+    @property
+    def listener_port(self) -> int:
+        return self._socket.localPort()
+
+    def use_ports(self, *ports: int) -> None:
+        self._ports = ports
+        self._last_targeted_queries.clear()
+
+    def query(self, candidates: list[CandidateAddress]) -> None:
+        self._candidates = candidates
+        self._send_query()
+
+    def bound_sockets(self) -> dict[str, QUdpSocket]:
+        return {ip: bound for ip, (bound, _) in self._bindings.items()}
+
+def _process_events_until(ready: Callable[[], bool], timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while not ready() and time.monotonic() < deadline:
+        APP.processEvents()
+        time.sleep(0.005)
 
 if __name__ == "__main__":
     unittest.main()

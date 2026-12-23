@@ -27,6 +27,18 @@ from frontend.desktop.ui.settings_page import SettingsPage
 from frontend.desktop.ui.stream_window import StreamWindow
 from frontend.desktop.wire import encode_session
 from scripts.benchmark_remote import isolated_identities
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, Mock, PropertyMock, patch
+from aiortc.rtcrtpreceiver import RemoteStreamTrack
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QKeyEvent
+from backend.config.schema import AppConfig
+from backend.control_channel.protocol import EventType, InputEvent
+from backend.media.device.display import primary_display, virtual_desktop_region
+from backend.media.video.capture.linux.pipewire import X11GrabCapture
+from frontend.desktop.diagnostics import HEIGHT, WIDTH
+from frontend.desktop.ui.preview import PreviewWidget
+from frontend.desktop.ui.window import MainWindow
 
 APP = QApplication.instance() or QApplication([])
 
@@ -459,6 +471,165 @@ class LinuxViewerTests(unittest.TestCase):
             asyncio.run(RtcSession._consume(session, SimpleNamespace(kind="audio", recv=recv)))
         self.assertEqual(len(samples), 3)
 
+    def test_share_approval_is_single_use_and_watch_cannot_escalate(self) -> None:
+        token = self.request_share()
+        conn = self.connection
+        conn.answer_share(object(), "control")
+        self.start.assert_not_called()
+        conn.answer_share(token, "view")
+        self.assertFalse(self.start.call_args.args[0].allow_inject)
+        assert json.loads(self.share_socket.write.call_args.args[0])["control"] is False
+        conn.answer_share(token, "control")
+        self.start.assert_called_once()
+        conn.phase = "active"
+        conn.receive(kind="mode", control=True, session="cccccccc")
+        self.assertFalse(conn.control_enabled)
+
+    def test_host_rejects_request_or_late_consent(self) -> None:
+        token = self.request_share()
+        self.connection.elapse(26)
+        with patch.object(self.connection, "_report"):
+            self.connection.answer_share(token, "control")
+        self.assertEqual(self.connection.phase, "stopping")
+        self.start.assert_not_called()
+
+    def test_share_prompt_defaults_to_deny_and_stop_button_disconnects(self) -> None:
+        window = _SharingWindow(auto_refresh=False)
+        self.addCleanup(window.deleteLater)
+        self.addCleanup(window.connection.close)
+        self.addCleanup(window.discovery.stop)
+        conn = window.connection
+        window.host_page.allow_inject.setChecked(True)
+        with patch.object(conn, "socket", Mock()), patch.object(conn, "answer_share") as answer:
+            conn.role, conn.phase = "host", "authorizing"
+            for selected, choice in [(None, "deny"), ("仅观看", "view"), ("允许控制", "control")]:
+                token = object()
+                prompt = window.request_approval(token, control=True)
+                default = prompt.defaultButton()
+                assert default is not None
+                self.assertEqual(default.text(), "拒绝")
+                if selected:
+                    next(b for b in prompt.buttons() if b.text() == selected).click()
+                else:
+                    prompt.close()
+                answer.assert_called_with(token, choice)
+                self.assertIsNone(window.pending_approval)
+            prompt = window.request_approval(object(), control=False)
+            self.assertNotIn("允许控制", [b.text() for b in prompt.buttons()])
+            conn.phase = "active"
+            conn.changed.emit()
+            self.assertIsNone(window.pending_approval)
+            self.assertEqual(answer.call_count, 3)
+            self.assertFalse(window.stop_sharing.isHidden())
+            with patch.object(conn, "disconnect_session") as disconnect:
+                window.stop_sharing.click()
+                disconnect.assert_called_once()
+            conn.phase, conn.role = "idle", ""
+
+    def test_legacy_watch_request_disconnect_and_reconnect(self) -> None:
+        def wait(predicate: Callable[[], bool]) -> None:
+            deadline = time.monotonic() + 2
+            while not predicate():
+                APP.processEvents()
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.002)
+
+        server = QTcpServer()
+        server.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
+        self.assertTrue(server.listen(QHostAddress.SpecialAddress.LocalHost, 0))
+        self.addCleanup(server.close)
+        peer = {"id": "aaaaaaaa", "ip": "127.0.0.1", "session_port": server.serverPort()}
+        conn = self.connection
+        self.enterContext(patch.object(self.service, "refresh_codecs"))
+        start = self.enterContext(patch.object(self.service, "start_viewer"))
+        running = self.enterContext(
+            patch.object(SessionService, "running", new_callable=PropertyMock),
+        )
+        running.return_value = False
+        for roles in ({}, {"roles": ["host"]}):
+            conn.connect_peer(
+                {**peer, **roles},
+                ViewerSettings(control_enabled=True),
+                control=False,
+            )
+            wait(server.hasPendingConnections)
+            sock = server.nextPendingConnection()
+            wait(sock.canReadLine)
+            request = json.loads(bytes(sock.readLine().data()))
+            assert request["control"] is False
+            self.assertEqual(request["kind"], "request")
+            self.assertEqual(conn.codec_preferences["decoder"], "h264")
+            route = {"id": peer["id"], "session": request["session"]}
+            running.return_value = True
+            sock.write(
+                encode_session("ready", **route, picture=request["picture"], transport="webrtc"),
+            )
+            wait(lambda: conn.phase == "receiving")
+            self.assertFalse(start.call_args.args[0].control_enabled)
+            conn.frame_presented(_synthetic_frame(0))
+            wait(sock.canReadLine)
+            self.assertEqual(json.loads(bytes(sock.readLine().data()))["kind"], "active")
+            conn.set_control(enabled=True)
+            self.assertFalse(conn.control_enabled)
+            sock.write(encode_session("bye", **route))
+            wait(lambda: conn.phase == "stopping")
+            running.return_value = False
+            wait(lambda: not conn.busy)
+            sock.close()
+
+
+class _ViewerService(SessionService):
+    def accept_remote_motion(self) -> bool:
+        return self._inject_remote_input(InputEvent(EventType.MOUSE_MOVE))
+
+class _Discovery(DiscoveryService):
+    def announcement(self) -> dict[str, object]:
+        return self._payload("announce")
+
+    def receive_announcement(self, message: dict[str, object], ip: str) -> None:
+        self._running = True
+        self._remember(message, ip)
+
+class _Connection(DesktopConnection):
+    def receive(self, **message: object) -> None:
+        self._message(message)
+
+    def begin_receiving(self, viewer: ViewerSettings) -> None:
+        self.role, self.phase = "viewer", "receiving"
+        self._viewer = viewer
+        self._picture = saved_picture(viewer)
+
+    def elapse(self, seconds: float) -> None:
+        self._started -= seconds
+
+    def disconnect_and_poll(self) -> None:
+        self.disconnect_session()
+        self._timer.timeout.emit()
+
+class _SharingWindow(MainWindow):
+    def request_approval(self, token: object, *, control: bool) -> QMessageBox:
+        self.connection.approval_requested.emit(token, control)
+        prompt = self.pending_approval
+        assert prompt is not None
+        return prompt
+
+    @property
+    def pending_approval(self) -> QMessageBox | None:
+        return self._share_prompt
+
+class _LinuxPreview(PreviewWidget):
+    @property
+    def has_raw_mouse(self) -> bool:
+        return self._raw_mouse is not None
+
+def _record_approvals(connection: DesktopConnection) -> list[tuple[object, bool]]:
+    approvals: list[tuple[object, bool]] = []
+
+    def record(*approval: *tuple[object, bool]) -> None:
+        approvals.append(approval)
+
+    connection.approval_requested.connect(record)
+    return approvals
 
 if __name__ == "__main__":
     unittest.main()

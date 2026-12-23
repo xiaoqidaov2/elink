@@ -1,0 +1,23 @@
+{
+  "include": ["backend", "frontend", "scripts", "tests", "main.py"],
+  "exclude": ["out", "dist", ".venv", "frontend/android"],
+  "typeCheckingMode": "strict",
+  "pythonVersion": "3.11",
+  "venvPath": ".",
+  "venv": ".venv",
+  "executionEnvironments": [
+    {
+      "root": ".",
+      "extraPaths": ["."]
+    }
+  ],
+  "reportMissingImports": "error",
+  "reportMissingTypeStubs": "error",
+  "reportUnknownMemberType": "error",
+  "reportUnknownVariableType": "error",
+  "reportUnknownParameterType": "error",
+  "reportMissingParameterType": "error",
+  "reportMissingTypeArgument": "error",
+  "reportOptionalMemberAccess": "error",
+  "reportPossiblyUnboundVariable": "error"
+}

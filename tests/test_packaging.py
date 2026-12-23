@@ -14,10 +14,26 @@ from packaging.requirements import Requirement
 from packaging.version import Version
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tests._raises import raises
 
 from backend.media.video.codec.probe import resolve_ffmpeg_path
-from scripts.build import _copy_ffmpeg, _ffmpeg_source, build
+from scripts.build import copy_ffmpeg, ffmpeg_source, build
 from scripts.package_windows import run_self_test
+import io
+import tarfile
+import tomllib
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError, version
+from itertools import pairwise
+from typing import TYPE_CHECKING
+from unittest.mock import MagicMock, patch
+from packaging.requirements import InvalidRequirement, Requirement
+from backend.platform import Platform, PlatformInfo
+from frontend.desktop import __version__
+from frontend.desktop.paths import resource_dir
+from scripts import package_linux
+from scripts.build import build, copy_ffmpeg, ffmpeg_source
 
 
 class PackagingTests(unittest.TestCase):
@@ -125,9 +141,12 @@ class PackagingTests(unittest.TestCase):
     def report(self, **changes):
         report = {
             "ok": True,
+            "version": __version__,
             "frozen": True,
             "ffmpeg": {"path": str(self.ffmpeg), "has_libx264": True},
-            "media": {"decoded_frames": 12},
+            "registry": {"module_import": "ok"},
+            "ui": {"pages": 4, "grab_saved": True},
+            "media": {"decoded_frames": 12, "lossless": True},
         }
         report.update(changes)
         (self.root / "self-test.json").write_text(json.dumps(report), encoding="utf-8")
@@ -183,7 +202,7 @@ class PackagingTests(unittest.TestCase):
     def test_launcher_rejected(self):
         with patch.dict(os.environ, {"ELINK_FFMPEG_DIR": str(self.ffmpeg.parent)}):
             with self.assertRaisesRegex(RuntimeError, "launcher"):
-                _ffmpeg_source()
+                ffmpeg_source()
 
     def test_bundle_includes_dlls_and_notices(self):
         source = self.root / "distribution" / "bin"
@@ -193,22 +212,22 @@ class PackagingTests(unittest.TestCase):
         (source.parent / "LICENSE").write_text("License", encoding="ascii")
         (source.parent / "README.txt").write_text("Build information", encoding="ascii")
         output = self.root / "output"
-        _copy_ffmpeg(source, output)
+        copy_ffmpeg(source, output)
         for name in ("ffmpeg.exe", "avcodec.dll", "LICENSE", "README.txt"):
             self.assertTrue((output / "ffmpeg" / name).is_file())
 
     def test_bundle_requires_license(self):
         with self.assertRaisesRegex(RuntimeError, "license"):
-            _copy_ffmpeg(self.ffmpeg.parent, self.root / "output")
+            copy_ffmpeg(self.ffmpeg.parent, self.root / "output")
 
     @patch("scripts.build.build_d3d11", return_value=Path("elink_d3d11.dll"))
     def test_build_collects_pyav_native_dependencies(self, native):
         with (
-            patch("scripts.build._ffmpeg_source", return_value=self.ffmpeg.parent),
+            patch("scripts.build.ffmpeg_source", return_value=self.ffmpeg.parent),
             patch("scripts.build.subprocess.run") as run,
             patch("scripts.build.shutil.copy2"),
             patch("scripts.build._copy_extras"),
-            patch("scripts.build._copy_ffmpeg"),
+            patch("scripts.build.copy_ffmpeg"),
             patch("scripts.build._write_build_info"),
         ):
             build(self.root / "dist")
@@ -239,6 +258,80 @@ class PackagingTests(unittest.TestCase):
                         package_linux.package(self.root)
             build_app.assert_not_called()
 
+    def _cryptography_constraints(self) -> list["SpecifierSet"]:
+        project = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        try:
+            data = tomllib.loads(project.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            self.fail(f"无法读取 pyproject.toml 中的依赖约束: {exc}")
+
+        constraints: list[SpecifierSet] = []
+        for raw_requirement in data["project"].get("dependencies", []):
+            try:
+                requirement = Requirement(raw_requirement)
+            except InvalidRequirement as exc:
+                self.fail(f"无法解析项目依赖约束 {raw_requirement!r}: {exc}")
+            if requirement.name.lower().replace("_", "-") != "cryptography":
+                continue
+            if requirement.marker is None or requirement.marker.evaluate():
+                constraints.append(requirement.specifier)
+        return constraints
+
+    def test_success_report_cannot_hide_missing_screenshot_or_incomplete_media(self) -> None:
+        for section, fields, reason in (
+            ("registry", {"module_import": "broken"}, "后端"),
+            ("ui", {"pages": 4, "grab_saved": False}, "截图"),
+            ("ui", {"pages": 3, "grab_saved": True}, "页面"),
+            ("media", {"decoded_frames": 12, "lossless": False}, "时间戳"),
+            ("media", {"decoded_frames": 11, "lossless": True}, "12 帧"),
+            ("media", {"decoded_frames": 13, "lossless": True}, "12 帧"),
+            ("media", {"decoded_frames": 12.0, "lossless": True}, "12 帧"),
+        ):
+            with (
+                self.subTest(section=section, fields=fields),
+                patch("scripts.package_windows.subprocess.run", self.process(**{section: fields})),
+                raises(RuntimeError, match=reason),
+            ):
+                run_self_test(self.exe)
+
+    def test_linux_archive_rejects_path_traversal(self) -> None:
+        archive_path = self.root / "malicious.tar"
+        with tarfile.open(archive_path, "w") as archive:
+            escape = tarfile.TarInfo("../escape.txt")
+            escape_data = b"must not be extracted"
+            escape.size = len(escape_data)
+            archive.addfile(escape, fileobj=io.BytesIO(escape_data))
+        destination = self.root / "portable"
+        with (
+            tarfile.open(archive_path) as archive,
+            raises(tarfile.OutsideDestinationError),
+        ):
+            package_linux.extract_tar_safely(archive, destination)
+        self.assertFalse((self.root / "escape.txt").exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX symbolic links")
+    def test_linux_archive_keeps_internal_links(self) -> None:
+        source = self.root / "Elink"
+        source.mkdir()
+        (source / "module.so").write_bytes(b"shared library")
+        (source / "alias.so").symlink_to("module.so")
+        archive_path = self.root / "portable.tar"
+        with tarfile.open(archive_path, "w") as archive:
+            archive.add(source, arcname="Elink")
+        destination = self.root / "portable"
+        with tarfile.open(archive_path) as archive:
+            package_linux.extract_tar_safely(archive, destination)
+        alias = destination / "Elink" / "alias.so"
+        self.assertTrue(alias.is_symlink())
+        self.assertEqual(alias.read_bytes(), b"shared library")
+
+
+@dataclass(slots=True)
+class _ProcessResult:
+    args: list[str]
+    returncode: int
+    stdout: str = ""
+    stderr: str = ""
 
 if __name__ == "__main__":
     unittest.main()

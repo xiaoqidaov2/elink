@@ -14,7 +14,18 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tests._raises import raises
 from frontend.desktop import updates
+from contextlib import contextmanager
+from http import HTTPStatus
+from http.client import HTTPMessage
+from typing import TYPE_CHECKING, NotRequired, TypedDict
+from urllib.error import HTTPError
+from urllib.request import HTTPSHandler
+from backend.security.github_http import open_github
+from frontend.desktop import __version__, updates
+from frontend.desktop.paths import resource_dir
+from frontend.desktop.ui import window
 
 
 class UpdateTests(unittest.TestCase):
@@ -316,6 +327,181 @@ class Stub {
                                 ["taskkill", "/PID", str(pid), "/F"], capture_output=True
                             )
 
+    @staticmethod
+    def _installer(entry: Entry, size: int) -> str:
+        tag = entry["tag_name"]
+        name = f"Elink-{tag.removeprefix('v')}-windows-x64-setup.exe"
+        entry["assets"].append(
+            {
+                "name": name,
+                "size": size,
+                "browser_download_url": f"{updates.RELEASES_URL}/download/{tag}/{name}",
+            },
+        )
+        return name
+
+    def test_release_redirects_stay_within_https_release_hosts(self) -> None:
+        urls = (
+            ("https://release-assets.githubusercontent.com/object.zip", True),
+            ("https://example.com/object.zip", False),
+            ("http://github.com/object.zip", False),
+            ("https://github.com:invalid/object.zip", False),
+            ("https://github.com:444/object.zip", False),
+            ("https://user@github.com/object.zip", False),
+        )
+        for url, allowed in urls:
+            with self.subTest(url=url):
+                redirect = _redirect(url)
+                response = Mock(code=HTTPStatus.OK, msg="OK")
+                with patch.object(
+                    HTTPSHandler,
+                    "https_open",
+                    side_effect=(redirect, response),
+                ) as send:
+                    if allowed:
+                        self.assertIs(updates.response_for(updates.RELEASES_URL), response)
+                        self.assertEqual(send.call_args.args[0].full_url, url)
+                    else:
+                        with raises(ValueError, match="重定向来源"):
+                            updates.response_for(updates.RELEASES_URL)
+                        self.assertEqual(send.call_count, 1)
+                    redirect.close.assert_called_once()
+
+    def test_multiple_redirects_preserve_download_timeout(self) -> None:
+        urls = [
+            updates.RELEASES_URL,
+            "https://github.com/next",
+            "https://objects.githubusercontent.com/asset",
+        ]
+        hops = [_redirect(url) for url in urls[1:]]
+        response = Mock(code=HTTPStatus.OK, msg="OK")
+        with patch.object(HTTPSHandler, "https_open", side_effect=(*hops, response)) as send:
+            self.assertIs(open_github(urls[0], timeout=7.5), response)
+        self.assertEqual([call.args[0].full_url for call in send.call_args_list], urls)
+        self.assertEqual([call.args[0].timeout for call in send.call_args_list], [7.5] * 3)
+        for hop in hops:
+            hop.close.assert_called_once()
+
+    def test_http_error_closes_response_before_propagating(self) -> None:
+        body = io.BytesIO(b"missing")
+        error = HTTPError(
+            updates.RELEASES_URL,
+            HTTPStatus.NOT_FOUND,
+            "Missing",
+            HTTPMessage(),
+            body,
+        )
+        with (
+            patch.object(HTTPSHandler, "https_open", side_effect=error),
+            raises(HTTPError) as caught,
+        ):
+            open_github(updates.RELEASES_URL)
+        self.assertIs(caught.value, error)
+        self.assertTrue(body.closed)
+
+    def test_duplicate_assets_and_noninteger_size_are_rejected(self) -> None:
+        entry = self.release()
+        entry["assets"].append(entry["assets"][0])
+        with raises(ValueError, match="唯一"):
+            updates.select_release([entry])
+        entry["assets"].pop()
+        entry["assets"][0]["size"] = True
+        with raises(ValueError, match="大小"):
+            updates.select_release([entry])
+
+    def test_portable_version_mismatch_removes_extracted_payload(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        target = root / "Elink"
+        target.mkdir()
+        (target / "Elink.exe").write_bytes(b"original")
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("Elink/Elink.exe", "new")
+            bundle.writestr("Elink/_internal/library", "test")
+            bundle.writestr("Elink/build-info.json", json.dumps({"elink": "8.0.0"}))
+        release = updates.select_release([self.release()])
+        assert release is not None
+        release["size"] = archive.tell()
+        checksum = f"{hashlib.sha256(archive.getvalue()).hexdigest()}  {release['name']}"
+        archive.seek(0)
+        with (
+            patch.object(updates, "data_dir", return_value=root / "data"),
+            patch.object(updates, "read_small", return_value=checksum.encode()),
+            patch.object(updates, "response_for", return_value=archive),
+            raises(ValueError, match="版本校验失败"),
+        ):
+            updates.prepare_update(release, target, threading.Event(), Mock())
+        self.assertTrue(archive.closed)
+        self.assertEqual((target / "Elink.exe").read_bytes(), b"original")
+        self.assertFalse(any(root.glob(".Elink-update-*")))
+        self.assertFalse(any((root / "data/updates").iterdir()))
+
+
+class Asset(TypedDict):
+    name: str
+    size: int
+    browser_download_url: NotRequired[str]
+
+class Entry(TypedDict):
+    tag_name: str
+    assets: list[Asset]
+    prerelease: bool
+
+def _redirect(url: str) -> Mock:
+    headers = HTTPMessage()
+    headers["Location"] = url
+    response = Mock(code=HTTPStatus.FOUND, msg="Found")
+    response.info.return_value = headers
+    return response
+
+def _compile_stub(root: Path, code: str) -> Path:
+    compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    if not compiler.is_file():
+        reason = "Windows C# compiler unavailable"
+        raise unittest.SkipTest(reason)
+    source = root / "stub.cs"
+    source.write_text(code, encoding="ascii")
+    executable = root / "stub.exe"
+    subprocess.run(
+        [str(compiler), "/nologo", "/target:winexe", f"/out:{executable}", str(source)],
+        check=True,
+        capture_output=True,
+    )
+    return executable
+
+@contextmanager
+def _update_parent() -> Generator[None, None, None]:
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE,
+    ) as parent:
+        with patch.object(os, "getpid", return_value=parent.pid):
+            yield
+        assert parent.stdin is not None
+        parent.stdin.close()
+        parent.wait(timeout=5)
+
+def _wait_helper(helper: subprocess.Popen[bytes], timeout: int) -> int:
+    try:
+        return helper.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        helper.kill()
+        helper.wait()
+        raise
+
+def _stop_stubs(case: Path) -> None:
+    taskkill = Path(os.environ["SYSTEMROOT"]) / "System32/taskkill.exe"
+    for path in case.rglob("pid.txt"):
+        pid = int(path.read_text(encoding="ascii"))
+        subprocess.run([str(taskkill), "/PID", str(pid), "/F"], capture_output=True, check=False)
+
+class _UpdateWindow(window.MainWindow):
+    def offer(self, release: updates.Release) -> None:
+        super()._update_finished(release, "")
+
+    def check_while_busy(self) -> None:
+        self._update_worker = threading.current_thread()
+        super()._check_updates()
 
 if __name__ == "__main__":
     unittest.main()

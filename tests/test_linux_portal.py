@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, PropertyMock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tests._raises import raises
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtNetwork import QHostAddress
 from PySide6.QtWidgets import QApplication
@@ -21,6 +22,13 @@ from backend.platform import Platform, PlatformInfo
 from frontend.desktop.connection import DesktopConnection, saved_picture
 from frontend.desktop.service import HostSettings, SessionService, ViewerSettings
 from scripts.benchmark_remote import isolated_identities
+import select
+import socket
+from typing import TYPE_CHECKING
+from unittest.mock import MagicMock, Mock, PropertyMock, call, patch
+from backend.input_injection.linux.portal_input import PortalInjector
+from backend.input_injection.linux.xtest_inject import InjectionError
+from backend.media.video.capture.linux import portal, portal_worker
 
 APP = QApplication.instance() or QApplication([])
 
@@ -161,6 +169,41 @@ class PortalTests(unittest.TestCase):
             grant.close()
             self.assertIsNone(grant.size)
 
+    def test_worker_releases_stream_and_watches_before_first_frame(self) -> None:
+        api = Mock()
+        api.glib.IO_IN, api.glib.IO_HUP, api.glib.IO_ERR = 1, 2, 4
+        api.glib.io_add_watch.return_value = 1
+        api.glib.timeout_add.return_value = 2
+        io_watch, timer = Mock(), Mock()
+        context = api.glib.MainContext.default.return_value
+        context.find_source_by_id.side_effect = {1: io_watch, 2: timer}.__getitem__
+        session = Mock()
+        session.get_streams.return_value.unpack.return_value = [(42, {"size": (64, 48)})]
+        session.open_pipewire_remote.return_value = 11
+        portal_api = api.xdp.Portal.new.return_value
+        portal_api.create_screencast_session_finish.return_value = session
+        channel = Mock(spec=socket.socket)
+        with (
+            patch.object(portal_worker, "_bindings", return_value=api),
+            patch.object(portal_worker, "os") as worker_os,
+        ):
+            worker = portal_worker.Worker(channel, 10, control=False)
+
+            def start_stream() -> None:
+                worker.created(portal_api, object())
+                worker.started(session, object())
+
+            api.glib.MainLoop.return_value.run.side_effect = start_stream
+            worker.run()
+        timer.destroy.assert_called_once()
+        io_watch.destroy.assert_called_once()
+        pipeline = api.gst.parse_launch.return_value
+        pipeline.get_bus.return_value.remove_signal_watch.assert_called_once()
+        pipeline.set_state.assert_called_with(api.gst.State.NULL)
+        worker_os.close.assert_called_once_with(11)
+        session.close.assert_called_once()
+        self.assertEqual(channel.send.call_args_list, [call(b"media")])
+
 
 class PortalConnectionTests(unittest.TestCase):
     def setUp(self):
@@ -294,6 +337,37 @@ class PortalConnectionTests(unittest.TestCase):
         wait(lambda: not host.busy and not viewer.busy)
         self.grant.close.assert_called_once()
 
+    def _record_request(self, *approval: *tuple[object, bool]) -> None:
+        self.approvals.append(approval)
+
+    def _assert_grant_requested(self, *, control: bool) -> None:
+        self.factory.assert_called_once_with(control=control)
+
+
+class _Grant:
+    def __init__(self, size: tuple[int, int] | None, *, control: bool) -> None:
+        self.size = size
+        self.control = control
+        self.send_input = Mock()
+        self.poll = Mock(return_value=True)
+        self.frame = Mock()
+        self.close = Mock()
+
+class _Connection(DesktopConnection):
+    """Drive the real signaling handlers with deterministic packets and elapsed time."""
+
+    def receive(self, **message: object) -> None:
+        self._message(message)
+
+    def tick(self) -> None:
+        self._tick()
+
+    def elapse(self, seconds: float) -> None:
+        self._started -= seconds
+
+    @property
+    def control_requested(self) -> bool:
+        return self._control
 
 if __name__ == "__main__":
     unittest.main()

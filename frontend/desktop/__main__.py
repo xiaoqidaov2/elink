@@ -1,4 +1,5 @@
-"""``python -m frontend.desktop`` 入口。"""
+# Copyright (c) 2026 Elink contributors
+"""``python -m frontend.desktop`` 入口."""
 
 from __future__ import annotations
 

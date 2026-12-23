@@ -34,6 +34,7 @@ from backend.config.schema import WINDOWS_CAPTURE_BACKENDS, AppConfig
 from backend.control_channel.base import ChannelState
 from backend.control_channel.protocol import ControlCommand, EventType, InputEvent
 from backend.control_channel.tcp import TcpControlChannel
+from backend.errors.base import ElinkError
 from backend.input_capture.mouse import mouse_mode
 from backend.input_injection.session import InputSession
 from backend.logging.logger import get_logger
@@ -1218,7 +1219,7 @@ class SessionService(QObject):
                 or message.args["epoch"] != self._input_epoch
             ):
                 return
-            if not allowed or not self._viewer_live or not self._viewer_live.control_enabled:
+            if not allowed or not self._viewer_can_control():
                 self.set_input_focus(False)
                 return
             now = time.monotonic()
@@ -1278,21 +1279,52 @@ class SessionService(QObject):
                 if self._recovery_attempts > 1:
                     args["retry"] = True
                 channel.send_command(ControlCommand("input_focus", args))
-            except Exception as exc:
-                self.set_input_focus(False)
-                self._input_failure(exc)
-                self.input_available.emit(False)
+            except (ElinkError, OSError, RuntimeError) as exc:
+                self._input_send_failed(exc)
+
+    def _active_viewer_channel(self, channel) -> bool:
+        return (
+            channel is not None
+            and channel is self._control
+            and channel.state == ChannelState.OPEN
+            and self._mode == "viewer"
+        )
+
+    def _input_available(self) -> bool:
+        return (
+            self._active_viewer_channel(self._control)
+            and not getattr(self, "stop_expected", False)
+            and not self._stop.is_set()
+        )
+
+    def _viewer_can_control(self) -> bool:
+        viewer = self._viewer_live
+        return viewer is not None and viewer.control_enabled and self._input_available()
+
+    def _input_send_failed(self, exc: Exception) -> None:
+        # Release this epoch, not the channel. The UI can recapture after a transient failure.
+        self.set_input_focus(False)
+        self._input_failure(exc)
+        self.input_available.emit(self._input_available())
+
+    def input_released(self, channel) -> bool:
+        with self._input_lock:
+            return channel is self._control and not self._input_captured
+
+    def input_snapshot(self) -> dict[str, int | bool]:
+        with self._input_lock:
+            return {
+                "epoch": self._input_epoch,
+                "generated": self._received_moves,
+                "merged": self._merged_moves,
+                "sent": self._moves_sent,
+                "recovering": self._recovering,
+            }
 
     def set_input_focus(self, active: bool) -> bool:
         with self._input_lock:
             channel = self._control
-            if active and (
-                self._mode != "viewer"
-                or self._viewer_live is None
-                or not self._viewer_live.control_enabled
-                or channel is None
-                or channel.state != ChannelState.OPEN
-            ):
+            if active and not self._viewer_can_control():
                 return False
             if active == self._input_captured:
                 return True
@@ -1306,11 +1338,7 @@ class SessionService(QObject):
             if active:
                 logger.info("主控接管 epoch=%d", self._input_epoch)
             try:
-                if (
-                    channel is not None
-                    and channel.state == ChannelState.OPEN
-                    and self._mode == "viewer"
-                ):
+                if self._active_viewer_channel(channel):
                     channel.send_command(
                         ControlCommand(
                             "input_focus",
@@ -1320,7 +1348,7 @@ class SessionService(QObject):
                             },
                         )
                     )
-            except Exception as exc:
+            except (ElinkError, OSError, RuntimeError) as exc:
                 self._input_captured = False
                 self._input_failure(exc)
                 return False
@@ -1329,6 +1357,10 @@ class SessionService(QObject):
     def send_input(self, event: InputEvent) -> bool:
         with self._input_lock:
             if not self._input_captured or self._control is None:
+                return False
+            if not self._viewer_can_control():
+                self.set_input_focus(False)
+                self.input_available.emit(self._input_available())
                 return False
             if event.event_type == EventType.MOUSE_MOVE:
                 self._received_moves += 1
@@ -1365,13 +1397,11 @@ class SessionService(QObject):
                 send(event)
                 self._moves_sent += event.event_type == EventType.MOUSE_MOVE
                 return True
-            except Exception as exc:
+            except (ElinkError, OSError, RuntimeError, TypeError, ValueError) as exc:
                 logger.warning(
                     "输入发送失败 epoch=%d 已发移动=%d", self._input_epoch, self._moves_sent
                 )
-                self._input_captured = False
-                self._input_failure(exc)
-                self.input_available.emit(False)
+                self._input_send_failed(exc)
                 return False
 
     def _input_failure(self, exc: Exception) -> None:
@@ -1416,7 +1446,10 @@ class SessionService(QObject):
     def _inject_remote_input(self, event: InputEvent) -> bool:
         if not self._ensure_remote_injector():
             return False
-        success = self._injector.inject(event)
+        injector = self._injector
+        if injector is None:
+            return False
+        success = injector.inject(event)
         if success:
             self._stats.injected_events += 1
         return success

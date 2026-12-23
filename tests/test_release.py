@@ -11,7 +11,10 @@ from unittest.mock import call, patch
 from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tests._raises import raises
 from scripts import release
+from http import HTTPStatus
+from typing import TypedDict
 
 
 class ReleaseTests(unittest.TestCase):
@@ -30,7 +33,9 @@ class ReleaseTests(unittest.TestCase):
             exit_code=0,
             backend_import="ok",
             ui_pages=4,
+            grab_saved=True,
             decoded_frames=12,
+            lossless=True,
             ffmpeg="test",
             qt_platform="xcb",
             roles=["viewer", "controller"],
@@ -370,6 +375,102 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Failed workflow"):
                 release.workflow("abc", "main", wait=True)
 
+    def test_new_build_requires_screenshot_and_transport_evidence(self) -> None:
+        path = self.root / "elink-windows-x64/verification.json"
+        report: dict[str, object] = json.loads(path.read_text(encoding="utf-8"))
+        for field in ("grab_saved", "lossless"):
+            for value in (False, None):
+                with self.subTest(field=field, value=value):
+                    test: dict[str, object] = {**_self_test()}
+                    if value is None:
+                        del test[field]
+                    else:
+                        test[field] = value
+                    release.write_json(path, {**report, "self_test": test})
+                    with raises(ValueError, match="windows: failed self_test"):
+                        self.assemble()
+                    self.assertFalse(self.output.exists())
+
+    def test_reject_incomplete_or_noninteger_frame_count(self) -> None:
+        path = self.root / "elink-linux-x64/verification.json"
+        report: dict[str, object] = json.loads(path.read_text(encoding="utf-8"))
+        for count in (True, 12.0, 11, 13):
+            with self.subTest(count=count):
+                report["deb_test"] = {**_self_test(), "decoded_frames": count}
+                release.write_json(path, report)
+                with raises(ValueError, match="linux: failed deb_test"):
+                    self.assemble()
+                self.assertFalse(self.output.exists())
+
+    def test_failed_summary_write_preserves_existing_file(self) -> None:
+        path = self.root / "package-summary.json"
+        release.write_json(path, {"version": "1.2.3"})
+        before = path.read_bytes()
+        with raises(TypeError, match="not JSON serializable"):
+            release.write_json(path, {"version": "1.2.4", "invalid": object()})
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(any(self.root.glob("*.tmp")))
+
+
+class DownloadReply(io.BytesIO):
+    def __init__(self, status: int, body: bytes) -> None:
+        super().__init__(body)
+        self.status = status
+        self.headers = {"Content-Range": "bytes 3-5/6"}
+
+class _SelfTest(TypedDict):
+    ok: bool
+    frozen: bool
+    exit_code: int
+    backend_import: str
+    ui_pages: int
+    grab_saved: bool
+    decoded_frames: int
+    lossless: bool
+    ffmpeg: str
+    qt_platform: str
+    roles: list[str]
+    system_ffmpeg_excluded: bool
+
+def _self_test() -> _SelfTest:
+    return {
+        "ok": True,
+        "frozen": True,
+        "exit_code": 0,
+        "backend_import": "ok",
+        "ui_pages": 4,
+        "grab_saved": True,
+        "decoded_frames": 12,
+        "lossless": True,
+        "ffmpeg": "test",
+        "qt_platform": "xcb",
+        "roles": ["viewer", "controller"],
+        "system_ffmpeg_excluded": True,
+    }
+
+def _write_platform(directory: Path, system: str) -> None:
+    directory.mkdir()
+    report: dict[str, object] = {
+        "platform": f"{system}-x64",
+        "version": "1.2.3",
+        "commit": "abc",
+        "run_id": "42",
+        "run_attempt": "1",
+        "self_test": _self_test(),
+    }
+    if system == "linux":
+        report["deb_test"] = _self_test()
+    else:
+        report["bundled_ffmpeg"] = {"sha256": "abc"}
+    lines: list[str] = []
+    for key, suffix in release.PLATFORMS[system].items():
+        path = directory / f"Elink-1.2.3-{suffix}"
+        path.write_bytes(key.encode())
+        sha = release.digest(path)
+        report[key] = {"name": path.name, "size": path.stat().st_size, "sha256": sha}
+        lines.append(f"{sha}  {path.name}")
+    (directory / "SHA256SUMS.txt").write_text("\n".join(lines), encoding="ascii")
+    release.write_json(directory / "verification.json", report)
 
 if __name__ == "__main__":
     unittest.main()

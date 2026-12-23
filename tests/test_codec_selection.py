@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tests._raises import raises
 
 from backend.config.schema import VideoEncodeConfig
 from backend.errors.codec import CodecNotFoundError
@@ -22,7 +23,7 @@ from backend.media.video.codec.framing import VideoFramer
 from backend.media.video.codec.probe import (
     PROBE_SAMPLES,
     RecoveryPoint,
-    _sample_packets,
+    sample_packets,
     available_implementations,
     checked_capabilities,
     codec_options,
@@ -33,6 +34,26 @@ from backend.media.video.codec.probe import (
 )
 from backend.pipeline.receive_pipeline import ReceivePipeline
 from backend.registry.codec_registry import CodecRegistry, build_default_registry
+import shutil
+from ctypes import c_void_p
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, ClassVar, Literal
+from unittest.mock import Mock, patch
+import av
+from backend.bootstrap import build_receive_resources
+from backend.config.schema import AppConfig, VideoEncodeConfig
+from backend.media.frame import Frame, FrameDomain
+from backend.media.packet import Packet, split_annexb
+from backend.media.video.codec import d3d11_encoder as bridge
+from backend.media.video.codec import probe
+from backend.media.video.codec.base import BaseDecoder, FfmpegAmfEncoder, FfmpegEncoderBase, SwitchableDecoder
+from backend.media.video.codec.decoding.av1.av1 import Av1Decoder
+from backend.media.video.codec.decoding.h265.hevc import HevcDecoder
+from backend.media.video.codec.encoding.h264.libx264 import Libx264Encoder
+from backend.media.video.codec.framing import VideoFramer, sized_av1_obus
+from backend.media.video.codec.inprocess import InprocessDecoder, InprocessEncoder
+from backend.media.video.codec.probe import PROBE_SAMPLES, CodecCapabilities, CodecCapability, EncoderProbe, ProbeResult, amf_encoder_route, available_implementations, checked_capabilities, codec_label, codec_options, compatible_choices, probe_video_codecs, public_capabilities, sample_packets, verify_backend
+from backend.media.video.codec.recovery import RecoveryPoint
 
 
 class TextureEncoderTests(unittest.TestCase):
@@ -119,7 +140,7 @@ class SelectionTests(unittest.TestCase):
         )
 
     def test_amf_probe_publishes_only_the_route_that_encodes(self):
-        from backend.media.video.codec.probe import ProbeResult, _probe_amf
+        from backend.media.video.codec.probe import EncoderProbe, ProbeResult, _VideoProbe
 
         config = VideoEncodeConfig(encoder="h264_amf", on_demand_keyframes=True)
         stream = StreamInfo(codec=CodecId.H264, width=320, height=240, framerate=30)
@@ -127,18 +148,18 @@ class SelectionTests(unittest.TestCase):
         adapters = ((1, "AMD A", 0, 10), (2, "AMD B", 0, 20))
         ffmpeg = ProbeResult(encoders={"h264_amf"})
         tested = []
+        probe = _VideoProbe("ffmpeg", ffmpeg, adapters, "", None, EncoderProbe())
 
-        def verify(route, **kwargs):
-            tested.append(route)
-            self.assertTrue(kwargs["on_demand_keyframes"])
-            return None if route == (2, "ffmpeg") else "encoder initialization failed"
+        def verify(adapter, **kwargs):
+            tested.append(adapter)
+            return None if adapter == (2, "ffmpeg") else "encoder initialization failed"
 
         with (
             patch("av.codecs_available", {"h264_amf"}),
             patch("backend.media.video.codec.probe.verify_backend", side_effect=verify),
         ):
             self.assertEqual(
-                _probe_amf(entry, stream, config, adapters, ffmpeg, None), ((2, "ffmpeg"), "")
+                probe._probe_amf(entry, stream, config), ((2, "ffmpeg"), "")
             )
         self.assertEqual(tested, [(1, "pyav"), (1, "ffmpeg"), (2, "pyav"), (2, "ffmpeg")])
         with (
@@ -256,7 +277,7 @@ class SelectionTests(unittest.TestCase):
             decoder.open()
             try:
                 context = decoder._context
-                packet = _sample_packets(codec)[0]
+                packet = sample_packets(codec)[0]
                 (original,) = decoder.decode(packet)
                 pixels = bytes(original.data)
                 decoder.reset(packet)
@@ -272,7 +293,7 @@ class SelectionTests(unittest.TestCase):
         from backend.media.video.codec.framing import sized_av1_obus
 
         for codec in PROBE_SAMPLES:
-            first, delta, _ = _sample_packets(codec)
+            first, delta, _ = sample_packets(codec)
             recovery = RecoveryPoint()
             self.assertIsNone(self._recover_without_parameters(codec, first))
             recovery.observe(first)
@@ -464,18 +485,83 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(build.call_count, 3)
             probe._video_cache.clear()
 
+    def _isolate_probe(
+        self,
+        ffmpeg: ProbeResult,
+        *,
+        adapters: tuple[tuple[int, str, int, int], ...] = (),
+    ) -> Mock:
+        self.enterContext(patch.dict("backend.media.video.codec.probe._video_cache", clear=True))
+        self.enterContext(patch.dict("backend.media.video.codec.probe._amf_routes", clear=True))
+        self.enterContext(patch.object(probe, "probe_ffmpeg", return_value=ffmpeg))
+        self.enterContext(patch.object(probe, "_enumerate_amd", return_value=(adapters, "")))
+        signature: Mock = self.enterContext(
+            patch.object(probe, "device_signature", return_value=()),
+        )
+        return signature
+
+    @staticmethod
+    def _without_parameters(codec: str, data: bytes) -> bytes:
+        if codec == "av1":
+            return b"".join(raw for kind, _, raw in sized_av1_obus(data) if kind != 1)
+        excluded = (32, 33, 34) if codec == "hevc" else (7, 8)
+        return b"".join(
+            b"\0\0\0\1" + nal
+            for nal in split_annexb(data)
+            if ((nal[0] >> 1) & 63 if codec == "hevc" else nal[0] & 31) not in excluded
+        )
+
+    def test_cancelled_refresh_preserves_last_complete_result(self) -> None:
+        signature = self._isolate_probe(ProbeResult())
+        cancel = threading.Event()
+        registry = CodecRegistry()
+        progress: list[CodecCapabilities] = []
+
+        def available() -> bool:
+            cancel.set()
+            return True
+
+        with patch("backend.registry.codec_registry.build_default_registry", return_value=registry):
+            complete = probe_video_codecs()
+            registry.register_encoder("h264", "libx264", Libx264Encoder, available=available)
+            partial = probe_video_codecs(refresh=True, cancel=cancel, progress=progress.append)
+            self.assertTrue(cancel.is_set())
+            self.assertEqual(partial, {"encoders": {}, "decoders": {}})
+            self.assertFalse(progress)
+            self.assertIs(probe_video_codecs(), complete)
+            signature.reset_mock()
+            cancelled = probe_video_codecs(cancel=cancel)
+            signature.assert_not_called()
+            self.assertIsNot(cancelled, complete)
+            self.assertEqual(cancelled, {"encoders": {}, "decoders": {}})
+
+    def test_refresh_replaces_only_the_requested_keyframe_mode(self) -> None:
+        self._isolate_probe(ProbeResult())
+        with patch(
+            "backend.registry.codec_registry.build_default_registry",
+            return_value=CodecRegistry(),
+        ):
+            normal = probe_video_codecs()
+            requested = probe_video_codecs(on_demand_keyframes=True)
+            self.assertIsNot(requested, normal)
+            self.assertIs(probe_video_codecs(), normal)
+            refreshed = probe_video_codecs(refresh=True)
+            self.assertIsNot(refreshed, normal)
+            self.assertIs(probe_video_codecs(on_demand_keyframes=True), requested)
+            self.assertIs(probe_video_codecs(), refreshed)
+
 
 class FramingTests(unittest.TestCase):
     def test_all_samples_have_three_correct_keyframed_packets(self):
         for codec in PROBE_SAMPLES:
-            packets = _sample_packets(codec)
+            packets = sample_packets(codec)
             self.assertEqual(len(packets), 3, codec)
             self.assertTrue(packets[0].keyframe, codec)
             self.assertFalse(packets[1].keyframe, codec)
 
     def test_every_byte_boundary_and_eof(self):
         for codec in PROBE_SAMPLES:
-            packets = _sample_packets(codec)
+            packets = sample_packets(codec)
             if codec == "av1":
                 data = struct.pack(
                     "<4sHH4sHHIIII", b"DKIF", 0, 32, b"AV01", 320, 240, 30, 1, 3, 0
@@ -502,7 +588,7 @@ class FramingTests(unittest.TestCase):
 
     def test_ts_preserves_three_formats_metadata_payload_and_random_access(self):
         for codec in PROBE_SAMPLES:
-            packets = _sample_packets(codec)
+            packets = sample_packets(codec)
             stream = StreamInfo(codec=CodecId(codec), width=320, height=240, framerate=120)
             sink = io.BytesIO()
             muxer = MpegTsMuxer(sink)
@@ -537,7 +623,7 @@ class FramingTests(unittest.TestCase):
         pipeline = ReceivePipeline(
             Demux(), lambda *_: decoder, None, VideoEncodeConfig(codec="av1")
         )
-        self.assertIs(pipeline._open_decoder(_sample_packets("av1")), decoder)
+        self.assertIs(pipeline._open_decoder(sample_packets("av1")), decoder)
         self.assertTrue(decoder.opened)
 
     def test_file_receive_selects_decoder_using_the_actual_stream_format(self):
@@ -689,6 +775,18 @@ class LiveSelectionTests(unittest.TestCase):
         finally:
             encoder.close()
 
+
+@dataclass
+class _TextureOwner:
+    texture: c_void_p = field(default_factory=c_void_p)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    failed: threading.Event = field(default_factory=threading.Event)
+    retired: bool = False
+
+class _ObservedDecoder(InprocessDecoder):
+    @property
+    def context(self) -> av.VideoCodecContext | None:
+        return self._context
 
 if __name__ == "__main__":
     unittest.main()

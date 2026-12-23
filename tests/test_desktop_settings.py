@@ -6,9 +6,14 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from tests._raises import raises
 
 from frontend.desktop import settings
 from frontend.desktop.service import ViewerSettings, _host_config
+from types import SimpleNamespace
+from backend.config.loader import merge_cli_overrides
+from backend.config.schema import AppConfig, ConfigError
+from frontend.desktop.service import HostSettings, SessionService, ViewerSettings
 
 
 class LegacyAccessSettingsTests(unittest.TestCase):
@@ -56,6 +61,29 @@ class DeviceNameSettingsTests(unittest.TestCase):
             ):
                 self.assertEqual(settings.load_ui().device_name, "")
         self.assertEqual(settings.normalize_device_name("x" * 80), "x" * 80)
+
+    def test_failed_replace_preserves_previous_settings(self) -> None:
+        self.write_settings(ui={"device_name": "工作电脑"})
+        host, viewer = settings.load()
+        with patch.object(Path, "replace", side_effect=OSError("read only")):
+            self.assertFalse(settings.save(host, viewer))
+        self.assertEqual(settings.load_ui().device_name, "工作电脑")
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_invalid_scalars_do_not_replace_typed_defaults(self) -> None:
+        self.write_settings(
+            ui={"admin_startup": "false", "update_previews": 0},
+            host={"width": True, "fps": 60, "allow_inject": False},
+            viewer={"decoder": [], "stream_fps": 10**400, "mouse_sensitivity": "1.5"},
+        )
+        self.assertEqual(settings.load_ui(), settings.UiSettings())
+        host, viewer = settings.load()
+        self.assertEqual(host.width, HostSettings().width)
+        self.assertEqual(host.fps, 60)
+        self.assertFalse(host.allow_inject)
+        self.assertEqual(viewer.decoder, ViewerSettings().decoder)
+        self.assertEqual(viewer.stream_fps, ViewerSettings().stream_fps)
+        self.assertEqual(viewer.mouse_sensitivity, 1.5)
 
 
 class DevicePictureSettingsTests(unittest.TestCase):
@@ -197,6 +225,99 @@ class DevicePictureSettingsTests(unittest.TestCase):
         self.assertEqual(viewer.picture_preferences, {})
         self.assertEqual(settings.for_device(viewer, "device-a").stream_width, 1920)
 
+    def test_bad_codec_does_not_partially_update_picture(self) -> None:
+        viewer = ViewerSettings()
+        picture = {"width": 1280, "height": 720, "fps": 60, "bitrate_kbps": 8000}
+        with raises(ValueError, match="无效编解码选项"):
+            settings.remember_device_preferences(viewer, "peer", picture, {"codec": "bad"})
+        self.assertEqual(viewer.picture_preferences, {})
+        self.assertEqual(viewer.codec_preferences, {})
+
+    def test_malformed_preferences_do_not_discard_legacy_codec(self) -> None:
+        """单个设备配置损坏时仍保留其他设备的旧格式偏好。"""
+        raw: dict[str, object] = {
+            "codec_preferences": {
+                "legacy": {"decoder": "h264_pyav", "encoder": "auto"},
+                "invalid": {"codec": "hevc", "decoder": "h264"},
+                "malformed": False,
+                "x" * 129: {"codec": "av1"},
+            },
+            "picture_preferences": None,
+            "capture_preferences": ["dxgi"],
+        }
+        self.write_settings(viewer=raw)
+        _, viewer = settings.load()
+        saved = viewer
+        self.assertEqual(saved.codec_preferences, {"legacy": {"codec": "h264", "decoder": "h264"}})
+        self.assertEqual(saved.picture_preferences, {})
+        self.assertEqual(saved.capture_preferences, {})
+
+
+def _capture_backend(service: SessionService, host: HostSettings) -> str:
+    # 让真实会话构建并校验推流配置，但不启动采集线程。
+    platform = SimpleNamespace(desktop_roles=("host",), is_windows=True, portal_mode="none")
+    with (
+        patch("frontend.desktop.service.detect", return_value=platform),
+        patch("frontend.desktop.service._display_region", return_value=None),
+        patch("frontend.desktop.service.threading.Thread") as worker,
+    ):
+        service.start_host(host)
+    worker.assert_called_once()
+    config: AppConfig = worker.call_args.kwargs["args"][0]
+    return config.capture.backend
+
+class ConfigValueTests(unittest.TestCase):
+    def test_invalid_section_and_cli_batch_leave_original_config_untouched(self) -> None:
+        config = AppConfig()
+        before = config.to_dict()
+        with raises(ConfigError):
+            config.override("capture", {"fps": 60, "region": [40]})
+        self.assertEqual(config.to_dict(), before)
+        with raises(ConfigError):
+            merge_cli_overrides(config, {"capture.fps": 90, "mode": "send", "encode.gop": 0})
+        self.assertEqual(config.to_dict(), before)
+        result = merge_cli_overrides(
+            config,
+            {"capture.fps": 75, "mode": "send", "encode.gop": None},
+        )
+        self.assertIs(result, config)
+        self.assertEqual((config.capture.fps, config.mode), (75, "send"))
+        self.assertEqual(config.encode.gop, AppConfig().encode.gop)
+
+    def test_numeric_fields_are_finite_and_boolean_is_not_a_number(self) -> None:
+        for value in (True, "30", float("inf"), float("nan"), 10**400):
+            with self.subTest(value=value), raises(ConfigError):
+                AppConfig.from_dict({"capture": {"fps": value}})
+        config = AppConfig.from_dict({"capture": {"fps": 60}})
+        self.assertEqual(config.capture.fps, 60.0)
+        self.assertIsInstance(config.capture.fps, float)
+
+    def test_invalid_encode_rate_does_not_commit_other_overrides(self) -> None:
+        config = AppConfig.from_dict({"encode": {"framerate": 24}})
+        with raises(ConfigError, match=r"encode\.framerate"):
+            merge_cli_overrides(config, {"capture.fps": 90, "encode.framerate": -1})
+        self.assertEqual((config.capture.fps, config.encode.framerate), (30, 24))
+
+    def test_region_is_detached_and_invalid_overrides_preserve_selection(self) -> None:
+        bounds = [-1920, -200, 1919, 1079]
+        config = AppConfig.from_dict({"capture": {"region": bounds}})
+        bounds[0] = 0
+        for invalid in ([1, 2, 3], [0, False, 16, 16], [0, 0, 16, 16.0], "1234"):
+            with self.subTest(invalid=invalid), raises(ConfigError):
+                config.override("capture.region", invalid)
+            self.assertEqual(config.capture.region, (-1920, -200, 1919, 1079))
+        config.override("capture.region", None)
+        self.assertIsNone(config.capture.region)
+
+class _SettingsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = self.enterContext(TemporaryDirectory())
+        self.path = Path(directory) / "config" / "desktop.json"
+        self.enterContext(patch.object(settings, "settings_file", return_value=self.path))
+
+    def write_settings(self, **sections: object) -> None:
+        self.path.parent.mkdir(exist_ok=True)
+        self.path.write_text(json.dumps(sections), encoding="utf-8")
 
 if __name__ == "__main__":
     unittest.main()

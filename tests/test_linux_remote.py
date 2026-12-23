@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tests._raises import raises
 
 from backend.bootstrap import build_capture
 from backend.config.schema import AppConfig
@@ -21,6 +22,11 @@ from backend.media.video.capture.linux.pipewire import CaptureError, X11GrabCapt
 from backend.media.video.codec.probe import resolve_ffmpeg_path
 from backend.platform import Platform
 from frontend.desktop.service import SessionService
+from io import BytesIO
+from unittest.mock import Mock, PropertyMock, call, patch
+from backend.input_injection.linux.xtest_inject import InjectionError, XTestInjector, key_sym
+from backend.media.device.display import list_x11_displays
+from backend.platform import Platform, PlatformInfo
 
 
 class LinuxRemoteTests(unittest.TestCase):
@@ -207,6 +213,65 @@ eDP-1 connected primary 1920x1080+0+0 (normal)
             ],
         )
 
+    def _open_xtest(
+        self,
+        region: tuple[int, int, int, int] = (0, 0, 640, 480),
+        screen: tuple[int, int] = (640, 480),
+    ) -> tuple[XTestInjector, Mock, Mock]:
+        x11, xtst = Mock(), Mock()
+        x11.XOpenDisplay.return_value = 1
+        x11.XDisplayWidth.return_value, x11.XDisplayHeight.return_value = screen
+        x11.XKeysymToKeycode.return_value = 38
+        with (
+            patch.dict(os.environ, {"DISPLAY": ":0"}),
+            patch("backend.input_injection.linux.xtest_inject.native_x11", return_value=True),
+            patch("ctypes.util.find_library", side_effect=["X11", "Xtst"]),
+            patch("ctypes.CDLL", side_effect=[x11, xtst]),
+        ):
+            injector = self.enterContext(XTestInjector(region=region))
+        return injector, x11, xtst
+
+    def _open_x11(self, *sources: BytesIO) -> X11GrabCapture:
+        self.enterContext(patch.dict(os.environ, {"DISPLAY": ":0"}))
+        self.enterContext(
+            patch("backend.media.video.capture.linux.pipewire.native_x11", return_value=True),
+        )
+        self.enterContext(patch("shutil.which", return_value="/usr/bin/ffmpeg"))
+        self.enterContext(patch("select.select", return_value=([1], [], [])))
+        processes = [Mock(stdout=source, stderr=None, stdin=None) for source in sources]
+        self.enterContext(patch("subprocess.Popen", side_effect=processes))
+        return self.enterContext(X11GrabCapture((0, 0, 4, 2)))
+
+    def _linux_host(self, *roles: str) -> _LinuxHost:
+        info = PlatformInfo(Platform.LINUX, "x86_64")
+        self.enterContext(patch("frontend.desktop.service.detect", return_value=info))
+        self.enterContext(
+            patch.object(
+                PlatformInfo,
+                "desktop_roles",
+                new_callable=PropertyMock,
+                return_value=roles,
+            ),
+        )
+        service = _LinuxHost()
+        self.addCleanup(service.end_session)
+        return service
+
+
+class _LinuxHost(SessionService):
+    def open_input(self) -> bool:
+        return self._ensure_remote_injector()
+
+    @property
+    def has_input_device(self) -> bool:
+        return self._injector is not None
+
+    def move_pointer(self, region: tuple[int, int, int, int]) -> bool:
+        self._capture_region = region
+        return self._inject_remote_input(InputEvent(EventType.MOUSE_MOVE, x=1, y=2))
+
+    def end_session(self) -> None:
+        self._finish()
 
 if __name__ == "__main__":
     unittest.main()

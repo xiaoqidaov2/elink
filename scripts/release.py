@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from frontend.desktop import __version__
+from frontend.desktop.versions import MIN_UI_PAGES, SELF_TEST_FRAMES
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "yuyuyu501/elink"
@@ -89,7 +90,19 @@ def write_json(path, data):
     temp.replace(path)
 
 
-def verify_platform(directory, report, platform, version, source):
+def _verify_self_test(test, label, *, archived=False):
+    require(test.get("ok") is True and test.get("frozen") is True, label)
+    code = test.get("exit_code")
+    require(type(code) is int and code == 0, label)
+    pages, frames = test.get("ui_pages"), test.get("decoded_frames")
+    require(type(pages) is int and pages >= MIN_UI_PAGES, label)
+    require(type(frames) is int and frames == SELF_TEST_FRAMES, label)
+    if not archived or "grab_saved" in test or "lossless" in test:
+        require(test.get("grab_saved") is True and test.get("lossless") is True, label)
+    require(test.get("backend_import") == "ok" and test.get("ffmpeg"), label)
+
+
+def verify_platform(directory, report, platform, version, source, *, archived=False):
     require(
         report["platform"] == platform_id(platform)
         and report["version"] == version
@@ -112,16 +125,7 @@ def verify_platform(directory, report, platform, version, source):
         checks = []
     for key in checks:
         test = report[key]
-        require(
-            test["ok"] is True
-            and test["frozen"] is True
-            and test["exit_code"] == 0
-            and test["ui_pages"] >= 4
-            and test["decoded_frames"] > 0
-            and test["backend_import"] == "ok"
-            and test["ffmpeg"],
-            f"{platform}: failed {key}",
-        )
+        _verify_self_test(test, f"{platform}: failed {key}", archived=archived)
         if platform == "linux":
             roles = ["viewer"] if version in ("0.7.3", "0.7.4") else ["viewer", "controller"]
             require(
@@ -146,7 +150,6 @@ def verify_platform(directory, report, platform, version, source):
         )
         hashes[name] = item["sha256"]
     return hashes
-
 
 def checksum_lines(hashes):
     return [f"{value}  {name}" for name, value in hashes.items()]
@@ -418,7 +421,7 @@ def archive(version, run):
     checked = {}
     for platform in platforms(version):
         checked.update(
-            verify_platform(folder, record["platforms"][platform], platform, version, source)
+            verify_platform(folder, record["platforms"][platform], platform, version, source, archived=True)
         )
     require(
         (folder / "SHA256SUMS.txt").read_text("ascii").splitlines() == checksum_lines(checked),

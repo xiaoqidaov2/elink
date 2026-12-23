@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tests._raises import raises
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from backend.errors.codec import DecodeError, EncodeError
@@ -26,6 +27,17 @@ from backend.pipeline.video_pipeline import VideoPipeline
 from frontend.desktop import error_report
 from frontend.desktop.paths import error_dir
 from frontend.desktop.service import SessionService, ViewerSettings, _viewer_config
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from io import BytesIO
+from typing import TYPE_CHECKING, NotRequired, TypedDict
+from backend.errors.codec import CodecOpenError, DecodeError, EncodeError
+from backend.media.frame import Frame, PixelFormat
+from backend.media.packet import Packet
+from backend.media.stream import StreamInfo
+from frontend.desktop.app import configure_logging
+from frontend.desktop.service import HostSettings, SessionService, ViewerSettings
 
 
 class ErrorReportTests(unittest.TestCase):
@@ -353,6 +365,335 @@ class ErrorReportTests(unittest.TestCase):
         self.assertTrue(service.failure_id)
         runtime.close.assert_called_once()
 
+    def test_remote_diagnostics_keep_original_traceback_and_process(self) -> None:
+        def source_failure() -> None:
+            raise OSError(22, "source failure")
+
+        try:
+            source_failure()
+        except OSError as exc:
+            vars(exc)["process_diagnostics"] = {"exit_code": 22, "stderr": "original stderr"}
+            details = error_report.error_details(exc)
+            payload = error_report.remote_details(details)
+        else:
+            self.fail("Missing source failure")
+        fault = error_report.save_error("remote failure", source="remote:host", remote=payload)
+        (entry,) = self.entries()
+        self.assertEqual(entry["fault_id"], fault)
+        assert "remote" in entry
+        self.assertIn("OSError", entry["remote"]["traceback"])
+        self.assertIn("22", entry["remote"]["process"])
+        self.assertIn("original stderr", entry["remote"]["process"])
+        self.assertLessEqual(len(json.dumps(payload)), 9000)
+
+    def test_circular_context_does_not_erase_original_failure(self) -> None:
+        context: dict[str, object] = {}
+        context["loop"] = context
+        try:
+            _pipe_failure()
+        except OSError as exc:
+            error_report.save_error(exc, context=context)
+        (entry,) = self.entries()
+        self.assertEqual(entry["message"], "original pipe failure")
+        self.assertIn("OSError: original pipe failure", entry["traceback"])
+
+    def test_remote_budget_keeps_an_exact_fit_and_omits_local_fields(self) -> None:
+        available = 9000 - len(json.dumps({"message": ""}))
+        message = "x" * available
+        details = {"message": message, "context": "local"}
+        self.assertEqual(error_report.remote_details(details), {"message": message})
+        details["message"] += "中"
+        payload = error_report.remote_details(details)
+        self.assertLessEqual(len(json.dumps(payload)), 9000)
+        self.assertTrue(payload["message"])
+        self.assertNotIn("context", payload)
+
+    def test_cancel_during_probe_preserves_existing_recording(self) -> None:
+        service = SessionService()
+        destination = self.root / "host.ts"
+        destination.write_bytes(b"existing recording")
+        worker: Future[threading.Thread] = Future()
+
+        def cancel_probe(_config: AppConfig) -> tuple[None, None]:
+            service.stop()
+            worker.set_result(threading.current_thread())
+            return None, None
+
+        platform = SimpleNamespace(desktop_roles=("host",), is_windows=True, portal_mode="none")
+        with (
+            patch("frontend.desktop.service.detect", return_value=platform),
+            patch("frontend.desktop.service._display_region", return_value=(0, 0, 1920, 1080)),
+            patch("frontend.desktop.service.prepare_environment", side_effect=cancel_probe),
+            patch("backend.bootstrap.build_capture"),
+        ):
+            service.start_host(HostSettings(transport="file", file_path=str(destination)))
+            worker.result(timeout=3).join(timeout=3)
+        self.assertFalse(service.running)
+        self.assertEqual(service.mode, "")
+        self.assertEqual(destination.read_bytes(), b"existing recording")
+        self.assertEqual(self.entries(), [])
+
+
+class _Entry(TypedDict):
+    fault_id: str
+    source: str
+    version: str
+    type: str
+    code: str
+    message: str
+    traceback: str
+    context: dict[str, object] | str
+    detail: object
+    remote: NotRequired[dict[str, str]]
+    process: object
+    recent_logs: list[str]
+
+def _pipe_failure() -> None:
+    message = "original pipe failure"
+    raise OSError(message)
+
+def _thread_failure() -> None:
+    message = "thread original"
+    raise RuntimeError(message)
+
+class MediaFailureTests(unittest.TestCase):
+    def test_capture_open_failure_cancels_changes_and_releases_all_resources(self) -> None:
+        capture, muxer, video_filter, bus = Mock(), Mock(), Mock(), Mock()
+        original = OSError("capture startup")
+        capture.open.side_effect = original
+        capture.close.side_effect = OSError("secondary close")
+        pipeline = VideoPipeline(capture, Mock(), muxer, filters=[video_filter], bus=bus)
+        pending = pipeline.request_update({"width": 640, "height": 480, "fps": 60})
+        with raises(OSError, match="capture startup") as failure:
+            pipeline.run()
+        self.assertIs(failure.value, original)
+        self.assertTrue(pending.cancelled())
+        self.assertIn("secondary close", " ".join(original.__notes__))
+        capture.close.assert_called_once_with()
+        muxer.close.assert_called_once_with()
+        video_filter.close.assert_called_once_with()
+        self.assertEqual(bus.publish.call_args.args[0].reason, "failed")
+
+    def test_encoder_failure_survives_diagnostics_and_cleanup_errors(self) -> None:
+        capture = Mock(config=SimpleNamespace(fps=120))
+        capture.read.return_value = Frame(data=bytes(16), width=2, height=2)
+        encoder, muxer, video_filter = Mock(), Mock(), Mock()
+        video_filter.process.return_value = capture.read.return_value
+        original = EncodeError("original encode")
+        encoder.encode.side_effect = original
+        encoder.diagnostics.side_effect = OSError("diagnostics failed")
+        encoder.close.side_effect = OSError("close failed")
+        pipeline = VideoPipeline(
+            capture,
+            Mock(return_value=encoder),
+            muxer,
+            filters=[video_filter],
+            queue_size=1,
+        )
+        with raises(EncodeError) as caught:
+            pipeline.run(max_frames=3)
+        self.assertIs(caught.value, original)
+        self.assertIn("diagnostics failed", " ".join(original.__notes__))
+        self.assertIn("close failed", " ".join(original.__notes__))
+        self.assertIsNone(pipeline.encoder)
+        encoder.flush.assert_not_called()
+        encoder.close.assert_called_once_with()
+        capture.close.assert_called_once_with()
+        muxer.close.assert_called_once_with()
+        video_filter.close.assert_called_once_with()
+
+    def test_renderer_open_failure_preserves_cause_and_closes_source(self) -> None:
+        renderer, demuxer = Mock(), Mock()
+        original = ValueError("open renderer")
+        renderer.open.side_effect = original
+        renderer.close.side_effect = OSError("renderer cleanup")
+        pipeline = ReceivePipeline(demuxer, Mock(), renderer)
+        with raises(ValueError, match="open renderer") as caught:
+            pipeline.run()
+        self.assertIs(caught.value, original)
+        renderer.close.assert_called_once_with()
+        demuxer.close.assert_called_once_with()
+
+    def test_capture_thread_preserves_original_exception(self) -> None:
+        original = OSError("capture original")
+        capture = Mock(config=SimpleNamespace(fps=30))
+        capture.read.side_effect = original
+        factory, muxer = Mock(), Mock()
+        pipeline = VideoPipeline(capture, factory, muxer)
+        with raises(OSError, match="capture original") as caught:
+            pipeline.run()
+        self.assertIs(caught.value, original)
+        factory.assert_not_called()
+        capture.close.assert_called_once()
+        muxer.close.assert_called_once()
+
+    def test_raw_video_rejects_incomplete_rows_without_writing_padding(self) -> None:
+        encoder = FfmpegEncoderBase(StreamInfo(width=1, height=2))
+        child = Mock(stdin=BytesIO(), stdout=BytesIO(), stderr=BytesIO())
+        padded = b"blue" + b"pad!" + b"red!"
+        frame = Frame(data=padded, width=1, height=2, linesize=8)
+        with patch("subprocess.Popen", return_value=child), encoder:
+            with raises(EncodeError, match="像素不完整"):
+                encoder.encode(frame.with_data(padded[:-1]))
+            self.assertEqual(child.stdin.getvalue(), b"")
+            encoder.encode(frame)
+            encoder.encode(frame.with_data(padded + b"pad!"))
+            self.assertEqual(child.stdin.getvalue(), b"bluered!" * 2)
+
+    def test_raw_rgb_rejects_mismatched_bytes_before_writing_the_next_frame(self) -> None:
+        stream = StreamInfo(width=1, height=1, metadata={"pixel_format": "rgb"})
+        child = Mock(stdin=BytesIO(), stdout=BytesIO(), stderr=BytesIO())
+        with patch("subprocess.Popen", return_value=child), FfmpegEncoderBase(stream) as encoder:
+            with raises(EncodeError, match="像素格式"):
+                encoder.encode(Frame(b"bgra", width=1, height=1))
+            encoder.encode(Frame(b"rgb", width=1, height=1, pixel_format=PixelFormat.RGB))
+            self.assertEqual(child.stdin.getvalue(), b"rgb")
+            command = encoder.diagnostics()["command"]
+            if not isinstance(command, list):
+                self.fail("encoder did not retain its FFmpeg command")
+            self.assertEqual(command[command.index("-pix_fmt") + 1], "rgb24")
+
+    def test_decoder_combines_short_reads_and_retains_separate_frames(self) -> None:
+        class ShortReads(BytesIO):
+            def readinto(self, buffer: Buffer, /) -> int:
+                return super().readinto(memoryview(buffer)[:3])
+
+        child = Mock(stdin=BytesIO(), stdout=ShortReads(b"abcdwxyz"), stderr=BytesIO())
+        decoder = FfmpegDecoderBase(StreamInfo(width=1, height=1))
+        with patch("subprocess.Popen", return_value=child), decoder:
+            frames = decoder.flush()
+        self.assertEqual([frame.data for frame in frames], [b"abcd", b"wxyz"])
+
+    def test_reopen_rejects_a_reader_still_in_the_last_callback(self) -> None:
+        decoder = FfmpegDecoderBase(StreamInfo(width=1, height=1))
+        first = Mock(stdin=BytesIO(), stdout=BytesIO(b"old!late"), stderr=BytesIO())
+        second = Mock(stdin=BytesIO(), stdout=BytesIO(b"new!"), stderr=BytesIO())
+        entered: Future[threading.Thread] = Future()
+        release = threading.Event()
+        seen: list[bytes] = []
+
+        def render(frame: Frame) -> None:
+            seen.append(bytes(frame.data))
+            entered.set_result(threading.current_thread())
+            release.wait(5)
+
+        decoder.output_callback = render
+        with patch("subprocess.Popen", side_effect=[first, second]):
+            decoder.open()
+            reader = entered.result(timeout=2)
+            previous = decoder.output_wait_ms
+            try:
+                # Simulate a bounded join expiring while the real callback is blocked.
+                with patch.object(reader, "join", return_value=None):
+                    decoder.close()
+                with raises(CodecOpenError, match="读取线程尚未退出"):
+                    decoder.open()
+            finally:
+                release.set()
+                reader.join(timeout=2)
+                decoder.close()
+            self.assertFalse(reader.is_alive())
+            decoder.output_callback = None
+            with decoder:
+                self.assertEqual([item.data for item in decoder.flush()], [b"new!"])
+        self.assertEqual(seen, [b"old!"])
+        self.assertEqual(len(previous), 1)
+        self.assertIsNot(decoder.output_wait_ms, previous)
+
+    def test_decoder_reopen_never_delivers_an_earlier_streams_output(self) -> None:
+        decoder = FfmpegDecoderBase(StreamInfo(width=1, height=1))
+        first = Mock(stdin=BytesIO(), stdout=BytesIO(b"old!"), stderr=BytesIO())
+        second = Mock(stdin=BytesIO(), stdout=BytesIO(b"new!"), stderr=BytesIO())
+        with patch("subprocess.Popen", side_effect=[first, second]):
+            decoder.open()
+            decoder.close()
+            with decoder:
+                self.assertEqual([image.data for image in decoder.flush()], [b"new!"])
+        self.assertTrue(first.stdout.closed and second.stdout.closed)
+
+    def test_decoder_reports_partial_final_frame_and_keeps_diagnostics(self) -> None:
+        decoder = FfmpegDecoderBase(StreamInfo(width=1, height=1))
+        child = Mock(stdin=BytesIO(), stdout=BytesIO(b"abc"), stderr=BytesIO(b"truncated"))
+        child.poll.return_value = 1
+        with (
+            patch("subprocess.Popen", return_value=child),
+            decoder,
+            raises(DecodeError, match="解码输出帧不完整: 3/4"),
+        ):
+            decoder.flush()
+        self.assertEqual(decoder.diagnostics()["stderr"], ["truncated"])
+        self.assertTrue(child.stdout.closed and child.stderr.closed and child.stdin.closed)
+
+    def test_codec_diagnostics_survive_cleanup(self) -> None:
+        for codec_type in (FfmpegEncoderBase, FfmpegDecoderBase):
+            codec = codec_type(StreamInfo(width=2, height=2))
+            codec.codec = "h264"
+            stdin, stdout, stderr = BytesIO(), BytesIO(), BytesIO(b"codec original\n")
+            proc = Mock(
+                args=["ffmpeg.exe", "-codec", "test"],
+                stdin=stdin,
+                stdout=stdout,
+                stderr=stderr,
+            )
+            proc.poll.return_value = 7
+            with (
+                self.subTest(codec=codec_type),
+                patch("subprocess.Popen", return_value=proc),
+                codec,
+            ):
+                self.assertEqual(codec.diagnostics()["exit_code"], 7)
+            self.assertTrue(stdin.closed and stdout.closed and stderr.closed)
+            codec.close()
+            proc.wait.assert_called_once()
+            proc.poll.side_effect = AssertionError("closed codec retained the process")
+            diagnostics = codec.diagnostics()
+            self.assertEqual(diagnostics["exit_code"], 7)
+            self.assertEqual(diagnostics["stderr"], ["codec original"])
+
+    def test_reader_start_failure_closes_process_and_preserves_error(self) -> None:
+        threading_start = threading.Thread.start
+        for codec_type in (FfmpegEncoderBase, FfmpegDecoderBase):
+            codec = codec_type(StreamInfo(width=2, height=2))
+            codec.codec = "h264"
+            failure = RuntimeError("reader startup failed")
+            stdin, stdout, stderr = BytesIO(), BytesIO(), BytesIO(b"startup error\n")
+            process = Mock(stdin=stdin, stdout=stdout, stderr=stderr)
+            process.poll.return_value = 9
+
+            def start(
+                worker: threading.Thread,
+                error: RuntimeError = failure,
+            ) -> None:
+                if worker.name.endswith("-out"):
+                    raise error
+                threading_start(worker)
+
+            with (
+                self.subTest(codec=codec_type),
+                patch("subprocess.Popen", return_value=process),
+                patch.object(threading.Thread, "start", start),
+                raises(RuntimeError, match="reader startup failed") as caught,
+            ):
+                codec.open()
+            self.assertIs(caught.value, failure)
+            self.assertTrue(stdin.closed and stdout.closed and stderr.closed)
+            self.assertEqual(codec.diagnostics()["stderr"], ["startup error"])
+            codec.close()
+            process.wait.assert_called_once()
+
+    def test_decoder_open_error_keeps_diagnostics(self) -> None:
+        original = DecodeError("decoder original")
+        decoder = Mock()
+        decoder.open.side_effect = original
+        decoder.diagnostics.return_value = {"command": ["ffmpeg.exe"], "exit_code": 8}
+        demuxer = Mock(streams=[StreamInfo(width=320, height=240)])
+        demuxer.read.side_effect = [Packet(data=b"frame"), None]
+        pipeline = ReceivePipeline(demuxer, Mock(return_value=decoder), Mock())
+        with raises(DecodeError) as caught:
+            pipeline.run()
+        self.assertIs(caught.value, original)
+        self.assertEqual(original.process_diagnostics["exit_code"], 8)
+        decoder.close.assert_called_once()
 
 if __name__ == "__main__":
     unittest.main()

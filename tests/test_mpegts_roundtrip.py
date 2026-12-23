@@ -26,6 +26,17 @@ from backend.media.timebase import Timebase  # noqa: E402
 from backend.media.video.codec.decoding.h264.h264 import H264Decoder  # noqa: E402
 from backend.media.video.codec.encoding.h264.libx264 import Libx264Encoder  # noqa: E402
 from backend.media.video.codec.probe import resolve_ffmpeg_path  # noqa: E402
+import io
+from contextlib import closing
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
+from unittest.mock import Mock, patch
+from backend.bootstrap import build_send_resources
+from backend.config.schema import AppConfig, MuxConfig, VideoEncodeConfig
+from backend.media.container.mpegts import STREAM_TYPE_H264, STREAM_TYPE_HEVC, MpegTsDemuxer, MpegTsMuxer, build_pat, build_pmt
+from backend.media.packet import Packet
+from backend.media.video.codec.inprocess import InprocessDecoder
+from backend.registry.codec_registry import CodecRegistry
 
 WIDTH, HEIGHT, FPS, FRAMES = 320, 240, 30, 30
 TIMEBASE = Timebase.mpegts()
@@ -163,6 +174,88 @@ def main() -> int:
     print(f"\n{failures} failure(s)")
     return 1 if failures else 0
 
+
+def test_second_video_pid_is_never_reported_as_the_first_track() -> None:
+    def ts_packet(pid: int, payload: bytes) -> bytes:
+        padding = 183 - len(payload)
+        header = bytes((0x47, 0x40 | (pid >> 8), pid & 255, 0x30, padding))
+        return header + bytes(padding) + payload
+
+    streams = [(STREAM_TYPE_H264, 256), (STREAM_TYPE_HEVC, 257)]
+    pes = bytes.fromhex("000001e00000800000")
+    source = io.BytesIO(
+        b"".join((
+            ts_packet(0, bytes(1) + build_pat()),
+            ts_packet(4096, bytes(1) + build_pmt(1, 256, streams)),
+            ts_packet(256, pes + b"first"),
+            ts_packet(257, pes + b"second"),
+        )),
+    )
+    with source, MpegTsDemuxer(source) as demuxer:
+        first = demuxer.read()
+        assert first is not None
+        assert first.data == b"first"
+        assert first.codec == CodecId.H264
+        assert demuxer.read() is None
+        assert [item.codec for item in demuxer.streams] == [CodecId.H264]
+
+def test_short_writes_and_partial_reads_preserve_pes_on_reopen() -> None:
+    class ShortWriter(io.BytesIO):
+        def write(self, data: ReadableBuffer, /) -> int:
+            return super().write(memoryview(data)[:31])
+
+    class ShortReader(MpegTsDemuxer):
+        READ_SIZE = 113
+
+    payload = b"\x00\x00\x00\x01\x65" + bytes(range(256)) * 2
+    with ShortWriter() as sink:
+        with MpegTsMuxer(sink) as muxer:
+            muxer.open([_stream()])
+            muxer.write(Packet(data=payload, pts=4500, dts=3000))
+        assert not muxer.ready.is_set()
+        demuxer = ShortReader(sink)
+        for _ in range(2):
+            sink.seek(0)
+            with demuxer:
+                packet = demuxer.read()
+                assert packet is not None
+                assert (packet.data, packet.pts, packet.dts) == (payload, 4500, 3000)
+                assert demuxer.read() is None
+
+def _write_ts(sink: io.BytesIO | io.BufferedWriter, packets: list[Packet]) -> None:
+    with MpegTsMuxer(sink, MuxConfig()) as muxer:
+        muxer.open([_stream()])
+        for packet in packets:
+            muxer.write(packet)
+
+def test_file_sender_honors_the_rate_limit_without_inventing_frames() -> None:
+    registry = CodecRegistry()
+    registry.register_encoder("h264", "libx264", Libx264Encoder)
+    all_pts = [0, 1500, 3000, 4500, 6000, 7500]
+    with TemporaryDirectory() as folder:
+        path = Path(folder) / "limited.ts"
+        for target, expected in ((0, all_pts), (24, [0, 4500, 7500]), (120, all_pts)):
+            config = AppConfig.from_dict({
+                "mode": "send",
+                "capture": {"fps": 60},
+                "encode": {"framerate": target},
+                "pipeline": {"queue_size": 6},
+                "transport": {"path": str(path)},
+            })
+            capture = Mock(config=config.capture)
+            capture.read.side_effect = [_make_frame(i) for i in range(6)]
+            with (
+                patch("backend.bootstrap.build_capture", return_value=capture),
+                closing(build_send_resources(config, registry)) as runtime,
+            ):
+                stats = runtime.pipeline.run(max_frames=6)
+            with path.open("rb") as stream, MpegTsDemuxer(stream) as demuxer:
+                actual: list[int | None] = []
+                while (packet := demuxer.read()) is not None:
+                    actual.append(packet.pts)
+            assert actual == expected, (target, actual)
+            assert stats.frames_encoded == len(expected)
+            assert stats.frames_dropped == 6 - len(expected)
 
 if __name__ == "__main__":
     sys.exit(main())

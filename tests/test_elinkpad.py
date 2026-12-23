@@ -5,7 +5,10 @@ from pathlib import Path
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tests._raises import raises
 from backend.input_injection.windows.elinkpad import ElinkPads
+import threading
+from typing import TYPE_CHECKING
 
 
 class PadTests(unittest.TestCase):

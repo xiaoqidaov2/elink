@@ -4,7 +4,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tests._raises import raises
 from backend import network_access as net
+import re
+from ipaddress import IPv4Address
 
 
 class NetworkAccessTests(unittest.TestCase):
@@ -18,6 +21,7 @@ class NetworkAccessTests(unittest.TestCase):
             backend="firewalld",
         )
         self.run = self.enterContext(patch.object(net, "_run", return_value=False))
+        self.run_command = self.run
         self.current = self.enterContext(patch.object(net, "scope", return_value=self.scope))
 
     def test_no_broad_addresses(self):
@@ -109,6 +113,23 @@ class NetworkAccessTests(unittest.TestCase):
                 net._windows(dict(record, zone="Public"), "add")
             with self.assertRaises(ValueError):
                 net._windows(dict(record, interface="*"), "add")
+
+    def test_journal_cannot_change_the_approved_scope(self) -> None:
+        def journal(record: dict[str, object]) -> None:
+            record["port"] = 443
+
+        grant = net.grant(self.scope, prepare=journal)
+        self.assertIsNotNone(grant)
+        self.assertIn('port="49321"', self.run_command.call_args.args[0][2])
+        self.assertNotIn("tag", self.scope)
+
+    def test_invalid_scope_values_do_not_reach_the_system(self) -> None:
+        for field, value in (("port", True), ("port", 0), ("port", 65536), ("interface", None)):
+            error = "监听端口" if field == "port" else "interface"
+            with self.subTest(field=field, value=value), raises(ValueError, match=error):
+                net.grant({**self.scope, field: value})
+        self.current.assert_not_called()
+        self.run_command.assert_not_called()
 
 
 if __name__ == "__main__":
