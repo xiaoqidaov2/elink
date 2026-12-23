@@ -1,1 +1,2 @@
-"elink 包：backend/media/video/codec/decoding（显式包，便于打包工具与 IDE 识别）。"
+# Copyright (c) 2026 Elink contributors
+"""将视频基本流解码为系统内存中的 BGRA 帧."""

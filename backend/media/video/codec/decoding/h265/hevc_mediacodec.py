@@ -1,7 +1,5 @@
-"""Android MediaCodec 硬件解码（HEVC，``-c:v hevc_mediacodec``）。
-
-也是 ``h264_mediacodec`` 在 Adreno 设备上配置失败后的回退目标。
-"""
+# Copyright (c) 2026 Elink contributors
+"""Android MediaCodec 硬件解码（HEVC，``-c:v hevc_mediacodec``）."""
 
 from __future__ import annotations
 
@@ -10,15 +8,11 @@ from backend.media.video.codec.base import FfmpegDecoderBase
 
 
 class HevcMediaCodecDecoder(FfmpegDecoderBase):
+    """按 HEVC 基本流打开 MediaCodec，输出系统内存中的 BGRA 帧."""
+
     name = "hevc_mediacodec"
     codec = CodecId.H265.value
     hardware = True
 
-    ffmpeg_decoder = "hevc_mediacodec"
+    ffmpeg_decoder = name
     input_format = "hevc"
-
-    @classmethod
-    def available(cls, ffmpeg_path: str = "ffmpeg") -> bool:
-        from backend.media.video.codec.probe import probe_ffmpeg
-
-        return probe_ffmpeg(ffmpeg_path).has_decoder("hevc_mediacodec")

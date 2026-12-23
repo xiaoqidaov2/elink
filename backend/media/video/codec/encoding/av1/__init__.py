@@ -1,1 +1,2 @@
-"elink 包：backend/media/video/codec/encoding/av1（显式包，便于打包工具与 IDE 识别）。"
+# Copyright (c) 2026 Elink contributors
+"""输出 IVF 码流的 AV1 编码后端."""

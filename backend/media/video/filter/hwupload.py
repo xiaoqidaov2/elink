@@ -1,4 +1,5 @@
-"""内存帧上传到显存（CPU -> D3D11/D3D12）。
+# Copyright (c) 2026 Elink contributors
+"""内存帧上传到显存（CPU -> D3D11/D3D12）.
 
 按项目约定，内存域转换必须**显式**发生，禁止隐式跨域拷贝。所以本滤镜不做
 「偷偷上传」，而是要求注入一个真实的 uploader（由 hwaccel 层提供）；
@@ -23,10 +24,14 @@ Uploader = Callable[[Frame, FrameDomain], Frame]
 
 
 class HardwareError(ElinkError):
+    """Report unavailable hardware upload support."""
+
     code = ErrorCode.NOT_SUPPORTED
 
 
 class HwUpload(BaseVideoFilter):
+    """Upload a frame only through an explicitly supplied backend."""
+
     name = "hwupload"
 
     def __init__(
@@ -34,15 +39,26 @@ class HwUpload(BaseVideoFilter):
         target: FrameDomain = FrameDomain.D3D11,
         uploader: Uploader | None = None,
     ) -> None:
+        """Bind the destination domain and its upload operation."""
         self.target = target
         self.uploader = uploader
 
     def process(self, frame: Frame) -> Frame:
+        """Transfer pixels to the selected domain when necessary.
+
+        Returns:
+            The uploaded frame or an input already in the target domain.
+
+        Raises:
+            HardwareError: The transfer requires an uploader but none was supplied.
+
+        """
         if frame.domain is self.target:
             return frame
         if self.uploader is None:
+            message = f"没有注入 {self.target.value} 上传实现，拒绝隐式跨域拷贝"
             raise HardwareError(
-                f"没有注入 {self.target.value} 上传实现，拒绝隐式跨域拷贝",
+                message,
                 detail="请由 hwaccel 层提供 uploader，或改用 CPU 渲染/编码路径",
             )
         uploaded = self.uploader(frame, self.target)

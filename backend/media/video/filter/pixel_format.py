@@ -1,4 +1,5 @@
-"""像素格式转换。
+# Copyright (c) 2026 Elink contributors
+"""像素格式转换.
 
 滤镜层的共同契约（同目录下 scaler / crop / rotate 等都实现它）：
 
@@ -10,76 +11,90 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING
 
-from backend.media.frame import Frame, PixelFormat
+import numpy as np
+
+from backend.logging.logger import get_logger
+from backend.media.frame import PixelFormat
+
+if TYPE_CHECKING:
+    from numpy.typing import NDArray
+
+    from backend.media.frame import Frame
+
+logger = get_logger(__name__)
+_FORMATS = frozenset({PixelFormat.BGRA, PixelFormat.RGBA, PixelFormat.RGB})
 
 
 class BaseVideoFilter(ABC):
-    """视频滤镜接口。"""
+    """Transform one frame without changing its timestamp semantics."""
 
     name: str = ""
 
     @abstractmethod
     def process(self, frame: Frame) -> Frame:
-        """输入一帧，输出一帧。"""
+        """Filter a single frame."""
 
     def close(self) -> None:
-        """释放资源；默认无资源可放。"""
+        """Record filter shutdown after subclasses release any retained frames."""
+        logger.debug("关闭视频滤镜: %s", self.name)
 
 
-def bgra_to_rgb(data: bytes, width: int, height: int) -> bytes:
-    """BGRA -> RGB 紧密排列（去掉 alpha）。
+def rgb_pixels(frame: Frame) -> NDArray[np.uint8]:
+    """Select the RGB channels of an RGB, RGBA or BGRA frame.
 
-    用步长切片赋值把逐像素搬运交给 C 层，避免 Python 循环成为渲染瓶颈。
+    Returns:
+        The color channels in RGB order, without copying the alpha channel.
+
     """
-    out = bytearray(width * height * 3)
-    out[0::3] = data[2::4]
-    out[1::3] = data[1::4]
-    out[2::3] = data[0::4]
-    return bytes(out)
+    pixels = frame.packed_pixels()
+    return pixels[..., 2::-1] if frame.pixel_format is PixelFormat.BGRA else pixels[..., :3]
 
 
 class PixelFormatConverter(BaseVideoFilter):
-    """在 BGRA / RGBA / RGB 之间转换。"""
+    """Convert between BGRA, RGBA and RGB."""
 
     name = "pixel_format"
 
     def __init__(self, target: PixelFormat) -> None:
-        if target not in (PixelFormat.BGRA, PixelFormat.RGBA, PixelFormat.RGB):
-            raise ValueError(f"不支持的转换目标: {target}")
+        """Choose the packed output format.
+
+        Raises:
+            ValueError: The target is not a supported RGB layout.
+
+        """
+        if target not in _FORMATS:
+            message = f"不支持的转换目标: {target}"
+            raise ValueError(message)
         self.target = target
 
     def process(self, frame: Frame) -> Frame:
-        if frame.pixel_format is self.target:
-            return frame
+        """Convert the channels while ignoring any padding in the source rows.
 
+        Returns:
+            The original frame for an identity conversion or a packed result.
+
+        Raises:
+            ValueError: The input layout is unsupported or missing required alpha.
+
+        """
         source = frame.pixel_format
-        if source not in (PixelFormat.BGRA, PixelFormat.RGBA, PixelFormat.RGB):
-            raise ValueError(f"不支持的源像素格式: {source}")
-
-        data = bytes(frame.data)
-        width, height = frame.width, frame.height
-
+        if source is self.target:
+            return frame
+        if source not in _FORMATS:
+            message = f"不支持的源像素格式: {source}"
+            raise ValueError(message)
         if self.target is PixelFormat.RGB:
-            if source is PixelFormat.BGRA:
-                out = bgra_to_rgb(data, width, height)
-            elif source is PixelFormat.RGBA:
-                out = bytearray(width * height * 3)
-                out[0::3] = data[0::4]
-                out[1::3] = data[1::4]
-                out[2::3] = data[2::4]
-                out = bytes(out)
-            else:
-                out = data
+            out: bytes | memoryview = rgb_pixels(frame).tobytes()
         else:
-            # 4 字节通道之间的重排
             if source is PixelFormat.RGB:
-                raise ValueError("RGB -> BGRA/RGBA 请先补齐 alpha 通道")
-            order = (2, 1, 0, 3) if self.target is PixelFormat.BGRA else (0, 1, 2, 3)
-            out_array = bytearray(len(data))
-            for channel in range(3):
-                out_array[channel::4] = data[order[channel] :: 4]
-            out_array[3::4] = b"\xff" * (width * height)
-            out = bytes(out_array)
-
+                message = "RGB -> BGRA/RGBA 请先补齐 alpha 通道"
+                raise ValueError(message)
+            pixels = frame.packed_pixels()
+            # BGRA <-> RGBA changes red and blue only. Keep the original alpha byte.
+            converted = np.empty_like(pixels, order="C")
+            converted[..., :3] = pixels[..., 2::-1]
+            converted[..., 3] = pixels[..., 3]
+            out = converted.data.cast("B")
         return frame.with_data(out, pixel_format=self.target, linesize=0)

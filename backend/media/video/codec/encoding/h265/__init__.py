@@ -1,1 +1,2 @@
-"elink 包：backend/media/video/codec/encoding/h265（显式包，便于打包工具与 IDE 识别）。"
+# Copyright (c) 2026 Elink contributors
+"""输出 Annex-B 码流的 HEVC 编码后端."""

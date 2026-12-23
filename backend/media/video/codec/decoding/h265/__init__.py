@@ -1,1 +1,2 @@
-"elink 包：backend/media/video/codec/decoding/h265（显式包，便于打包工具与 IDE 识别）。"
+# Copyright (c) 2026 Elink contributors
+"""HEVC 软硬件解码后端与 SPS 裁剪窗口解析."""

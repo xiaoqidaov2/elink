@@ -1,1 +1,2 @@
-"elink 包：backend/media/video/codec/decoding/h264（显式包，便于打包工具与 IDE 识别）。"
+# Copyright (c) 2026 Elink contributors
+"""H.264 硬件解码后端与 SPS 尺寸解析."""

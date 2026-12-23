@@ -1,4 +1,5 @@
-"""视频编解码接口与通用后端基类。
+# Copyright (c) 2026 Elink contributors
+"""Video codec interfaces and shared FFmpeg backends.
 
 codec 层不感知平台框架，只依赖本文件的抽象：
 
@@ -16,336 +17,395 @@ codec 层不感知平台框架，只依赖本文件的抽象：
 from __future__ import annotations
 
 import queue
-import subprocess
 import threading
 import time
 from abc import ABC, abstractmethod
 from collections import deque
+from contextlib import suppress
+from importlib import import_module
+from io import BufferedReader
+from typing import TYPE_CHECKING, Self, cast
+
+from typing_extensions import override
 
 from backend.config.schema import VideoEncodeConfig
 from backend.errors.codec import CodecOpenError, DecodeError, EncodeError
 from backend.logging.logger import get_logger
-from backend.media.codec_io import drain_packets, finish_input, write_all
 from backend.media.frame import Frame, FrameDomain, PixelFormat
+from backend.media.lifecycle import PendingUpdate, media_resources
 from backend.media.packet import Packet
+from backend.media.pipes import (
+    READ_CHUNK,
+    check_codec_readers,
+    close_device_process,
+    close_input,
+    codec_readers,
+    open_media_process,
+    write_all,
+    write_video_frame,
+)
 from backend.media.stream import CodecId, StreamInfo
 from backend.media.timebase import Timebase
-from backend.media.video.codec.probe import resolve_ffmpeg_path
+
+from .framing import VideoFramer
+from .recovery import RecoveryPoint
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from concurrent.futures import Future
+    from io import FileIO
+    from typing import IO
+
+    from av.container.input import InputContainer
+
+    from backend.media.pipes import MediaProcess
+
+    from .probe import ProbeResult
+
+    _Candidate = tuple["BaseDecoder", Future[None], float]
+
+_Diagnostics = dict[str, list[str] | int | None]
 
 logger = get_logger(__name__)
+DEFAULT_DRAIN_TIMEOUT = 0.05
+
+
+def _resolve_ffmpeg_path(path: str) -> str:
+    from .probe import resolve_ffmpeg_path
+
+    return resolve_ffmpeg_path(path)
 
 
 class SwitchableDecoder:
     """Keep the current decoder until a replacement produces a keyframe."""
 
-    def __init__(self, decoder):
-        from .probe import RecoveryPoint
-
+    def __init__(self, decoder: BaseDecoder) -> None:
+        """Wrap an already opened decoder on its worker thread."""
         self.current = decoder
-        self._pending = queue.Queue(maxsize=1)
+        self._pending: PendingUpdate[Callable[[], BaseDecoder]] = PendingUpdate()
         self._recovery = RecoveryPoint()
-        self._candidate = None
+        self._candidate: _Candidate | None = None
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> object:
+        """Delegate backend-specific attributes to the active decoder.
+
+        Returns:
+            The requested attribute of the currently active decoder.
+
+        """
         return getattr(self.current, name)
 
-    def request_switch(self, factory):
-        from concurrent.futures import Future
+    def request_switch(self, factory: Callable[[], BaseDecoder]) -> Future[None]:
+        """Queue a factory for the next independently decodable packet.
 
-        future = Future()
-        self._pending.put_nowait((factory, future))
-        return future
+        Returns:
+            A future completed after the replacement produces its first frame.
 
-    def decode(self, packet):
+        """
+        return self._pending.submit(factory)
+
+    @property
+    def switching(self) -> bool:
+        """Indicate a queued or running replacement."""
+        return self._candidate is not None or self._pending.waiting
+
+    @property
+    def stream(self) -> StreamInfo:
+        """Describe the active decoder, even while a candidate is starting."""
+        return self.current.stream
+
+    def flush(self) -> list[Frame]:
+        """Drain the active decoder.
+
+        Returns:
+            Buffered frames from the decoder that owns the output.
+
+        """
+        return self.current.flush()
+
+    def decode(self, packet: Packet) -> list[Frame]:
+        """Feed the current decoder until a candidate can take over.
+
+        Returns:
+            Decoded frames, excluding frames sent directly to the output callback.
+
+        """
         self._recovery.observe(packet)
         candidate_packet = packet
-        recovery = (
-            self._recovery.recover(packet)
-            if self._candidate is None and not self._pending.empty()
-            else None
-        )
-        if recovery is not None:
-            factory, future = self._pending.get_nowait()
-            if future.set_running_or_notify_cancel():
-                replacement = None
-                try:
-                    replacement = factory()
-                    replacement.native_output = getattr(self.current, "native_output", False)
-                    replacement.open()
-                except Exception as exc:
-                    if replacement is not None:
-                        replacement.close()
-                    future.set_exception(exc)
-                else:
-                    self._candidate = replacement, future, time.monotonic() + 3
-                    candidate_packet = recovery
+        if self._candidate is None and self._pending.waiting:
+            recovery = self._recovery.recover(packet)
+            if recovery is not None:
+                self._start_candidate()
+                candidate_packet = recovery
         if self._candidate is not None:
-            replacement, future, deadline = self._candidate
-            try:
-                if time.monotonic() >= deadline:
-                    raise DecodeError("等待新解码器首帧超时")
-                frames = replacement.decode(candidate_packet)
-            except Exception as exc:
-                self._candidate = None
-                replacement.close()
-                future.set_exception(exc)
-            else:
-                if frames:
-                    self._candidate = None
-                    callback = getattr(self.current, "output_callback", None)
-                    self.current.close()
-                    self.current = replacement
-                    if hasattr(replacement, "output_callback"):
-                        replacement.output_callback = callback
-                    future.set_result(None)
-                    if callback is None:
-                        return frames
-                    for frame in frames:
-                        callback(frame)
-                    return []
+            frames = self._try_candidate(self._candidate, candidate_packet)
+            # An empty list means the callback already received the new frames.
+            if frames is not None:
+                return frames
         return self.current.decode(packet)
 
-    def close(self):
-        self.current.close()
-        if self._candidate is not None:
-            replacement, future, _ = self._candidate
+    def _start_candidate(self) -> None:
+        update = self._pending.take()
+        if update is None:
+            return
+        factory, future = update
+        try:
+            replacement = self._open_candidate(factory)
+        except Exception as exc:
+            logger.debug("候选解码器打开失败", exc_info=True)
+            future.set_exception(exc)
+        else:
+            self._candidate = replacement, future, time.monotonic() + 3
+
+    def _open_candidate(self, factory: Callable[[], BaseDecoder]) -> BaseDecoder:
+        with media_resources() as resources:
+            replacement = factory()
+            resources.callback(replacement.close)
+            replacement.native_output = getattr(self.current, "native_output", False)
+            replacement.open()
+            resources.pop_all()
+        return replacement
+
+    def _try_candidate(self, candidate: _Candidate, packet: Packet) -> list[Frame] | None:
+        replacement, future, deadline = candidate
+        try:
+            self._check_deadline(deadline)
+            frames = replacement.decode(packet)
+        except Exception as exc:
+            logger.debug("候选解码器首帧失败", exc_info=True)
             self._candidate = None
-            replacement.close()
-            future.set_exception(DecodeError("解码器切换已停止"))
-        while not self._pending.empty():
-            _, future = self._pending.get_nowait()
-            future.cancel()
+            _discard_candidate(replacement, exc)
+            future.set_exception(exc)
+            return None
+        if not frames:
+            return None
+        self._candidate = None
+        callback: Callable[[Frame], None] | None = getattr(self.current, "output_callback", None)
+        try:
+            self._commit_candidate(replacement, callback)
+        except Exception as exc:
+            future.set_exception(exc)
+            raise
+        future.set_result(None)
+        if callback is None:
+            return frames
+        for frame in frames:
+            callback(frame)
+        return []
+
+    def _commit_candidate(
+        self,
+        replacement: BaseDecoder,
+        callback: Callable[[Frame], None] | None,
+    ) -> None:
+        with media_resources() as resources:
+            resources.callback(replacement.close)
+            if hasattr(replacement, "output_callback"):
+                replacement.output_callback = callback
+            self.current.close()
+            resources.pop_all()
+        self.current = replacement
+
+    @staticmethod
+    def _check_deadline(deadline: float) -> None:
+        if time.monotonic() >= deadline:
+            message = "等待新解码器首帧超时"
+            raise DecodeError(message)
+
+    def close(self) -> None:
+        """Close both decoders and cancel requests that have not started."""
+        self._pending.close()
+        with media_resources() as resources:
+            if self._candidate is not None:
+                replacement, future, _deadline = self._candidate
+                self._candidate = None
+                resources.callback(replacement.close)
+                future.set_exception(DecodeError("解码器切换已停止"))
+            self.current.close()
 
 
-def _process_diagnostics(codec) -> dict:
-    proc = codec._proc
-    if proc is None:
-        return dict(getattr(codec, "_diagnostics", {}))
-    exit_code = proc.poll()
-    if exit_code is not None and codec._stderr_thread is not None:
-        codec._stderr_thread.join(timeout=0.2)
-    return {"command": proc.args, "exit_code": exit_code, "stderr": list(codec._stderr_tail.copy())}
-
-
-START_CODE = b"\x00\x00\x01"
-START_CODE4 = b"\x00\x00\x00\x01"
-READ_CHUNK = 64 * 1024
-DEFAULT_DRAIN_TIMEOUT = 0.05
-NAL_AUD = 9
-
-
-# ---------------------------------------------------------------- 字节工具
-def unescape_nal(nal: bytes) -> bytes:
-    """去掉防竞争字节（00 00 03 -> 00 00）。"""
-    out = bytearray()
-    zeros = 0
-    for byte in nal:
-        if zeros >= 2 and byte == 0x03:
-            zeros = 0
-            continue
-        out.append(byte)
-        zeros = zeros + 1 if byte == 0 else 0
-    return bytes(out)
-
-
-def first_mb_in_slice(nal: bytes) -> int:
-    """解析 slice_header 的 first_mb_in_slice（ue(v)）；失败返回 -1。"""
-    if len(nal) < 2:
-        return -1
-    body = unescape_nal(nal[1:])
-    if not body:
-        return -1
-    head = int.from_bytes(body[:8].ljust(8, b"\x00"), "big")
-
-    leading = 0
-    while leading < 32 and not (head >> (63 - leading)) & 1:
-        leading += 1
-    if leading >= 32:
-        return -1
-
-    suffix = 0
-    for i in range(leading):
-        suffix = (suffix << 1) | ((head >> (63 - (leading + 1 + i))) & 1)
-    return (1 << leading) - 1 + suffix
-
-
-class AnnexBParser:
-    """流式 Annex-B 切分：管道里是连续字节流，不能假设一次 read 就是完整 NAL。"""
-
-    def __init__(self) -> None:
-        self._buf = bytearray()
-
-    def push(self, chunk: bytes) -> list[bytes]:
-        self._buf += chunk
-        buf = self._buf
-
-        starts: list[int] = []
-        cursor = 0
-        while True:
-            index = buf.find(START_CODE, cursor)
-            if index < 0:
-                break
-            starts.append(index)
-            cursor = index + 3
-
-        if len(starts) < 2:
-            return []
-
-        nals: list[bytes] = []
-        for i in range(len(starts) - 1):
-            begin = starts[i] + 3
-            end = starts[i + 1]
-            while end > begin and buf[end - 1] == 0:
-                end -= 1
-            if end > begin:
-                nals.append(bytes(buf[begin:end]))
-
-        del buf[: starts[-1]]
-        return nals
-
-    def flush(self) -> list[bytes]:
-        """EOF 时把最后一个 NAL 也交出来。
-
-        没有后续起始码就无法判定上一个 NAL 的结尾；漏掉它会让最后一帧少一个
-        slice，解码侧报 corrupt frame。
-        """
-        buf = self._buf
-        if not buf:
-            return []
-        index = buf.find(START_CODE)
-        if index < 0:
-            self._buf = bytearray()
-            return []
-
-        begin = index + 3
-        end = len(buf)
-        while end > begin and buf[end - 1] == 0:
-            end -= 1
-        self._buf = bytearray()
-        return [bytes(buf[begin:end])] if end > begin else []
-
-
-class AccessUnitSplitter:
-    """把 NAL 聚成访问单元（一帧一个 AU）。
-
-    有 AUD（NAL 9）时以 AUD 为界；没有时按「新的 slice 且 first_mb_in_slice==0」
-    判定新 AU 开始。硬件编码器不一定插 AUD，两条规则都要有。
-    """
-
-    def __init__(self) -> None:
-        self._current = bytearray()
-        self._has_vcl = False
-
-    def push(self, nal: bytes) -> list[bytes]:
-        nal_type = nal[0] & 0x1F
-        is_vcl = 1 <= nal_type <= 5
-
-        boundary = False
-        if nal_type == NAL_AUD and self._current:
-            boundary = True
-        elif is_vcl and self._has_vcl and first_mb_in_slice(nal) == 0:
-            boundary = True
-
-        out: list[bytes] = []
-        if boundary:
-            out.append(self._take())
-
-        self._current += START_CODE4 + nal
-        if is_vcl:
-            self._has_vcl = True
-        return out
-
-    def take(self) -> bytes | None:
-        return self._take() if self._current else None
-
-    def _take(self) -> bytes:
-        data = bytes(self._current)
-        self._current.clear()
-        self._has_vcl = False
-        return data
+def _discard_candidate(decoder: BaseDecoder, failure: Exception) -> None:
+    try:
+        decoder.close()
+    except Exception as cleanup:
+        logger.debug("候选解码器释放失败", exc_info=True)
+        failure.add_note(f"释放候选解码器失败: {cleanup!r}")
 
 
 # ---------------------------------------------------------------- 接口
-class BaseEncoder(ABC):
-    """编码器：一实例一 worker，禁止跨线程共享。"""
+class _Codec(ABC):
+    """A backend owned by a single media worker."""
 
     name: str = ""
     codec: str = ""
     hardware: bool = False
 
     def __init__(self, stream: StreamInfo) -> None:
+        """Bind the stream without allocating backend resources."""
         self.stream = stream
         self._opened = False
 
-    @classmethod
-    def available(cls, ffmpeg_path: str = "ffmpeg") -> bool:
-        """运行期可用性；后端不可用时由注册表回退。"""
-        return True
-
     @abstractmethod
     def open(self) -> None:
-        """分配后端资源；失败抛 ``CodecOpenError``。"""
+        """Allocate backend resources or raise ``CodecOpenError`` on failure."""
+
+    def close(self) -> None:
+        """Mark the backend closed after releasing its resources."""
+        self._opened = False
+
+    def __enter__(self) -> Self:
+        """Open this backend for the duration of the worker's context.
+
+        Returns:
+            The opened backend.
+
+        """
+        self.open()
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        """Close the backend without suppressing worker errors."""
+        self.close()
+
+
+class BaseEncoder(_Codec):
+    """Encode frames on a single worker without sharing state across threads."""
 
     @abstractmethod
     def encode(self, frame: Frame) -> list[Packet]:
-        """送入一帧，返回当前可输出的包（可能为空）。"""
+        """Submit one frame and return any packets currently available."""
 
     @abstractmethod
     def flush(self) -> list[Packet]:
-        """冲刷内部缓冲，返回剩余包（结尾调用一次）。"""
-
-    def close(self) -> None:
-        self._opened = False
-
-    def __enter__(self) -> "BaseEncoder":
-        self.open()
-        return self
-
-    def __exit__(self, *exc_info) -> None:
-        self.close()
+        """Drain remaining packets once at the end of the stream."""
 
 
-class BaseDecoder(ABC):
-    """解码器：一实例一 worker。"""
+class BaseDecoder(_Codec):
+    """Decode packets on a single worker."""
 
-    name: str = ""
-    codec: str = ""
-    hardware: bool = False
-
-    def __init__(self, stream: StreamInfo) -> None:
-        self.stream = stream
-        self._opened = False
-
-    @classmethod
-    def available(cls, ffmpeg_path: str = "ffmpeg") -> bool:
-        return True
-
-    @abstractmethod
-    def open(self) -> None:
-        """分配后端资源；失败抛 ``CodecOpenError``。"""
+    # Optional hooks: keep hasattr checks meaningful for decoders without them.
+    native_output: bool
+    output_callback: Callable[[Frame], None] | None
 
     @abstractmethod
     def decode(self, packet: Packet) -> list[Frame]:
-        """送入一个包，返回当前可输出的帧（可能为空）。"""
+        """Submit one packet and return any frames currently available."""
 
     @abstractmethod
     def flush(self) -> list[Frame]:
-        """冲刷内部缓冲，返回剩余帧（结尾调用一次）。"""
-
-    def close(self) -> None:
-        self._opened = False
-
-    def __enter__(self) -> "BaseDecoder":
-        self.open()
-        return self
-
-    def __exit__(self, *exc_info) -> None:
-        self.close()
+        """Drain remaining frames once at the end of the stream."""
 
 
 # ---------------------------------------------------------------- 通用后端
-class FfmpegEncoderBase(BaseEncoder):
-    """基于 ffmpeg 子进程的视频编码器基类。
+class _FfmpegBackend(_Codec):
+    """Own one process and its output readers for either video direction."""
+
+    def __init__(self, stream: StreamInfo, config: VideoEncodeConfig | None = None) -> None:
+        """Reserve no OS resources until the worker opens the codec."""
+        super().__init__(stream)
+        self.config = config or VideoEncodeConfig()
+        self._proc: MediaProcess | None = None
+        self._diagnostics: _Diagnostics = {}
+        self._reader: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
+        self._stderr_tail: deque[str] = deque(maxlen=40)
+        self._reader_error: str | None = None
+
+    @staticmethod
+    def _probe(ffmpeg_path: str) -> ProbeResult:
+        probe = import_module(".probe", __package__)
+        result: ProbeResult = probe.probe_ffmpeg(ffmpeg_path)
+        return result
+
+    @property
+    def process(self) -> MediaProcess | None:
+        """The active child, available to the validation watchdog during startup."""
+        return self._proc
+
+    def _check_closed(self) -> None:
+        if self._proc is not None:
+            message = "FFmpeg 进程已启动"
+            raise CodecOpenError(message)
+        check_codec_readers(self._reader, self._stderr_thread)
+
+    def _start_process(self, cmd: list[str]) -> None:
+        logger.debug("启动 FFmpeg 后端(%s): %s", self.name, " ".join(cmd))
+        self._diagnostics = {"command": cmd, "exit_code": None}
+        self._stderr_tail.clear()
+        self._reader_error = None
+        try:
+            proc = open_media_process(cmd, mode="codec")
+        except (OSError, ValueError) as exc:
+            message = "无法启动 ffmpeg，请检查 encode.ffmpeg_path"
+            raise CodecOpenError(message, detail=str(exc)) from exc
+
+        self._proc = proc
+        with media_resources() as resources:
+            resources.callback(self.close)
+            self._reader, self._stderr_thread = codec_readers(
+                proc,
+                f"{self.name}-",
+                self._read_loop,
+                self._stderr_tail,
+            )
+            self._stderr_thread.start()
+            self._reader.start()
+            self._opened = True
+            resources.pop_all()
+
+    @abstractmethod
+    def _read_loop(self, stdout: IO[bytes]) -> None:
+        """Read the selected codec's output format until EOF."""
+
+    def stderr_text(self) -> str:
+        """Collect bounded error details for a codec failure.
+
+        Returns:
+            Recent diagnostic lines or an explicit indication of empty output.
+
+        """
+        return " | ".join(self._stderr_tail.copy()) or "无 stderr 输出"
+
+    def diagnostics(self) -> _Diagnostics:
+        """Inspect FFmpeg without consuming its output.
+
+        Returns:
+            The live command, exit code and stderr tail, or the saved shutdown snapshot.
+
+        """
+        snapshot = self._diagnostics.copy()
+        if (proc := self._proc) is not None:
+            code = proc.poll()
+            reader = self._stderr_thread
+            if code is not None and reader is not None and reader.ident is not None:
+                reader.join(timeout=0.2)
+            snapshot.update(exit_code=code, stderr=list(self._stderr_tail.copy()))
+        return snapshot
+
+    def _finish_output(self, proc: MediaProcess) -> None:
+        close_input(proc)
+        if self._reader is not None:
+            self._reader.join(timeout=10)
+            if self._reader.is_alive():
+                self._reader_error = "等待 FFmpeg 输出结束超时"
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=2)
+
+    def close(self) -> None:
+        """Stop writers, let readers drain, then retain the final process diagnostics."""
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        self._opened = False
+        readers = self._reader, self._stderr_thread
+        try:
+            close_device_process(proc, capture=False, timeout=5, readers=readers, join_timeout=2)
+        finally:
+            self._diagnostics.update(exit_code=proc.poll(), stderr=list(self._stderr_tail.copy()))
+
+
+class FfmpegEncoderBase(_FfmpegBackend, BaseEncoder):
+    """Encode video through an FFmpeg subprocess.
 
     ``Frame -> rawvideo -> ffmpeg -> Annex-B / IVF 分帧 -> Packet``
 
@@ -364,26 +424,44 @@ class FfmpegEncoderBase(BaseEncoder):
     #: 额外的固定参数，例如 ``(("-x264-params", "aud=1:repeat-headers=1"),)``
     private_params: tuple[tuple[str, str], ...] = ()
 
+    @classmethod
+    def available(cls, ffmpeg_path: str = "ffmpeg") -> bool:
+        """Check hardware implementations against the selected FFmpeg build.
+
+        Returns:
+            True for software backends or an advertised hardware interface.
+
+        """
+        if not cls.hardware:
+            return True
+        return cls._probe(ffmpeg_path).has_encoder(cls.ffmpeg_encoder)
+
     def __init__(
         self,
         stream: StreamInfo,
         config: VideoEncodeConfig | None = None,
     ) -> None:
-        super().__init__(stream)
-        self.config = config or VideoEncodeConfig()
-        self._proc: subprocess.Popen[bytes] | None = None
-        self._out: "queue.Queue[Packet]" = queue.Queue()
+        """Prepare per-worker queues and timing state before starting FFmpeg."""
+        super().__init__(stream, config)
+        # The AMF reader wakes a blocked encoder with None on demux failure.
+        self._out: queue.Queue[Packet | None] = queue.Queue()
         self._pts_lock = threading.Lock()
         self._pending_pts: deque[int] = deque()
-        self._reader: threading.Thread | None = None
-        self._stderr_thread: threading.Thread | None = None
-        self._stderr_tail: deque[str] = deque(maxlen=40)
-        self._reader_error: str | None = None
         self._timestamp = Timebase.mpegts()
+        self._input_format = PixelFormat.BGRA.av_name
+
+    def _raw_format(self) -> str:
+        layout = str(self.stream.metadata.get("pixel_format", "bgra"))
+        return PixelFormat(layout).av_name if layout in {"rgb", "bgr"} else layout
 
     # ---- 参数 ----
     def video_args(self) -> list[str]:
-        """``-c:v`` 及之后的编码参数。"""
+        """Build the codec-specific part of the FFmpeg command.
+
+        Returns:
+            Arguments starting at ``-c:v``, including the output pixel format.
+
+        """
         cfg = self.config
         args = [
             "-c:v",
@@ -409,7 +487,12 @@ class FfmpegEncoderBase(BaseEncoder):
         return args
 
     def stream_format(self) -> str:
-        """输出基本流格式（决定 ffmpeg 的 ``-f``）。"""
+        """Choose the elementary stream format consumed by the framer.
+
+        Returns:
+            The FFmpeg output format for ``-f``.
+
+        """
         return {
             CodecId.H264.value: "h264",
             CodecId.H265.value: "hevc",
@@ -418,26 +501,33 @@ class FfmpegEncoderBase(BaseEncoder):
 
     # ---- 生命周期 ----
     def open(self) -> None:
+        """Start the encoder and its output readers.
+
+        Raises:
+            CodecOpenError: The input dimensions are invalid or FFmpeg cannot start.
+
+        """
+        self._check_closed()
         cfg = self.config
         width, height = self.stream.width, self.stream.height
         if width <= 0 or height <= 0:
-            raise CodecOpenError(f"编码器缺少有效分辨率: {width}x{height}")
+            message = f"编码器缺少有效分辨率: {width}x{height}"
+            raise CodecOpenError(message)
 
         fps = self.stream.framerate or 30.0
-        input_pix_fmt = str(self.stream.metadata.get("pixel_format", "bgra"))
+        self._input_format = self._raw_format()
 
         cmd = [
-            resolve_ffmpeg_path(cfg.ffmpeg_path),
+            _resolve_ffmpeg_path(cfg.ffmpeg_path),
             "-hide_banner",
             "-loglevel",
             "error",
             "-nostdin",
             *self.device_args(),
-            *(["-vaapi_device", "/dev/dri/renderD128"] if self.name.endswith("_vaapi") else []),
             "-f",
             "rawvideo",
             "-pix_fmt",
-            input_pix_fmt,
+            self._input_format,
             "-video_size",
             f"{width}x{height}",
             "-framerate",
@@ -450,118 +540,109 @@ class FfmpegEncoderBase(BaseEncoder):
             self.stream_format(),
             "pipe:1",
         ]
-        logger.debug("启动编码后端(%s): %s", self.name, " ".join(cmd))
-        self._diagnostics = {"command": cmd, "exit_code": None}
-        self._stderr_tail.clear()
-        try:
-            self._proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except OSError as exc:
-            raise CodecOpenError(
-                "无法启动 ffmpeg，请检查 encode.ffmpeg_path", detail=str(exc)
-            ) from exc
-
-        self._reader = threading.Thread(
-            target=self._read_loop, name=f"{self.name}-out", daemon=True
-        )
-        self._reader.start()
-        self._stderr_thread = threading.Thread(
-            target=self._stderr_loop, name=f"{self.name}-err", daemon=True
-        )
-        self._stderr_thread.start()
-        self._opened = True
-
-    def diagnostics(self) -> dict:
-        return _process_diagnostics(self)
+        self._pending_pts.clear()
+        if not self._out.empty():
+            self._out = queue.Queue()
+        self._start_process(cmd)
 
     def device_args(self) -> list[str]:
-        return []
+        """Select a device before the raw input is opened.
 
-    def close(self) -> None:
-        proc = self._proc
-        if proc is None:
-            self._opened = False
-            return
-        self._diagnostics = self.diagnostics()
-        try:
-            if proc.stdin and not proc.stdin.closed:
-                proc.stdin.close()
-        except (BrokenPipeError, OSError):
-            pass
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
-        for thread in (self._reader, self._stderr_thread):
-            if thread is not None:
-                thread.join(timeout=2)
-        for stream in (proc.stdout, proc.stderr):
-            if stream is not None:
-                stream.close()
-        self._proc = None
-        self._opened = False
+        Returns:
+            The render node for VA-API, otherwise no device arguments.
+
+        """
+        if self.name.endswith("_vaapi"):
+            return ["-vaapi_device", "/dev/dri/renderD128"]
+        return []
 
     # ---- 主路径 ----
     def encode(self, frame: Frame) -> list[Packet]:
-        if self._proc is None or self._proc.stdin is None:
-            raise EncodeError("编码器尚未打开")
+        """Write a raw frame and collect ready output without blocking on a packet.
 
-        if frame.is_video and (
-            frame.width != self.stream.width or frame.height != self.stream.height
+        Returns:
+            Packets already emitted by the reader.
+
+        Raises:
+            EncodeError: The encoder is closed, dimensions differ or the pipe failed.
+
+        """
+        proc = self._proc
+        if proc is None or proc.stdin is None:
+            message = "编码器尚未打开"
+            raise EncodeError(message)
+
+        if (
+            not frame.is_video
+            or frame.width != self.stream.width
+            or frame.height != self.stream.height
         ):
+            message = "帧尺寸与编码器配置不一致"
             raise EncodeError(
-                "帧尺寸与编码器配置不一致",
+                message,
                 detail=f"{frame.width}x{frame.height} != {self.stream.width}x{self.stream.height}",
             )
+
+        if (frame.pixel_format or PixelFormat.BGRA).av_name != self._input_format:
+            message = "帧像素格式与编码器配置不一致"
+            raise EncodeError(message, detail=f"{frame.pixel_format} != {self._input_format}")
 
         with self._pts_lock:
             self._pending_pts.append(frame.rescaled_pts(self._timestamp))
 
         try:
-            write_all(self._proc.stdin, bytes(frame.data))
-        except (BrokenPipeError, OSError) as exc:
-            raise EncodeError(
-                "编码进程异常退出", detail=f"{exc}; stderr: {self._stderr_text()}"
-            ) from exc
+            write_video_frame(proc.stdin, frame)
+        except (OSError, ValueError) as exc:
+            with self._pts_lock:
+                self._pending_pts.pop()
+            message = str(exc) if isinstance(exc, ValueError) else "编码进程异常退出"
+            raise EncodeError(message, detail=f"{exc}; stderr: {self.stderr_text()}") from exc
 
         return self._drain()
 
     def flush(self) -> list[Packet]:
-        proc = self._proc
-        if proc is None:
+        """Signal EOF and wait for delayed encoder output.
+
+        Returns:
+            Remaining packets in output order.
+
+        Raises:
+            EncodeError: The output reader failed.
+
+        """
+        if self._proc is None:
             return []
-        finish_input(proc.stdin, self._reader)
-        if self._stderr_thread is not None:
-            self._stderr_thread.join(timeout=2)
+        self._finish_output(self._proc)
 
         output = self._drain()
         if self._reader_error:
-            raise EncodeError(self._reader_error, detail=self._stderr_text())
+            raise EncodeError(self._reader_error, detail=self.stderr_text())
         return output
 
     # ---- 内部 ----
     def _drain(self) -> list[Packet]:
-        return drain_packets(self._out)
+        output: list[Packet] = []
+        failed = False
+        while True:
+            try:
+                packet = self._out.get_nowait()
+            except queue.Empty:
+                break
+            if packet is None:
+                failed = True
+            else:
+                output.append(packet)
+        if failed:
+            message = "AMF 编码进程已退出"
+            raise EncodeError(message, detail=self.stderr_text())
+        return output
 
-    def _read_loop(self) -> None:
-        assert self._proc is not None and self._proc.stdout is not None
-        from .framing import VideoFramer
-
+    def _read_loop(self, stdout: IO[bytes]) -> None:
         framer = VideoFramer(self.codec)
         frame_duration = self._timestamp.ticks(1.0 / (self.stream.framerate or 30.0))
 
         try:
-            while True:
-                chunk = self._proc.stdout.read(READ_CHUNK)
-                if not chunk:
-                    break
+            while chunk := stdout.read(READ_CHUNK):
                 for access_unit in framer.push(chunk):
                     self._emit(access_unit, frame_duration)
             for access_unit in framer.flush():
@@ -569,13 +650,6 @@ class FfmpegEncoderBase(BaseEncoder):
         except Exception as exc:  # 读线程内异常留给 flush 抛出
             self._reader_error = f"读取编码输出失败: {exc}"
             logger.exception("%s 输出读取失败", self.name)
-
-    def _stderr_loop(self) -> None:
-        assert self._proc is not None and self._proc.stderr is not None
-        for raw in iter(self._proc.stderr.readline, b""):
-            line = raw.decode("utf-8", "replace").strip()
-            if line:
-                self._stderr_tail.append(line)
 
     def _emit(self, access_unit: bytes, duration: int) -> None:
         with self._pts_lock:
@@ -589,24 +663,38 @@ class FfmpegEncoderBase(BaseEncoder):
                 dts=pts,
                 duration=duration,
                 stream_id=self.stream.stream_id,
-            )
+            ),
         )
-
-    def _stderr_text(self) -> str:
-        return " | ".join(self._stderr_tail.copy()) or "无 stderr 输出"
 
 
 class FfmpegAmfEncoder(FfmpegEncoderBase):
     """Device-bound AMF fallback with one framed output packet per input frame."""
 
-    def __init__(self, stream, config, adapter_index):
+    def __init__(
+        self,
+        stream: StreamInfo,
+        config: VideoEncodeConfig,
+        adapter_index: int,
+    ) -> None:
+        """Bind the adapter selected by the AMF route probe."""
         super().__init__(stream, config)
         self.adapter_index = adapter_index
         self.force_keyframe = False
         self.target_bitrate = config.bitrate_kbps * 1000
         self._sent_frame = False
 
-    def device_args(self):
+    @override
+    def _raw_format(self) -> str:
+        return PixelFormat.BGRA.av_name
+
+    @override
+    def device_args(self) -> list[str]:
+        """Bind uploads to the probed adapter.
+
+        Returns:
+            D3D11 initialization and filter device arguments.
+
+        """
         return [
             "-init_hw_device",
             f"d3d11va=amf_gpu:{self.adapter_index}",
@@ -614,59 +702,70 @@ class FfmpegAmfEncoder(FfmpegEncoderBase):
             "amf_gpu",
         ]
 
-    def video_args(self):
+    def video_args(self) -> list[str]:
+        """Adapt the encoder arguments for framed AMF output.
+
+        Returns:
+            Upload, rate control and per-packet flushing arguments.
+
+        """
         args = super().video_args()
         args[args.index("-pix_fmt") + 1] = "d3d11"
         args[args.index("-b:v") + 1] = str(
-            min(self.target_bitrate, self.config.bitrate_kbps * 1000)
+            min(self.target_bitrate, self.config.bitrate_kbps * 1000),
         )
         if self.config.on_demand_keyframes:
             args[args.index("-g") + 1] = str(2**31 - 1)
         return ["-vf", "format=nv12,hwupload", *args, "-flush_packets", "1", "-write_index", "0"]
 
-    def stream_format(self):
+    @override
+    def stream_format(self) -> str:
+        """Preserve packet boundaries for immediate output.
+
+        Returns:
+            The NUT container name used by the reader.
+
+        """
         return "nut"
 
-    def encode(self, frame):
+    def encode(self, frame: Frame) -> list[Packet]:
+        """Restart on a requested refresh and wait for the current frame.
+
+        Returns:
+            Output packets including the submitted frame.
+
+        Raises:
+            EncodeError: No packet arrived in time or the reader exited.
+
+        """
         if self.force_keyframe and self._sent_frame:
             self.close()
-            self._out = queue.Queue()
-            self._pending_pts.clear()
-            self._reader_error = None
             self.open()
         self.force_keyframe = False
         self._sent_frame = True
-        image = frame.to_av().to_ndarray(format="bgra")
-        output = super().encode(
-            frame.with_data(
-                memoryview(image), linesize=frame.width * 4, pixel_format=PixelFormat.BGRA
-            )
-        )
+        output = super().encode(frame.bgra())
         if output:
             return output
         try:
             packet = self._out.get(timeout=2)
         except queue.Empty as exc:
-            raise EncodeError("AMF 编码未输出当前帧", detail=self._stderr_text()) from exc
+            message = "AMF 编码未输出当前帧"
+            raise EncodeError(message, detail=self.stderr_text()) from exc
         if packet is None:
-            raise EncodeError("AMF 编码进程已退出", detail=self._stderr_text())
+            message = "AMF 编码进程已退出"
+            raise EncodeError(message, detail=self.stderr_text())
         return [packet]
 
-    def _drain(self):
-        packets = super()._drain()
-        if any(packet is None for packet in packets):
-            raise EncodeError("AMF 编码进程已退出", detail=self._stderr_text())
-        return packets
-
-    def _read_loop(self):
-        import av
+    def _read_loop(self, stdout: IO[bytes]) -> None:
+        av = import_module("av")
 
         class Pipe:
-            read = staticmethod(self._proc.stdout.read)
+            read = staticmethod(stdout.read)
 
         try:
             with av.open(
                 Pipe(),
+                mode="r",
                 format="nut",
                 buffer_size=4096,
                 options={
@@ -675,31 +774,35 @@ class FfmpegAmfEncoder(FfmpegEncoderBase):
                     "fpsprobesize": "0",
                 },
             ) as container:
-                stream = container.streams.video[0]
-                headers = stream.codec_context.extradata or b""
-                for packet in container.demux(stream):
-                    if not packet.size:
-                        continue
-                    with self._pts_lock:
-                        pts = self._pending_pts.popleft()
-                    data = (headers if packet.is_keyframe else b"") + bytes(packet)
-                    self._out.put(
-                        Packet(
-                            data=data,
-                            codec=self.stream.codec,
-                            pts=pts,
-                            dts=pts,
-                            timebase=self._timestamp,
-                            keyframe=packet.is_keyframe,
-                        )
-                    )
+                self._demux_packets(container)
         except Exception as exc:
+            logger.debug("AMF 编码输出读取失败", exc_info=True)
             self._reader_error = str(exc)
             self._out.put(None)
 
+    def _demux_packets(self, container: InputContainer) -> None:
+        stream = container.streams.video[0]
+        headers = stream.codec_context.extradata or b""
+        for packet in container.demux(stream):
+            if not packet.size:
+                continue
+            with self._pts_lock:
+                pts = self._pending_pts.popleft()
+            data = (headers if packet.is_keyframe else b"") + bytes(packet)
+            self._out.put(
+                Packet(
+                    data=data,
+                    codec=self.stream.codec,
+                    pts=pts,
+                    dts=pts,
+                    timebase=self._timestamp,
+                    keyframe=packet.is_keyframe,
+                ),
+            )
 
-class FfmpegDecoderBase(BaseDecoder):
-    """基于 ffmpeg 子进程的视频解码器基类。
+
+class FfmpegDecoderBase(_FfmpegBackend, BaseDecoder):
+    """Decode video through an FFmpeg subprocess.
 
     ``Packet(Annex-B / OBU) -> ffmpeg -> rawvideo -> Frame``
 
@@ -713,6 +816,20 @@ class FfmpegDecoderBase(BaseDecoder):
     input_format: str = "h264"
     #: 额外输入参数（例如硬件解码需要的 ``-hwaccel``）
     input_args: tuple[str, ...] = ()
+
+    @classmethod
+    def available(cls, ffmpeg_path: str = "ffmpeg") -> bool:
+        """Check hardware implementations against the selected FFmpeg build.
+
+        Returns:
+            True for software backends or an advertised hardware interface.
+
+        """
+        if not cls.hardware:
+            return True
+        # VA-API probes the hardware backend but invokes the generic decoder.
+        return cls._probe(ffmpeg_path).has_decoder(cls.name)
+
     #: 输出侧滤镜链，例如 VA-API 的 ``("hwdownload", "format=bgra")``：
     #: 硬件解码出来的是显存帧，必须显式下载到 CPU 才能交给 ``Frame``
     video_filters: tuple[str, ...] = ()
@@ -722,29 +839,32 @@ class FfmpegDecoderBase(BaseDecoder):
         stream: StreamInfo,
         config: VideoEncodeConfig | None = None,
     ) -> None:
-        super().__init__(stream)
-        self.config = config or VideoEncodeConfig()
-        self._proc: subprocess.Popen[bytes] | None = None
-        self._frames: "queue.Queue[Frame]" = queue.Queue(maxsize=1 if self.config.realtime else 0)
+        """Prepare per-worker queues and timing state before starting FFmpeg."""
+        super().__init__(stream, config)
+        self._frames: queue.Queue[Frame] = queue.Queue(maxsize=1 if self.config.realtime else 0)
         self._pts_lock = threading.Lock()
         self._pending_pts: deque[tuple[int, float]] = deque()
         self._output_ready = threading.Condition(self._pts_lock)
         self._aborted = False
         self._max_pending_frames = 4
-        self._reader: threading.Thread | None = None
-        self._stderr_thread: threading.Thread | None = None
-        self._stderr_tail: deque[str] = deque(maxlen=40)
-        self._reader_error: str | None = None
         self._frame_size = 0
         self._timebase = Timebase.mpegts()
-        self.output_callback = None
+        self.output_callback: Callable[[Frame], None] | None = None
         self.output_wait_ms: deque[float] = deque(maxlen=4096)
-        self._discard_before_pts = None
+        self._discard_before_pts: int | None = None
 
     def open(self) -> None:
+        """Start the decoder and its fixed-size BGRA output reader.
+
+        Raises:
+            CodecOpenError: The output dimensions are invalid or FFmpeg cannot start.
+
+        """
+        self._check_closed()
         width, height = self.stream.width, self.stream.height
         if width <= 0 or height <= 0:
-            raise CodecOpenError(f"解码器缺少有效分辨率: {width}x{height}")
+            message = f"解码器缺少有效分辨率: {width}x{height}"
+            raise CodecOpenError(message)
         self._frame_size = width * height * 4
         self._timebase = Timebase.mpegts()
 
@@ -772,7 +892,7 @@ class FfmpegDecoderBase(BaseDecoder):
             else []
         )
         cmd = [
-            resolve_ffmpeg_path(self.config.ffmpeg_path),
+            _resolve_ffmpeg_path(self.config.ffmpeg_path),
             "-hide_banner",
             "-loglevel",
             "error",
@@ -796,114 +916,100 @@ class FfmpegDecoderBase(BaseDecoder):
             "bgra",
             "pipe:1",
         ]
-        logger.debug("启动解码后端(%s): %s", self.name, " ".join(cmd))
-        self._diagnostics = {"command": cmd, "exit_code": None}
-        self._stderr_tail.clear()
-        try:
-            self._proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except OSError as exc:
-            raise CodecOpenError(
-                "无法启动 ffmpeg，请检查 encode.ffmpeg_path", detail=str(exc)
-            ) from exc
+        self._reset_output()
+        self._start_process(cmd)
 
-        self._reader = threading.Thread(
-            target=self._read_loop, name=f"{self.name}-out", daemon=True
-        )
-        self._reader.start()
-        self._stderr_thread = threading.Thread(
-            target=self._stderr_loop, name=f"{self.name}-err", daemon=True
-        )
-        self._stderr_thread.start()
-        self._opened = True
+    def _reset_output(self) -> None:
+        self._pending_pts.clear()
+        if self._reader is not None:
+            self.output_wait_ms = deque(maxlen=self.output_wait_ms.maxlen)
+        if not self._frames.empty():
+            self._frames = queue.Queue(maxsize=self._frames.maxsize)
+        self._aborted = False
+        self._discard_before_pts = None
 
     def decode(self, packet: Packet) -> list[Frame]:
-        if self._proc is None or self._proc.stdin is None:
-            raise DecodeError("解码器尚未打开")
-        if self._reader_error:
-            raise DecodeError(self._reader_error, detail=self._stderr_text())
+        """Submit one packet, limiting in-flight frames in realtime mode.
 
-        with self._output_ready:
-            if self.config.realtime and len(self._pending_pts) >= self._max_pending_frames:
-                ready = self._output_ready.wait_for(
-                    lambda: len(self._pending_pts) < self._max_pending_frames
-                    or self._aborted
-                    or self._reader_error,
-                    timeout=5,
-                )
-                if not ready or self._aborted or self._reader_error:
-                    raise DecodeError("解码输出停滞或已停止", detail=self._stderr_text())
-            self._pending_pts.append((packet.pts or 0, time.perf_counter()))
+        Returns:
+            Ready frames not delivered through the callback.
+
+        Raises:
+            DecodeError: The decoder is unavailable, stalled or stopped.
+
+        """
+        proc = self._proc
+        if proc is None or proc.stdin is None:
+            message = "解码器尚未打开"
+            raise DecodeError(message)
+        if self._reader_error:
+            raise DecodeError(self._reader_error, detail=self.stderr_text())
+
+        self._queue_pts(packet.pts)
 
         try:
-            write_all(self._proc.stdin, bytes(packet.data))
-        except (BrokenPipeError, OSError) as exc:
-            raise DecodeError(
-                "解码进程异常退出", detail=f"{exc}; stderr: {self._stderr_text()}"
-            ) from exc
+            write_all(proc.stdin, packet.data)
+        except (OSError, ValueError) as exc:
+            message = "解码进程异常退出"
+            raise DecodeError(message, detail=f"{exc}; stderr: {self.stderr_text()}") from exc
 
         return self._drain(wait=None if self.config.realtime else DEFAULT_DRAIN_TIMEOUT)
 
     def flush(self) -> list[Frame]:
-        proc = self._proc
-        if proc is None:
+        """Signal EOF and wait for delayed decoder output.
+
+        Returns:
+            Frames still in the output queue.
+
+        Raises:
+            DecodeError: The output reader failed.
+
+        """
+        if self._proc is None:
             return []
-        finish_input(proc.stdin, self._reader)
+        self._finish_output(self._proc)
 
         frames = self._drain(wait=None)
         if self._reader_error:
-            raise DecodeError(self._reader_error, detail=self._stderr_text())
+            raise DecodeError(self._reader_error, detail=self.stderr_text())
         return frames
 
     def abort(self) -> None:
+        """Wake blocked producers and request immediate process termination."""
         with self._output_ready:
             self._aborted = True
             self._output_ready.notify_all()
         proc = self._proc
         if proc is not None and proc.poll() is None:
-            try:
+            with suppress(OSError):
                 proc.terminate()
-            except OSError:
-                pass
 
     def reset(self, packet: Packet) -> None:
+        """Discard delayed output preceding the supplied recovery point."""
         # The supplied SPS/PPS + IDR (or sequence header + keyframe) resets the
         # codec's reference state in-band. Keep the process and its startup cost.
         self._discard_before_pts = packet.pts
 
-    def diagnostics(self) -> dict:
-        return _process_diagnostics(self)
-
-    def close(self) -> None:
-        proc = self._proc
-        if proc is not None:
-            self._diagnostics = self.diagnostics()
-            try:
-                if proc.stdin and not proc.stdin.closed:
-                    proc.stdin.close()
-            except (BrokenPipeError, OSError):
-                pass
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-            for thread in (self._reader, self._stderr_thread):
-                if thread is not None:
-                    thread.join(timeout=2)
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    stream.close()
-        self._proc = None
-        self._opened = False
-
     # ---- 内部 ----
+    def _queue_pts(self, pts: int | None) -> None:
+        with self._output_ready:
+            if self._aborted:
+                message = "解码已停止"
+                raise DecodeError(message)
+            if self.config.realtime and len(self._pending_pts) >= self._max_pending_frames:
+                ready = self._output_ready.wait_for(self._can_submit_or_stopped, timeout=5)
+                if not ready or self._aborted or self._reader_error:
+                    message = "解码输出停滞或已停止"
+                    raise DecodeError(message, detail=self.stderr_text())
+            self._pending_pts.append((pts or 0, time.perf_counter()))
+
+    def _can_submit_or_stopped(self) -> bool:
+        return (
+            len(self._pending_pts) < self._max_pending_frames
+            or self._aborted
+            or bool(self._reader_error)
+        )
+
     def _drain(self, wait: float | None) -> list[Frame]:
         frames: list[Frame] = []
         while True:
@@ -935,49 +1041,38 @@ class FfmpegDecoderBase(BaseDecoder):
             stream_id=self.stream.stream_id,
         )
 
-    def _read_loop(self) -> None:
-        assert self._proc is not None and self._proc.stdout is not None
-        stdout = self._proc.stdout
-        buf = bytearray(self._frame_size)
-        offset = 0
+    def _read_loop(self, stdout: IO[bytes]) -> None:
         try:
-            while True:
-                size = stdout.readinto(memoryview(buf)[offset:])
-                if not size:
-                    break
-                offset += size
-                if offset == self._frame_size:
-                    frame = self._build_frame(bytes(buf))
-                    offset = 0
-                    if (
-                        self._discard_before_pts is not None
-                        and frame.pts < self._discard_before_pts
-                    ):
-                        continue
-                    if self.output_callback is not None:
-                        self.output_callback(frame)
-                    else:
-                        while True:
-                            try:
-                                self._frames.put_nowait(frame)
-                                break
-                            except queue.Full:
-                                try:
-                                    self._frames.get_nowait()
-                                except queue.Empty:
-                                    pass
+            self._read_frames(stdout)
         except Exception as exc:
             self._reader_error = f"读取解码输出失败: {exc}"
             logger.exception("%s 解码输出读取失败", self.name)
             with self._output_ready:
                 self._output_ready.notify_all()
 
-    def _stderr_loop(self) -> None:
-        assert self._proc is not None and self._proc.stderr is not None
-        for raw in iter(self._proc.stderr.readline, b""):
-            line = raw.decode("utf-8", "replace").strip()
-            if line:
-                self._stderr_tail.append(line)
+    def _read_frames(self, pipe: IO[bytes]) -> None:
+        # Only the fixed-size rawvideo reader can wait for a full frame. Read directly
+        # into the returned bytes instead of copying each frame out of a scratch buffer.
+        with BufferedReader(cast("FileIO", pipe)) as stdout:
+            while not pipe.closed and (data := stdout.read(self._frame_size)):
+                if len(data) != self._frame_size:
+                    if self._aborted:
+                        return
+                    message = f"解码输出帧不完整: {len(data)}/{self._frame_size} 字节"
+                    raise EOFError(message)
+                self._deliver_frame(self._build_frame(data))
 
-    def _stderr_text(self) -> str:
-        return " | ".join(self._stderr_tail.copy()) or "无 stderr 输出"
+    def _deliver_frame(self, frame: Frame) -> None:
+        if self._discard_before_pts is not None and frame.pts < self._discard_before_pts:
+            return
+        if self.output_callback is not None:
+            self.output_callback(frame)
+            return
+        while True:
+            try:
+                self._frames.put_nowait(frame)
+            except queue.Full:
+                with suppress(queue.Empty):
+                    self._frames.get_nowait()
+            else:
+                return

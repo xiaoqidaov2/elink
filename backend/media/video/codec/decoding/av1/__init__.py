@@ -1,1 +1,2 @@
-"elink 包：backend/media/video/codec/decoding/av1（显式包，便于打包工具与 IDE 识别）。"
+# Copyright (c) 2026 Elink contributors
+"""按协商尺寸解码 AV1 OBU 码流."""

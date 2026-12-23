@@ -1,4 +1,5 @@
-"""帧率调整（丢帧 / 补帧）。
+# Copyright (c) 2026 Elink contributors
+"""帧率调整（丢帧 / 补帧）.
 
 远端屏幕静止时采集端仍会以固定频率出帧，全部编码会浪费码率；这里按目标帧率
 决定这一帧是「送」还是「丢」，并保证时间戳单调递增。
@@ -9,65 +10,118 @@
 
 from __future__ import annotations
 
-from backend.media.frame import Frame
-from backend.media.timebase import Timebase
+import math
+from typing import TYPE_CHECKING
+
 from backend.media.video.filter.pixel_format import BaseVideoFilter
+
+if TYPE_CHECKING:
+    from backend.media.frame import Frame
 
 
 class FrameRateAdapter(BaseVideoFilter):
+    """Track the last emitted frame and the next target presentation time."""
+
     name = "framerate"
 
     def __init__(self, target_fps: float, *, allow_duplicate: bool = False) -> None:
-        if target_fps <= 0:
-            raise ValueError("目标帧率必须大于 0")
+        """Configure the target cadence and optional gap filling.
+
+        Raises:
+            ValueError: The target rate is nonpositive or nonfinite.
+
+        """
+        if not math.isfinite(target_fps) or target_fps <= 0:
+            message = "目标帧率必须是有限正数"
+            raise ValueError(message)
         self.target_fps = target_fps
         self.allow_duplicate = allow_duplicate
-        self._next_pts: int | None = None
+        self._origin_pts = 0
+        self._last_input_pts = 0
+        self._last_slot = -1
         self._last_frame: Frame | None = None
         self._dropped = 0
         self._duplicated = 0
 
     @property
     def stats(self) -> dict[str, int]:
+        """Counts of skipped inputs and generated frames."""
         return {"dropped": self._dropped, "duplicated": self._duplicated}
 
+    def _continuous(self, frame: Frame, last: Frame) -> bool:
+        return (
+            frame.pts >= self._last_input_pts
+            and frame.timebase == last.timebase
+            and frame.width == last.width
+            and frame.height == last.height
+            and frame.pixel_format is last.pixel_format
+            and frame.domain is last.domain
+            and frame.stream_id == last.stream_id
+        )
+
     def process(self, frame: Frame) -> Frame:
-        timebase: Timebase = frame.timebase
-        interval = timebase.ticks(1.0 / self.target_fps)
+        """Select the frame for the next presentation time.
 
-        if self._next_pts is None:
-            self._next_pts = frame.pts
-        if frame.pts + 1 < self._next_pts:
-            # 源时间戳倒退（重连/回绕）：重置栅格而不是丢帧
-            self._next_pts = frame.pts
-        if frame.pts < self._next_pts:
+        Returns:
+            The last emitted frame for a skipped input, otherwise the input.
+
+        """
+        held = self._last_frame or frame
+        return self.select(frame) or held
+
+    def select(self, frame: Frame) -> Frame | None:
+        """Choose the next frame for encoding without repeating a held image.
+
+        Returns:
+            The input on a new presentation slot, or None when it is too early.
+
+        """
+        last = self._last_frame
+        if last is None or not self._continuous(frame, last):
+            self._origin_pts = frame.pts
+            self._last_slot = -1
+        self._last_input_pts = frame.pts
+        slot = self._slot(frame)
+        if slot <= self._last_slot:
             self._dropped += 1
-            return self._last_frame or frame
-
-        self._next_pts = frame.pts + interval
+            return None
+        self._last_slot = slot
         self._last_frame = frame
         return frame
 
+    def _slot(self, frame: Frame) -> int:
+        # Anchor the grid once. Half a tick accounts for rounded capture timestamps.
+        elapsed = frame.pts - self._origin_pts
+        return int((elapsed + 0.5) * self.target_fps * frame.timebase.num / frame.timebase.den)
+
     def duplicate_if_needed(self, frame: Frame) -> list[Frame]:
-        """需要补帧时返回 ``[上一帧, 当前帧]``，否则只返回当前帧。"""
-        if not self.allow_duplicate or self._last_frame is None:
+        """Fill gaps with earlier pixels, never with the future frame.
+
+        Returns:
+            Up to four duplicates followed by the input frame.
+
+        """
+        last = self._last_frame
+        if not self.allow_duplicate or last is None or not self._continuous(frame, last):
             return [frame]
-        interval = frame.timebase.ticks(1.0 / self.target_fps)
-        gap = frame.pts - self._last_frame.pts
-        if gap <= interval * 1.5:
+        copies = min(4, self._slot(frame) - self._last_slot - 1)
+        if copies <= 0:
             return [frame]
-        copies = min(4, int(gap / interval) - 1)
-        output = []
-        for index in range(copies):
-            self._duplicated += 1
-            output.append(
-                self._last_frame.with_data(
-                    bytes(self._last_frame.data),
-                    pts=self._last_frame.pts + interval * (index + 1),
-                )
-            )
+        # Native planes stay attached to their owner. Snapshot mutable CPU buffers once.
+        data = last.data
+        if last.owner is None and not isinstance(data, bytes):
+            data = bytes(data)
+        output: list[Frame] = []
+        for slot in range(self._last_slot + 1, self._last_slot + copies + 1):
+            pts = self._origin_pts + frame.timebase.ticks(slot / self.target_fps)
+            previous = output[-1] if output else last
+            if previous.pts < pts < frame.pts:
+                output.append(last.with_data(data, pts=pts))
+        self._duplicated += len(output)
         output.append(frame)
         return output
 
     def close(self) -> None:
+        """Release the retained frame and reset the presentation grid."""
         self._last_frame = None
+        super().close()

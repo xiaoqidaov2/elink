@@ -1,4 +1,5 @@
-"""AMD AV1 硬件编码（``-c:v av1_amf``）。
+# Copyright (c) 2026 Elink contributors
+"""AMD AV1 硬件编码（``-c:v av1_amf``）.
 
 需要 RDNA 3 及以上（RX 7000 系 / 7040 系核显）。
 """
@@ -10,11 +11,13 @@ from backend.media.video.codec.base import FfmpegAmfEncoder
 
 
 class Av1AmfEncoder(FfmpegAmfEncoder):
+    """在选定的 D3D11 适配器上以恒定码率编码 AV1，关闭预分析."""
+
     name = "av1_amf"
     codec = CodecId.AV1.value
     hardware = True
 
-    ffmpeg_encoder = "av1_amf"
+    ffmpeg_encoder = name
     preset_supported = False
     private_params = (
         ("-usage", "ultralowlatency"),
@@ -22,9 +25,3 @@ class Av1AmfEncoder(FfmpegAmfEncoder):
         ("-rc", "cbr"),
         ("-preanalysis", "0"),
     )
-
-    @classmethod
-    def available(cls, ffmpeg_path: str = "ffmpeg") -> bool:
-        from backend.media.video.codec.probe import probe_ffmpeg
-
-        return probe_ffmpeg(ffmpeg_path).has_encoder("av1_amf")
