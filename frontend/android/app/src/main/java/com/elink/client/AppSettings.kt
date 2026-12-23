@@ -13,9 +13,6 @@ internal class AppSettings(context: Context) {
     var mode: InputMode
         get() = InputMode.entries.firstOrNull { it.name == prefs.getString("input", null) } ?: InputMode.SCREEN_TOUCH
         set(value) { prefs.edit().putString("input", value.name).apply() }
-    var fullscreen: Boolean
-        get() = prefs.getBoolean("fullscreen", true)
-        set(value) { prefs.edit().putBoolean("fullscreen", value).apply() }
     var ball: BallPosition
         get() = BallPosition(prefs.getFloat("ballX", 1f), prefs.getFloat("ballY", 1f)).bounded()
         set(value) {

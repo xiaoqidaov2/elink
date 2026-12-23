@@ -10,7 +10,10 @@
     {"result":"invalid", "message":{"proto":"elink-discovery-v1","kind":"announce","id":"aaaaaaaa","name":"X","hosting":false,"roles":[1]}},
     {"result":"invalid", "message":{"proto":"elink-discovery-v1","kind":"announce","id":"aaaaaaaa","name":"X","hosting":false,"probe_only":"true"}},
     {"result":"probe", "message":{"proto":"elink-discovery-v1","kind":"announce","id":"cccccccc","name":"Desktop","platform":"Windows","hosting":false,"session_port":49321,"probe_only":true,"pair_tls":true}},
-    {"result":"legacy", "message":{"proto":"elink-discovery-v1","kind":"announce","id":"cccccccc","name":"Desktop","hosting":false,"session_port":49321,"pair_tls":"true"}}
+    {"result":"legacy", "message":{"proto":"elink-discovery-v1","kind":"announce","id":"cccccccc","name":"Desktop","hosting":false,"session_port":49321,"pair_tls":"true"}},
+    {"result":"invalid", "message":{"proto":"elink-discovery-v1","kind":"announce","id":"aaaaaaaa","name":"Desktop","hosting":false,"mobile_owner_v1":"true"}},
+    {"result":"invalid", "message":{"proto":"elink-discovery-v1","kind":"announce","id":"aaaaaaaa","name":"Desktop","hosting":false,"mobile_owner_v1":1}},
+    {"result":"invalid", "message":{"proto":"elink-discovery-v1","kind":"announce","id":"aaaaaaaa","name":"Desktop","hosting":false,"mobile_owner_v1":null}}
   ],
   "session": {
     "watch":{"proto":"elink-session-v1","kind":"request","id":"bbbbbbbb","target":"aaaaaaaa","session":"cccccccc","control":false,"transport":"webrtc","picture":{"width":1920,"height":1080,"fps":30,"bitrate_kbps":4000}},
@@ -22,6 +25,7 @@
     "invalid":{"proto":"elink-session-v1","kind":false}
   },
   "mobile": {
+    "owner_announcement":{"proto":"elink-discovery-v1","kind":"announce","id":"aaaaaaaa","name":"Desktop","platform":"Windows 11","hosting":false,"session_port":49321,"roles":["host"],"desktop_tls":true,"mobile_session_v1":true,"mobile_owner_v1":true},
     "announcement":{"proto":"elink-discovery-v1","kind":"announce","id":"aaaaaaaa","name":"桌面 🖥","platform":"Windows 11","hosting":false,"session_port":49321,"busy":false,"roles":["host","viewer","controller"],"probe_only":true,"future":1,"desktop_tls":true,"mobile_session_v1":true},
     "request":{"proto":"elink-session-v1","kind":"request","id":"bbbbbbbb","target":"aaaaaaaa","session":"cccccccc","revision":0,"mobile_session_v1":true,"control":true,"transport":"webrtc","picture":{"width":1280,"height":720,"fps":30,"bitrate_kbps":4000},"codec_selection":true,"mobile_audio_v1":true,"mobile_picture_v1":true,"mobile_touch_v1":true},
     "watch":{"proto":"elink-session-v1","kind":"request","id":"bbbbbbbb","target":"aaaaaaaa","session":"cccccccc","revision":0,"mobile_session_v1":true,"control":false,"transport":"webrtc","picture":{"width":1280,"height":720,"fps":30,"bitrate_kbps":4000},"codec_selection":true,"mobile_audio_v1":true,"mobile_picture_v1":true,"mobile_touch_v1":false},

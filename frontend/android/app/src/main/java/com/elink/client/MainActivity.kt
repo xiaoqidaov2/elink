@@ -53,7 +53,6 @@ private fun Devices(local: String) {
     var session by remember { mutableStateOf<RemoteSession?>(null) }
     var status by remember { mutableStateOf("") }
     val activity = LocalContext.current as MainActivity
-    val settings = remember(activity) { AppSettings(activity) }
     var onSettings by rememberSaveable { mutableStateOf(false) }
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
     val devicesScroll = rememberLazyListState()
@@ -77,7 +76,11 @@ private fun Devices(local: String) {
             peers = emptyList()
             discoveryError = ""
             try {
-                DiscoveryClient(local, context).discover { peers = it }
+                DiscoveryClient(local, context).discover { currentPeers, error ->
+                    peers = currentPeers
+                    discoveryError = error
+                    if (error.isNotEmpty()) status = ""
+                }
             } catch (e: SecurityException) {
                 discoveryError = "未获局域网访问权限"
             } catch (e: IOException) {
@@ -100,6 +103,8 @@ private fun Devices(local: String) {
                 throw e
             } catch (_: SocketTimeoutException) {
                 "连接验证超时"
+            } catch (e: RouteChanged) {
+                e.message
             } catch (_: SecurityException) {
                 "未获局域网访问权限"
             } catch (e: IllegalStateException) {
@@ -160,7 +165,7 @@ private fun Devices(local: String) {
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
             if (onSettings) {
-                SettingsScreen(settings, settingsScroll, current.orEmpty(), checkingUpdate, downloadPercent,
+                SettingsScreen(settingsScroll, current.orEmpty(), checkingUpdate, downloadPercent,
                     updateMessage, ::checkUpdate, onCancel = { updateJob?.cancel() })
             } else {
                 DevicesScreen(

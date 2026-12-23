@@ -18,6 +18,7 @@ concurrency:
 
 jobs:
   windows:
+    if: github.ref_type == 'branch' && !github.event.deleted
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
@@ -83,6 +84,7 @@ jobs:
             dist/${{ env.VERSION }}/verification.json
           if-no-files-found: error
   linux:
+    if: github.ref_type == 'branch' && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -121,6 +123,7 @@ jobs:
           if-no-files-found: error
 
   android:
+    if: github.ref == 'refs/heads/main' && !github.event.deleted
     uses: ./.github/workflows/android-release.yml
     secrets:
       keystore: ${{ secrets.ELINK_ANDROID_KEYSTORE_BASE64 }}
@@ -128,11 +131,9 @@ jobs:
       key_alias: ${{ secrets.ELINK_ANDROID_KEY_ALIAS }}
       key_password: ${{ secrets.ELINK_ANDROID_KEY_PASSWORD }}
 
-  release:
+  verify:
     needs: [windows, linux, android]
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -143,11 +144,51 @@ jobs:
           pattern: elink-*
           path: out/artifacts
       - name: Verify all platforms and assemble manifest
+        run: |
+          python -m scripts.release assemble
+          cp dist/*/verification.json out/verified.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-${{ github.run_attempt }}
+          path: out/verified.json
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Resolve verified main build and tests for this commit
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m scripts.release resolve
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.build.outputs.run_id }}
+          artifact-ids: ${{ steps.build.outputs.artifact_ids }}
+          path: out/artifacts
+      - name: Recheck original build, files and signing identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ELINK_BUILD_RUN_ID: ${{ steps.build.outputs.run_id }}
+          ELINK_BUILD_RUN_ATTEMPT: ${{ steps.build.outputs.run_attempt }}
+          ELINK_ANDROID_CERT_SHA256: ${{ vars.ELINK_ANDROID_CERT_SHA256 }}
         run: python -m scripts.release assemble
       - name: Publish verified packages once
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          files=(dist/"${GITHUB_REF_NAME#v}"/*)
+          test "${#files[@]}" -eq 8
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "Elink $GITHUB_REF_NAME" \
-            --notes-file "releases/$GITHUB_REF_NAME.md" dist/*/*
+            --notes-file "releases/$GITHUB_REF_NAME.md" "${files[@]}"

@@ -15,6 +15,30 @@ class RemoteSessionTest {
     private fun session(control: Boolean = true) = Negotiation("bbbbbbbb", peer, control)
     private fun Negotiation.message(key: String) = JsonObject(sample(key) + ("session" to JsonPrimitive(id)))
 
+    @Test fun ownerAnnouncementAloneNeverSuppliesAnIdentityOrOverridesBrokenPolicy() {
+        val advertised = Wire.announcement(sample("owner_announcement").toString().encodeToByteArray(), "192.0.2.2")!!
+        val legacy = assertThrows(IdentityFailure::class.java) { managedRoot(null, peer.mobileOwner) }
+        assertTrue(legacy.reason.contains("电脑端不支持个人设备直连"))
+        val unverified = assertThrows(IdentityFailure::class.java) { managedRoot(null, advertised.mobileOwner) }
+        assertTrue(unverified.reason.contains("无法独立核验设备归属"))
+        for (owner in listOf(false, true)) {
+            for (broken in listOf("", "not-a-certificate")) {
+                val failure = assertThrows(IdentityFailure::class.java) { managedRoot(broken, owner) }
+                assertEquals("受管信任根无效或已过期", failure.reason)
+            }
+        }
+    }
+
+    @Test fun retiredNetworkCannotSendWatchOrControlRequests() {
+        for (control in listOf(false, true)) {
+            val route = DiscoveryRoute(1, true)
+            val n = Negotiation("bbbbbbbb", peer.copy(route = route), control)
+            route.invalidate()
+            assertThrows(RouteChanged::class.java) { n.request() }
+            assertFalse(n.ready || n.active || n.control)
+        }
+    }
+
     @Test fun desktopIdentityMustMatchSignedUriExactly() {
         val uri = "urn:elink:host:${peer.id}"
         assertTrue(matchesDesktop(listOf(listOf(6, uri)), peer.id))

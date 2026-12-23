@@ -64,37 +64,14 @@ internal fun SwitchRow(title: String, checked: Boolean, onChange: (Boolean) -> U
 }
 
 @Composable
-internal fun OrientationRow(value: Int, onChange: (Int) -> Unit) {
-    ChoiceRow("屏幕方向", value, listOf(0, 1, 2), { when (it) {
-        1 -> "锁定横屏"
-        2 -> "锁定竖屏"
-        else -> "跟随系统"
-    } }, onSelect = onChange)
-}
-
-@Composable
 internal fun SettingsScreen(
-    prefs: AppSettings, scroll: ScrollState, version: String, updating: Boolean, percent: Int?,
+    scroll: ScrollState, version: String, updating: Boolean, percent: Int?,
     message: String, onCheck: () -> Unit, onCancel: () -> Unit
 ) {
-    var mode by remember { mutableStateOf(prefs.mode) }
-    var fullscreen by remember { mutableStateOf(prefs.fullscreen) }
-    var orientation by remember { mutableIntStateOf(prefs.orientation) }
     Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(horizontal = 20.dp).padding(bottom = 20.dp)) {
         Box(Modifier.heightIn(min = 76.dp), contentAlignment = Alignment.CenterStart) {
             Text("设置", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         }
-        GroupTitle("常规")
-        Surface(shape = RoundedCornerShape(16.dp)) {
-            Column {
-                ChoiceRow("输入模式", mode, InputMode.entries, { it.label }) { prefs.mode = it; mode = it }
-                HorizontalDivider(Modifier.padding(horizontal = 16.dp))
-                SwitchRow("全屏", fullscreen) { prefs.fullscreen = it; fullscreen = it }
-                HorizontalDivider(Modifier.padding(horizontal = 16.dp))
-                OrientationRow(orientation) { prefs.orientation = it; orientation = it }
-            }
-        }
-        Spacer(Modifier.height(24.dp))
         GroupTitle("关于")
         Surface(shape = RoundedCornerShape(16.dp)) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {

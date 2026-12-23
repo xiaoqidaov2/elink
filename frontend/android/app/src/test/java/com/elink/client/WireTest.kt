@@ -50,6 +50,24 @@ class WireTest {
         }
     }
 
+    @Test fun ownerAnnouncementIsOptionalAndCannotEnableMobileOrProbe() {
+        fun read(m: Map<String, JsonElement>) = Wire.announcement(
+            JsonObject(m).toString().encodeToByteArray(), "192.0.2.1"
+        )!!
+        val ad = sample("owner_announcement")
+        assertFalse(read(sample("announcement")).mobileOwner)
+        assertFalse(read(ad + ("mobile_owner_v1" to JsonPrimitive(false))).mobileOwner)
+        assertTrue(read(ad).mobileOwner)
+        assertNotNull(read(ad).unavailable)
+        for (key in listOf("desktop_tls", "mobile_session_v1", "session_port")) {
+            val incomplete = read(ad - key)
+            assertFalse(incomplete.mobileOwner)
+            assertNotNull(incomplete.remoteError)
+        }
+        assertFalse(read(ad + ("platform" to JsonPrimitive("Linux"))).mobileOwner)
+        assertFalse(read(ad + ("roles" to JsonArray(emptyList()))).mobileOwner)
+    }
+
     @Test fun framingAndIdentifiers() {
         val stream = (line("watch") + line("ack") + line("closed")).inputStream()
         assertEquals(session["watch"], Wire.read(stream))

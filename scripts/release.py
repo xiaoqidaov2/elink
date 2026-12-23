@@ -152,45 +152,74 @@ def checksum_lines(hashes):
     return [f"{value}  {name}" for name, value in hashes.items()]
 
 
-def assemble(version, inputs, output):
-    source = {k: os.environ["GITHUB_" + k.upper()] for k in ("run_id", "run_attempt")}
-    source["commit"] = os.environ["GITHUB_SHA"]
+def run_source(run: dict) -> dict[str, str]:
+    return dict(commit=run["head_sha"], run_id=str(run["id"]), run_attempt=str(run["run_attempt"]))
+
+
+def assemble(version: str, inputs: Path, output: Path, *, build: dict | None = None) -> None:
+    current = dict(
+        commit=os.environ["GITHUB_SHA"],
+        run_id=os.environ["GITHUB_RUN_ID"],
+        run_attempt=os.environ["GITHUB_RUN_ATTEMPT"],
+    )
+    source = current if build is None else run_source(build)
     reports, hashes = {}, {}
     for platform in platforms(version):
         folder = inputs / f"elink-{platform_id(platform)}"
         report = json.loads((folder / "verification.json").read_text(encoding="utf-8"))
-        current = verify_platform(folder, report, platform, version, source)
+        package_hashes = verify_platform(folder, report, platform, version, source)
         require(
-            (folder / "SHA256SUMS.txt").read_text("ascii").splitlines() == checksum_lines(current),
+            (folder / "SHA256SUMS.txt").read_text("ascii").splitlines()
+            == checksum_lines(package_hashes),
             f"{platform}: inconsistent checksums",
         )
         reports[platform] = report
-        hashes.update(current)
+        hashes.update(package_hashes)
+    record = dict(version=version, platforms=reports, **current)
+    if build is not None:
+        # 顶层保留标签发布批次；平台报告和包摘要必须与 main 汇总验收时完全一致。
+        proof = inputs / f"verified-{source['run_attempt']}" / "verified.json"
+        require(
+            source["commit"] == current["commit"]
+            and source["run_id"] != current["run_id"]
+            and json.loads(proof.read_text("utf-8"))
+            == dict(version=version, platforms=reports, **source),
+            "Packages differ from the verified main build",
+        )
+        signer = os.environ["ELINK_ANDROID_CERT_SHA256"].strip().replace(":", "").lower()
+        require(reports["android"]["certificate_sha256"] == signer, "Unexpected Android signer")
+        record["build"] = source
     output.mkdir(parents=True, exist_ok=False)
     for platform, report in reports.items():
         for key in PLATFORMS[platform]:
             name = report[key]["name"]
             shutil.copyfile(inputs / f"elink-{platform_id(platform)}" / name, output / name)
     (output / "SHA256SUMS.txt").write_text(
-        "\n".join(checksum_lines(hashes)) + "\n", encoding="ascii"
+        "\n".join(checksum_lines(hashes)) + "\n", encoding="ascii", newline="\n"
     )
-    write_json(output / "verification.json", dict(version=version, platforms=reports, **source))
+    write_json(output / "verification.json", record)
 
 
 def api(path):
     url = API + path
+    request = urllib.request.Request(url)
+    token = os.getenv("GH_TOKEN")
+    if token:
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
     for attempt in range(4):
         try:
-            with urllib.request.urlopen(url, timeout=20) as response:
+            with urllib.request.urlopen(request, timeout=20) as response:
                 return json.load(response)
         except (OSError, http.client.HTTPException) as exc:
-            if shutil.which("curl"):
+            if getattr(exc, "code", None) == 404:
+                raise
+            if not token and shutil.which("curl"):
                 fallback = subprocess.run(
                     ["curl", "-fsS", "--max-time", "20", url], capture_output=True
                 )
                 if not fallback.returncode:
                     return json.loads(fallback.stdout)
-            if attempt == 3 or getattr(exc, "code", None) == 404:
+            if attempt == 3:
                 raise
             time.sleep(2**attempt)
 
@@ -200,7 +229,12 @@ def workflow(sha, ref, filename="windows-release.yml", wait=False):
     query = f"/actions/workflows/{filename}/runs?head_sha={sha}&event=push&per_page=30"
     while True:
         runs = api(query)["workflow_runs"]
-        run = next((r for r in runs if r["head_sha"] == sha and r["head_branch"] == ref), None)
+        # 同一提交再次推送后，以最新一次为准；不得回退到较早的成功结果。
+        run = max(
+            (r for r in runs if r["head_sha"] == sha and r["head_branch"] == ref),
+            key=lambda r: r.get("id", 0),
+            default=None,
+        )
         if run:
             print(run["html_url"], run["conclusion"] or run["status"], flush=True)
             if run["status"] == "completed":
@@ -212,6 +246,75 @@ def workflow(sha, ref, filename="windows-release.yml", wait=False):
             return None
         require(time.monotonic() < deadline, "Workflow timed out; resume with the same version")
         time.sleep(45)
+
+
+def check_main_run(run: dict | None, sha: str, filename: str) -> None:
+    require(
+        run is not None
+        and run["head_sha"] == sha
+        and run["head_branch"] == "main"
+        and run["event"] == "push"
+        and run["path"].split("@", 1)[0] == f".github/workflows/{filename}"
+        and run["repository"]["full_name"] == run["head_repository"]["full_name"] == REPO
+        and run["status"] == "completed"
+        and run["conclusion"] == "success"
+        and type(run["id"]) is int
+        and run["id"] > 0
+        and type(run["run_attempt"]) is int
+        and run["run_attempt"] > 0,
+        f"Expected a successful main push for {filename} at {sha}",
+    )
+
+
+def main_build(sha: str, *, wait: bool = False) -> dict:
+    build = workflow(sha, "main", wait=wait)
+    check_main_run(build, sha, "windows-release.yml")
+    check_main_run(workflow(sha, "main", "test.yml", wait=wait), sha, "test.yml")
+    return build
+
+
+def artifact_ids(build: dict) -> str:
+    items = api(f"/actions/runs/{build['id']}/artifacts?per_page=100")["artifacts"]
+    names = [f"elink-{platform_id(p)}" for p in PLATFORMS]
+    names.append(f"verified-{build['run_attempt']}")
+    ids = []
+    for name in names:
+        # 同名产物取最新 ID，与下载步骤一致。汇总报告和各平台报告仍须逐一匹配本次尝试。
+        item = max((a for a in items if a["name"] == name), key=lambda a: a["id"], default=None)
+        require(
+            item is not None
+            and item["expired"] is False
+            and item["size_in_bytes"] > 0
+            and type(item["id"]) is int
+            and item["id"] > 0
+            and item["workflow_run"]["id"] == build["id"]
+            and item["workflow_run"]["head_sha"] == build["head_sha"],
+            f"Missing, expired or wrong build artifact: {name}; rerun the full main build",
+        )
+        ids.append(str(item["id"]))
+    require(len(ids) == len(set(ids)), "Duplicate artifact IDs")
+    return ",".join(ids)
+
+
+def tag_build(version: str) -> dict:
+    tag = "v" + version
+    sha = os.environ["GITHUB_SHA"]
+    require(
+        os.environ.get("GITHUB_EVENT_NAME") == "push"
+        and os.environ.get("GITHUB_REPOSITORY") == REPO
+        and os.environ.get("GITHUB_REF") == f"refs/tags/{tag}",
+        "Expected a release tag push",
+    )
+    ref = api(f"/git/ref/tags/{tag}")["object"]
+    require(ref["type"] == "commit" and ref["sha"] == sha, "Remote tag mismatch")
+    try:
+        api(f"/releases/tags/{tag}")
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+    else:
+        raise ValueError(f"Release {tag} already exists")
+    return main_build(sha)
 
 
 def download(asset, folder):
@@ -295,12 +398,23 @@ def archive(version, run):
         "Archive mismatch; not replacing local files",
     )
     record = json.loads((folder / "verification.json").read_text(encoding="utf-8"))
-    source = dict(
-        commit=run["head_sha"], run_id=str(run["id"]), run_attempt=str(run["run_attempt"])
-    )
+    source = run_source(run)
     require(
         record["version"] == version and all(record[k] == v for k, v in source.items()), "Wrong run"
     )
+    # 旧版由标签直接构建。新版分别核对发布与构建批次，无需重新下载临时 artifact。
+    if "build" in record:
+        build = record["build"]
+        require(
+            build["commit"] == source["commit"]
+            and build["run_id"] != source["run_id"]
+            and all(re.fullmatch(r"[1-9][0-9]*", str(build[k])) for k in ("run_id", "run_attempt")),
+            "Invalid build identity",
+        )
+        attempt = api(f"/actions/runs/{build['run_id']}/attempts/{build['run_attempt']}")
+        check_main_run(attempt, source["commit"], "windows-release.yml")
+        require(build == run_source(attempt), "Wrong main build attempt")
+        source = build
     checked = {}
     for platform in platforms(version):
         checked.update(
@@ -314,6 +428,7 @@ def archive(version, run):
         record,
         tag=tag,
         workflow_url=run["html_url"],
+        build_workflow_url=f"{WEB}/actions/runs/{source['run_id']}/attempts/{source['run_attempt']}",
         release_url=release["html_url"],
         hashes=hashes,
         github_asset_digests_verified=True,
@@ -378,8 +493,7 @@ def publish(version, message):
         require(existing.split()[0] == sha, "Remote tag points elsewhere")
         return sha
     git("push", "origin", "HEAD:refs/heads/main")
-    workflow(sha, "main", wait=True)
-    workflow(sha, "main", "test.yml", wait=True)
+    artifact_ids(main_build(sha, wait=True))
     require(git("ls-remote", "origin", "refs/heads/main").split()[0] == sha, "Remote main changed")
     if git("tag", "-l", tag):
         require(git("rev-parse", tag) == sha, "Local tag points elsewhere")
@@ -391,7 +505,9 @@ def publish(version, message):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["check", "assemble", "publish", "status", "archive"])
+    parser.add_argument(
+        "action", choices=["check", "resolve", "assemble", "publish", "status", "archive"]
+    )
     parser.add_argument("--version", default=__version__)
     parser.add_argument("--message")
     parser.add_argument("--platform", nargs="+", choices=list(PLATFORMS), default=list(PLATFORMS))
@@ -407,8 +523,24 @@ def main():
             require(os.environ["GITHUB_REF_NAME"] == "v" + version, "Tag mismatch")
     if args.action == "check":
         return
+    if args.action == "resolve":
+        build = tag_build(version)
+        ids = artifact_ids(build)
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            print(f"run_id={build['id']}", file=output)
+            print(f"run_attempt={build['run_attempt']}", file=output)
+            print(f"artifact_ids={ids}", file=output)
+        return
     if args.action == "assemble":
-        assemble(version, ROOT / "out/artifacts", ROOT / "dist" / version)
+        build = None
+        if os.environ.get("GITHUB_REF_TYPE") == "tag":
+            build = tag_build(version)
+            require(
+                str(build["id"]) == os.environ["ELINK_BUILD_RUN_ID"]
+                and str(build["run_attempt"]) == os.environ["ELINK_BUILD_RUN_ATTEMPT"],
+                "Main build changed during download",
+            )
+        assemble(version, ROOT / "out/artifacts", ROOT / "dist" / version, build=build)
         return
     tag = "v" + version
     if args.action == "publish":

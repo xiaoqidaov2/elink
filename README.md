@@ -2,16 +2,16 @@
 
 Elink 是一款远程桌面与低延迟串流工具。Windows 和 Linux 客户端都可以观看或控制远程桌面。Linux 共享本机桌面为实验功能，取决于桌面环境和系统授权。
 
-[下载 Windows、Linux 或 Android 版](https://github.com/yuyuyu501/elink/releases/latest) · [0.7.12 更新说明](releases/v0.7.12.md) · [历史版本](https://github.com/yuyuyu501/elink/releases)
+[下载 Windows、Linux 或 Android 版](https://github.com/yuyuyu501/elink/releases/latest) · [0.7.13 更新说明](releases/v0.7.13.md) · [历史版本](https://github.com/yuyuyu501/elink/releases)
 
-[Android 原生工程](frontend/android/) 提供主控端源码。Android 12 及以上可在局域网内发现支持移动会话的 Windows 电脑，在设备身份与权限匹配时直接观看桌面或使用触控和键盘操作。旧系统保留发现和连接验证。手机安装请选择正式签名的通用 APK。各端共用 [v1 互通约定](protocol/v1.md)。
+[Android 原生工程](frontend/android/) 提供主控端源码。Android 12 及以上可在局域网内发现支持移动会话的 Windows 电脑。手机和电脑配置好受管证书后，可按证书权限观看或控制桌面。旧系统保留发现和连接验证。手机安装请选择正式签名的通用 APK。各端共用 [v1 互通约定](protocol/v1.md)。
 
 ## Linux 安装与远控
 
-Ubuntu 24.04 amd64 可在下载目录执行 `sudo apt install ./Elink-0.7.12-linux-amd64.deb`，从应用菜单启动 Elink。卸载用 `sudo apt remove elink`。其他兼容的 x86_64 桌面系统可使用便携包：
+Ubuntu 24.04 amd64 可在下载目录执行 `sudo apt install ./Elink-0.7.13-linux-amd64.deb`，从应用菜单启动 Elink。卸载用 `sudo apt remove elink`。其他兼容的 x86_64 桌面系统可使用便携包：
 
 ```bash
-tar -xzf Elink-0.7.12-linux-x64.tar.gz
+tar -xzf Elink-0.7.13-linux-x64.tar.gz
 ./Elink/Elink
 ```
 
@@ -27,7 +27,8 @@ tar -xzf Elink-0.7.12-linux-x64.tar.gz
 选择在线电脑，点击「进入桌面」或「观看模式」。Android 主控选择「远程控制」或「仅观看」。首次连接和重连都不弹 Elink 确认框，不读取或更新 0.7.9 的逐设备配对记录。升级无需清空应用数据。**旧表里的允许和限制均不再生效**，请按下面的当前身份范围使用。
 
 - **两台个人电脑**：未指定受管证书时，使用同一 Tailscale 用户拥有的两台在线电脑，通过各自的 Tailscale 地址连接。两端均需标准安装的 Tailscale 客户端和活动虚拟网卡。每次连接各自向本机服务核验双方的节点归属。仅加入同一虚拟网络、共享节点、带标签的节点或子网转发不满足条件。验证的是电脑所属账号，不是远端电脑上当前操作人的系统登录名；不要将这个模式用于多人共用的设备。
-- **局域网、Radmin VPN、其他网络和 Android**：使用由同一专用信任机构签发的受管设备证书，具体部署要求见 [连接协议](protocol/v1.md)。Android 需要设备管理方预先配置系统证书和应用访问权，单独安装 APK 或登录 VPN 不够。未配置受管证书的普通局域网连接不能共享桌面。
+- **Android → Windows**：手机显示「在线」只表示收到了电脑公告，「验证连接」只检查信令能否往返。手机端尚未启用同一 Tailscale 账号免配证直连。远程控制和仅观看都需要管理方配置专用信任根、客户端证书和私钥访问权，电脑也须使用同一受管部署的证书。切换网络后请等电脑重新显示在线。
+- **普通局域网、Radmin VPN 和其他网络**：两台电脑也可使用由同一专用信任机构签发的受管设备证书，具体部署要求见 [连接协议](protocol/v1.md)。仅网络可达不能共享桌面。
 - **控制范围**：所有者设备可按本次选择访问；受管设备还受证书权限限制。选择观看、只授予观看或被控端关闭「允许远端键鼠」时，不开放输入。Wayland 的系统选屏和输入权限仍由本机桌面环境管理。
 
 建议两端同时更新。旧端如仍要求本地配对，不能通过新端补建记录；仅支持明文共享的旧端不兼容。发现设备不代表可以访问桌面。

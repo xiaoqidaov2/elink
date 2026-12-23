@@ -19,8 +19,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
@@ -41,7 +43,6 @@ internal fun RemoteScreen(session: RemoteSession) {
     var preferred by remember(session) { mutableStateOf(prefs.mode) }
     val fallback = preferred == InputMode.TABLET_TOUCH && !session.touchAvailable
     val inputMode = if (fallback) InputMode.SCREEN_TOUCH else preferred
-    var immersive by remember(session) { mutableStateOf(prefs.fullscreen) }
     var orientation by remember(session) { mutableIntStateOf(prefs.orientation) }
     val adjusting = controls.layer == ControlLayer.ZOOM
     var fill by remember { mutableStateOf(false) }
@@ -82,14 +83,17 @@ internal fun RemoteScreen(session: RemoteSession) {
             bars.show(WindowInsetsCompat.Type.systemBars())
         }
     }
-    LaunchedEffect(orientation, immersive) {
+    LaunchedEffect(orientation) {
         activity.requestedOrientation = when (orientation) {
             1 -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
             2 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
-        if (immersive) bars.hide(WindowInsetsCompat.Type.systemBars())
-        else bars.show(WindowInsetsCompat.Type.systemBars())
+    }
+    // Reapply after rotation, focus return or IME dismissal without fighting a transient swipe.
+    val focused = LocalWindowInfo.current.isWindowFocused
+    LaunchedEffect(focused, LocalConfiguration.current.orientation, typing) {
+        if (focused && !typing) bars.hide(WindowInsetsCompat.Type.systemBars())
     }
     LaunchedEffect(session.controlling) {
         if (!session.controlling) {
@@ -179,7 +183,6 @@ internal fun RemoteScreen(session: RemoteSession) {
                         TextButton({ fill = false; controls.zoom() }, Modifier.padding(horizontal = 6.dp)) {
                             Text("缩放平移")
                         }
-                        SwitchRow("全屏", immersive) { immersive = it; prefs.fullscreen = it }
                         OrientationRow(orientation) { orientation = it; prefs.orientation = it }
                     }
                     ControlPage.INPUT -> InputPage(session, controls, preferred, inputMode,
@@ -203,4 +206,13 @@ internal fun RemoteScreen(session: RemoteSession) {
             }
         }
     }
+}
+
+@Composable
+private fun OrientationRow(value: Int, onChange: (Int) -> Unit) {
+    ChoiceRow("屏幕方向", value, listOf(0, 1, 2), { when (it) {
+        1 -> "锁定横屏"
+        2 -> "锁定竖屏"
+        else -> "跟随系统"
+    } }, onSelect = onChange)
 }

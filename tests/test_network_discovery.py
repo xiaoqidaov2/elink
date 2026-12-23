@@ -179,7 +179,9 @@ class DiscoveryTests(unittest.TestCase):
             ):
                 service = DiscoveryService(instance_id="bbbbbbbb")
                 self.assertFalse(service._payload("announce")["mobile_session_v1"])
+                self.assertFalse(service._payload("announce").get("mobile_owner_v1", False))
                 service.set_connection(49321, False)
+                self.assertFalse(service._payload("announce").get("mobile_owner_v1", False))
                 self.assertEqual(
                     service._payload("announce")["mobile_session_v1"], platform == Platform.WINDOWS
                 )

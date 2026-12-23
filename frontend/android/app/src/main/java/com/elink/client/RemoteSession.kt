@@ -46,6 +46,7 @@ internal class Negotiation(val local: String, val peer: Peer, val requested: Boo
         return data + 10.toByte()
     }
     fun request(): ByteArray {
+        peer.route?.checkActive()
         check(peer.remoteError == null && peer.id != local)
         return frame("request") {
             put("mobile_session_v1", true); put("mobile_audio_v1", true)
@@ -226,10 +227,16 @@ internal class RemoteSession(
                 }
             } catch (_: CancellationException) {
                 // Closed by the screen or the peer.
+            } catch (e: IdentityFailure) {
+                finish(e.reason)
+            } catch (e: RouteChanged) {
+                finish(e.message)
             } catch (_: SSLException) {
-                finish(tls.identityError ?: "电脑忙碌或加密连接失败，请检查设备身份和时间")
+                finish("电脑忙碌或加密连接失败，请检查双方证书和时间")
             } catch (_: SocketTimeoutException) {
                 finish("连接超时，请检查电脑和网络")
+            } catch (_: SecurityException) {
+                finish("未获网络访问权限")
             } catch (_: java.io.IOException) {
                 finish(if (stopping) "已断开连接" else "连接失败或电脑已断开")
             } catch (e: IllegalStateException) {

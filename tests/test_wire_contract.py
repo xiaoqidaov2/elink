@@ -34,6 +34,10 @@ class WireTests(unittest.TestCase):
             self.assertNotIn("pinned", cases[key])
             self.assertIs(cases["legacy_" + key]["pinned"], False)
         self.assertTrue(wire.valid_discovery(cases["announcement"]))
+        self.assertFalse(cases["announcement"].get("mobile_owner_v1", False))
+        owner = wire.decode_discovery(wire.discovery_bytes(cases["owner_announcement"]))
+        self.assertIs(owner["mobile_owner_v1"], True)
+        self.assertTrue(wire.valid_discovery(dict(owner, mobile_owner_v1=False)))
         self.assertFalse(wire.valid_discovery(dict(cases["announcement"], mobile_session_v1=1)))
         for message in cases.values():
             if isinstance(message, dict) and message.get("proto") == wire.SESSION_PROTOCOL:

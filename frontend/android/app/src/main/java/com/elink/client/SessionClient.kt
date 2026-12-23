@@ -15,15 +15,18 @@ internal class SessionClient(private val local: String, private val timeoutMs: I
             try {
                 val result = async(Dispatchers.IO) {
                     try {
+                        peer.route?.bind(socket)
                         socket.soTimeout = timeoutMs
                         socket.connect(InetSocketAddress(peer.address, peer.port), timeoutMs)
                         val input = socket.getInputStream().buffered()
                         val output = socket.getOutputStream()
                         for (kind in listOf("probe", "bye")) {
                             ensureActive()
+                            peer.route?.checkActive()
                             output.write(Wire.message(kind, local, peer.id, session))
                             Wire.checkAck(Wire.read(input), "${kind}_ack", peer.id, local, session)
                         }
+                        peer.route?.checkActive()
                     } catch (e: IOException) {
                         ensureActive()
                         throw e

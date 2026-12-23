@@ -991,7 +991,7 @@ class CodecConnectionTests(unittest.TestCase):
         with patch(f"{__name__}.Media", CapableMedia):
             ConnectionTests.setUp(self)
 
-    def mobile_request(self, kind="request", *, scope="control", legacy=None):
+    def mobile_request(self, kind="request", *, scope="control", legacy=None, managed=True):
         path = Path(__file__).resolve().parents[1] / "protocol/fixtures/v1.json"
         samples = json.loads(path.read_text(encoding="utf-8"))["mobile"]
         self.host.identity = "aaaaaaaa"
@@ -1004,7 +1004,7 @@ class CodecConnectionTests(unittest.TestCase):
             self.host._message(samples[kind])
         self.enterContext(
             patch.object(
-                self.host, "_tls", unittest.mock.Mock(established=True, mode=scope, managed=True)
+                self.host, "_tls", unittest.mock.Mock(established=True, mode=scope, managed=managed)
             )
         )
         sent = self.enterContext(patch.object(self.host, "_send"))
@@ -1044,6 +1044,12 @@ class CodecConnectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "无法验证主控端"):
             self.mobile_request(scope="")
         self.assertFalse(self.host_media.starts or self.host._control_granted)
+
+    def test_desktop_owner_scope_does_not_grant_a_mobile_session(self):
+        with self.assertRaisesRegex(ValueError, "移动会话需要受管设备证书"):
+            self.mobile_request(managed=False)
+        self.assertFalse(self.host_media.starts or self.host._control_granted)
+        self.assertFalse(self.host_media.inject or self.host._share_allowed)
 
     def test_mobile_pin_alone_never_grants_access(self):
         with self.assertRaisesRegex(ValueError, "无法验证主控端"):

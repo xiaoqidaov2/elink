@@ -14,6 +14,17 @@ class SessionClientTest {
     private fun peer(server: ServerSocket) = Peer("aaaaaaaa", "PC", "127.0.0.1", server.localPort,
         "Windows 11", host = true, busy = false, probe = true)
 
+    @Test fun verificationCannotDialAnAddressFromARetiredNetwork() = runBlocking {
+        server().use { server ->
+            val route = DiscoveryRoute(1, true).apply { invalidate() }
+            val stale = peer(server).copy(route = route)
+            assertTrue(runCatching { SessionClient(local).verify(stale) }.exceptionOrNull() is RouteChanged)
+            server.soTimeout = 100
+            assertThrows(java.net.SocketTimeoutException::class.java) { server.accept().close() }
+            Unit
+        }
+    }
+
     private fun confirm(socket: Socket, stale: Boolean = false): String {
         socket.soTimeout = 3000
         val input = socket.getInputStream().buffered()
