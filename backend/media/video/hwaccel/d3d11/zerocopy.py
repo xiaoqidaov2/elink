@@ -1,13 +1,8 @@
-"""D3D11 零拷贝通路。
+# Copyright (c) 2026 Elink contributors
+"""原样传递 D3D11 帧，跨域时需由调用方显式上传或下载.
 
-零拷贝的判定条件只有一条：**上下游的 ``Frame.domain`` 一致**。只要解码输出
-（``D3D11``）、滤镜链、编码器输入都在同一域，就完全跳过 CPU 往返。
-
-本模块提供的是「检查 + 直通」的骨架：
-
-- 域一致 → 原帧返回（0 拷贝）；
-- 域不一致 → 明确报错，提示插入 ``hwupload``/``hwdownload``，
-  而不是偷偷做一次纹理下载（隐式跨域拷贝是本项目明令禁止的）。
+采集帧可以只在 Frame.owner 中持有纹理租约，不一定有序列化的共享句柄。
+因此这里检查内存域，不尝试解析帧头或访问原生纹理。
 """
 
 from __future__ import annotations
@@ -20,33 +15,59 @@ logger = get_logger(__name__)
 
 
 class ZeroCopyError(ElinkError):
+    """下游无法直接使用该帧所在内存域的纹理."""
+
     code = ErrorCode.NOT_SUPPORTED
 
 
 class D3D11ZeroCopyPath:
-    """把 D3D11 域的帧从解码器直送渲染器/编码器。"""
+    """把 D3D11 帧连同原有纹理租约传给渲染器或编码器."""
 
     name = "d3d11_zerocopy"
 
     def __init__(self, require_domain: FrameDomain = FrameDomain.D3D11) -> None:
+        """绑定下游所需的内存域，默认接受 D3D11 帧."""
         self.require_domain = require_domain
         self._passed = 0
 
     @property
     def passed_frames(self) -> int:
+        """本通路成功转发的帧数，不含域检查失败的帧."""
         return self._passed
 
     def route(self, frame: Frame) -> Frame:
-        if frame.domain is not self.require_domain:
+        """检查内存域后转发，不复制或接管纹理.
+
+        Returns:
+            持有原始资源引用的同一个帧对象。
+
+        Raises:
+            ZeroCopyError: 输入帧需要显式跨域传输。
+
+        """
+        if not self.can_route(frame):
+            message = f"帧不在 {self.require_domain.value} 域，无法走零拷贝"
             raise ZeroCopyError(
-                f"帧不在 {self.require_domain.value} 域，无法走零拷贝",
+                message,
                 detail=f"实际 domain={frame.domain.value}；请显式插入 hwupload/hwdownload",
             )
         self._passed += 1
         return frame
 
     def can_route(self, frame: Frame) -> bool:
+        """判断下游能否直接接收帧所在的内存域.
+
+        Returns:
+            内存域匹配时为 True，不改变转发计数。
+
+        """
         return frame.domain is self.require_domain
 
     def stats(self) -> dict[str, int]:
+        """获取 D3D11 直通统计快照.
+
+        Returns:
+            自创建以来成功转发的帧数，键为 passed。
+
+        """
         return {"passed": self._passed}

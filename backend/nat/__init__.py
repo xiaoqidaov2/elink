@@ -1,1 +1,2 @@
-"elink 包：backend/nat（显式包，便于打包工具与 IDE 识别）。"
+# Copyright (c) 2026 Elink contributors
+"""Gather and check ICE candidates using STUN and TURN."""

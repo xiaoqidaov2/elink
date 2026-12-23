@@ -1,4 +1,5 @@
-"""音频管线：采集 -> 滤镜/增强 -> 编码 -> 输出。
+# Copyright (c) 2026 Elink contributors
+"""音频管线：采集 -> 滤镜/增强 -> 编码 -> 输出.
 
 与视频管线的关键差异：
 
@@ -15,38 +16,71 @@ from __future__ import annotations
 import queue
 import threading
 import time
-from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from backend.event.bus import EventBus
-from backend.event.events import PipelineError, PipelineStarted, PipelineStopped
+from backend.event.events import PipelineError
 from backend.logging.logger import get_logger
-from backend.media.audio.codec.base import AudioEncoder
-from backend.media.frame import Frame
-from backend.media.packet import Packet
+from backend.media.audio.capture.windows import wasapi_capture
+from backend.media.audio.codec.decoding.aac import AacDecoder
+from backend.media.audio.codec.encoding.aac import AacEncoder
+from backend.media.audio.playback.windows import wasapi_playback
+from backend.media.lifecycle import MediaPipeline, media_resources
 from backend.media.stream import CodecId, MediaType, StreamInfo
 from backend.media.timebase import Timebase
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+    from typing import Unpack
+
+    from backend.media.audio.codec.base import AudioEncoder
+    from backend.media.container.mpegts import MpegTsMuxer
+    from backend.media.frame import Frame
+    from backend.media.lifecycle import PipelineOptions
+    from backend.media.packet import Packet
+
+    class _Capture(Protocol):
+        def open(self) -> None: ...
+        def read(self) -> Frame | None: ...
+        def close(self) -> None: ...
+
+    class _Filter(Protocol):
+        def process(self, frame: Frame, /) -> Frame: ...
+
+
 logger = get_logger(__name__)
 
-_STOP = object()
+
+@runtime_checkable
+class _Closable(Protocol):
+    def close(self) -> None: ...
 
 
 @dataclass
 class AudioPipelineStats:
+    """音频采集、编码及复用的累计结果."""
+
     frames_captured: int = 0
     frames_encoded: int = 0
     packets_out: int = 0
     bytes_out: int = 0
     queue_waits: int = 0
     wall_seconds: float = 0.0
-    extra: dict = field(default_factory=dict)
+    extra: dict[str, float] = field(default_factory=dict[str, float])
 
     @property
     def media_seconds(self) -> float:
-        return float(self.extra.get("media_seconds", 0.0))
+        """返回已输出的媒体时长，单位秒."""
+        return self.extra.get("media_seconds", 0.0)
 
     def summary(self) -> str:
+        """格式化运行统计以写入日志.
+
+        Returns:
+            本次统计中的帧数、输出量、媒体时长与背压次数。
+
+        """
         return (
             f"采集={self.frames_captured} 编码={self.frames_encoded} "
             f"输出包={self.packets_out} 字节={self.bytes_out} "
@@ -54,113 +88,158 @@ class AudioPipelineStats:
         )
 
 
-class AudioPipeline:
-    """采集线程 + 编码线程，队列满时阻塞（音频不丢帧）。"""
+class AudioPipeline(MediaPipeline[AudioPipelineStats]):
+    """将采集和编码分离，在正常运行时保留每个音频帧."""
 
     def __init__(
         self,
-        capture,
+        capture: _Capture,
         encoder: AudioEncoder,
         sink: Callable[[Packet], int] | None = None,
         *,
-        filters: list | None = None,
-        queue_size: int = 8,
-        codec: CodecId = CodecId.AAC,
-        bus: EventBus | None = None,
+        filters: Sequence[_Filter] | None = None,
+        **options: Unpack[PipelineOptions],
     ) -> None:
+        """配置输入、处理链和有界队列，设备由 run 负责打开."""
+        super().__init__("audio", options.get("bus"))
         self.capture = capture
         self.encoder = encoder
         self.sink = sink
         self.filters = filters or []
-        self.queue_size = max(1, queue_size)
-        self.codec = codec
-        self.bus = bus
+        self.queue_size = max(1, options.get("queue_size", 8))
+        self.codec = options.get("codec", CodecId.AAC)
+        self._worker: threading.Thread | None = None
+        self._reset_run()
 
+    def _reset_run(self) -> None:
+        self._check_workers(self._worker)
+        self._worker = None
         self.stats = AudioPipelineStats()
-        self.stream: StreamInfo | None = None
-        self._queue: "queue.Queue[object]" = queue.Queue(maxsize=self.queue_size)
+        self._queue: queue.Queue[Frame | None] = queue.Queue(maxsize=self.queue_size)
         self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
+        self._consumer_done = threading.Event()
+        self._capture_ready = threading.Event()
+        self._encoder_ready = threading.Event()
+        self._capture_error: Exception | None = None
 
     # ---- 主入口 ----
     def run(self, duration_s: float | None = None, max_frames: int = 0) -> AudioPipelineStats:
-        started = time.perf_counter()
-        self._publish(PipelineStarted(stage="audio"))
+        """在上一轮退出后运行采集及编码，结束时释放设备.
 
-        self.capture.open()
-        self.encoder.open()
-        self._stop.clear()
-        self._thread = threading.Thread(
+        Returns:
+            本轮运行统计。
+
+        """
+        with self._run():
+            if not self._stop.is_set():
+                self._process(duration_s, max_frames)
+            return self.stats
+
+    def _process(self, duration_s: float | None, max_frames: int) -> None:
+        worker = threading.Thread(
             target=self._capture_loop,
             args=(duration_s, max_frames),
             name="audio-capture",
             daemon=True,
         )
-        self._thread.start()
+        with media_resources() as resources:
+            worker.start()
+            self._worker = worker
+            try:
+                self._capture_ready.wait()
+                self._check_capture()
+                if self._stop.is_set():
+                    return
+                resources.callback(self.encoder.close)
+                self.encoder.open()
+                self._encoder_ready.set()
+                self._consume()
+            finally:
+                self._finish_capture(worker)
 
-        try:
-            while True:
-                item = self._queue.get()
-                if item is _STOP:
+    def _consume(self) -> None:
+        while True:
+            frame = self._queue.get()
+            try:
+                if frame is None:
                     break
-                self._encode(item)
-            for packet in self.encoder.flush():
-                self._emit(packet)
-        finally:
-            self._stop.set()
-            if self._thread is not None and self._thread.is_alive():
-                self._thread.join(timeout=3)
-            self.encoder.close()
-            self.capture.close()
-            for audio_filter in self.filters:
-                closer = getattr(audio_filter, "close", None)
-                if closer:
-                    closer()
-            self.stats.wall_seconds = time.perf_counter() - started
-            logger.info("音频管线结束: %s", self.stats.summary())
-            self._publish(PipelineStopped(stage="audio", reason="completed"))
-        return self.stats
+                self._encode(frame)
+            finally:
+                self._queue.task_done()
+        self._check_capture()
+        for packet in self.encoder.flush():
+            self._emit(packet)
+
+    def _check_capture(self) -> None:
+        if self._capture_error is not None:
+            raise self._capture_error
+
+    def _finish_capture(self, worker: threading.Thread) -> None:
+        # Release both an unopened producer and one blocked by backpressure.
+        self._consumer_done.set()
+        self.stop()
+        self._encoder_ready.set()
+        worker.join(timeout=3)
+        if worker.is_alive():
+            logger.warning("音频采集线程未按时停止")
+        while not self._queue.empty():
+            self._queue.get_nowait()
+            self._queue.task_done()
 
     def stop(self) -> None:
+        """请求停止采集，让编码端排空已有帧."""
         self._stop.set()
 
     # ---- 内部 ----
     def _capture_loop(self, duration_s: float | None, max_frames: int) -> None:
-        deadline = time.perf_counter() + duration_s if duration_s else None
         try:
-            while not self._stop.is_set():
-                if deadline is not None and time.perf_counter() >= deadline:
-                    break
-                if max_frames and self.stats.frames_captured >= max_frames:
-                    break
-
-                try:
-                    frame = self.capture.read()
-                except StopIteration:
-                    logger.info("音频采集到达流末尾")
-                    break
-                except Exception as exc:
-                    logger.exception("音频采集失败")
-                    self._publish(PipelineError(stage="audio", message=str(exc)))
-                    break
-
-                if frame is None:  # 采集端以 None 表示「没有更多数据」
-                    logger.info("音频采集返回空帧，结束")
-                    break
-
-                frame = self._apply_filters(frame)
-                self.stats.frames_captured += 1
-                # 音频不丢帧：满队列时阻塞等待，并把等待计入统计
-                while True:
-                    try:
-                        self._queue.put(frame, timeout=0.1)
-                        break
-                    except queue.Full:
-                        self.stats.queue_waits += 1
-                        if self._stop.is_set():
-                            break
+            self._capture_frames(duration_s, max_frames)
+        except Exception as exc:
+            self._capture_error = exc
+            logger.exception("音频采集失败")
+            self._publish(PipelineError(stage="audio", message=str(exc)))
         finally:
-            self._queue.put(_STOP)
+            self._capture_ready.set()
+            self._enqueue(None)
+
+    def _capture_frames(self, duration_s: float | None, max_frames: int) -> None:
+        # COM and loopback resources must be opened, used and closed on one thread.
+        with media_resources() as resources:
+            for audio_filter in reversed(self.filters):
+                if isinstance(audio_filter, _Closable):
+                    resources.callback(audio_filter.close)
+            resources.callback(self.capture.close)
+            self.capture.open()
+            self._capture_ready.set()
+            self._encoder_ready.wait()
+            self._produce_frames(duration_s, max_frames)
+
+    def _produce_frames(self, duration_s: float | None, max_frames: int) -> None:
+        deadline = time.perf_counter() + duration_s if duration_s else None
+        while not self._stop.is_set() and (
+            not max_frames or self.stats.frames_captured < max_frames
+        ):
+            if deadline is not None and time.perf_counter() >= deadline:
+                break
+            try:
+                frame = self.capture.read()
+            except StopIteration:
+                logger.info("音频采集到达流末尾")
+                break
+            if frame is None or self._consumer_done.is_set():
+                break
+            frame = self._apply_filters(frame)
+            self.stats.frames_captured += 1
+            self._enqueue(frame)
+
+    def _enqueue(self, frame: Frame | None) -> None:
+        while not self._consumer_done.is_set():
+            try:
+                self._queue.put(frame, timeout=0.1)
+            except queue.Full:
+                self.stats.queue_waits += 1
+            else:
+                return
 
     def _encode(self, frame: Frame) -> None:
         packets = self.encoder.encode(frame)
@@ -186,6 +265,12 @@ class AudioPipeline:
         return frame
 
     def build_stream(self, frame: Frame) -> StreamInfo:
+        """根据第一帧确定采样率和通道数，时间基为微秒.
+
+        Returns:
+            供编码与复用使用的音频流信息。
+
+        """
         stream = StreamInfo(
             stream_id=0,
             media_type=MediaType.AUDIO,
@@ -197,103 +282,127 @@ class AudioPipeline:
         self.stream = stream
         return stream
 
-    def _publish(self, event) -> None:
-        if self.bus is not None:
-            self.bus.publish(event)
-
 
 class SessionAudio:
     """SRT audio stays on a separate worker; its queues cannot stall video."""
 
-    def __init__(self, *, muxer=None, ffmpeg_path="ffmpeg", muted=False):
+    def __init__(
+        self,
+        *,
+        muxer: MpegTsMuxer | None = None,
+        ffmpeg_path: str = "ffmpeg",
+        muted: bool = False,
+    ) -> None:
+        """Start the session worker for either capture or playback."""
         self.muxer, self.ffmpeg_path = muxer, ffmpeg_path
         self.volume = 0.0 if muted else 1.0
         self.closed = threading.Event()
-        self.queue = queue.Queue(maxsize=4)
-        self.playback = None
+        self.queue: queue.Queue[Packet] = queue.Queue(maxsize=4)
+        self._queue_lock = threading.Lock()
+        self.playback: wasapi_playback.WasapiPlayback | None = None
         self.failure = ""
         self.packets = self.frames = 0
+        self.stream = StreamInfo(
+            stream_id=1,
+            media_type=MediaType.AUDIO,
+            codec=CodecId.AAC,
+            sample_rate=48000,
+            channels=2,
+        )
         if muxer is not None:
-            muxer.audio_stream = StreamInfo(
-                stream_id=1,
-                media_type=MediaType.AUDIO,
-                codec=CodecId.AAC,
-                sample_rate=48000,
-                channels=2,
-            )
+            muxer.audio_stream = self.stream
         self.worker = threading.Thread(target=self._run, name="srt-audio", daemon=True)
         self.worker.start()
 
-    def submit(self, packet):
-        if self.queue.full():
-            try:
-                self.queue.get_nowait()
-            except queue.Empty:
-                pass
-        try:
+    def submit(self, packet: Packet) -> None:
+        """Favor fresh playback data without blocking the video reader."""
+        with self._queue_lock:
+            if self.closed.is_set():
+                return
+            if self.queue.full():
+                with suppress(queue.Empty):
+                    self.queue.get_nowait()
+                    self.queue.task_done()
             self.queue.put_nowait(packet)
-        except queue.Full:
-            pass
 
-    def _run(self):
-        capture = codec = None
+    def _run(self) -> None:
         try:
-            stream = StreamInfo(
-                stream_id=1,
-                media_type=MediaType.AUDIO,
-                codec=CodecId.AAC,
-                sample_rate=48000,
-                channels=2,
-            )
-            if self.muxer is not None:
-                from backend.media.audio.capture.windows.wasapi_capture import WasapiCapture
-                from backend.media.audio.codec.encoding.aac import AacEncoder
-
-                while not self.closed.is_set() and not self.muxer.ready.wait(0.05):
-                    pass
-                if self.closed.is_set():
-                    return
-                capture = WasapiCapture()
-                capture.open()
-                codec = AacEncoder(stream, bitrate_kbps=128, ffmpeg_path=self.ffmpeg_path)
-                codec.open()
-                while not self.closed.is_set():
-                    for packet in codec.encode(capture.read()):
-                        if self.closed.is_set():
-                            break
-                        self.muxer.write(packet)
-                        self.packets += 1
-                    self.frames += 1
+            if self.muxer is None:
+                self._play()
             else:
-                from backend.media.audio.codec.decoding.aac import AacDecoder
-                from backend.media.audio.playback.windows.wasapi_playback import WasapiPlayback
-
-                self.playback = WasapiPlayback()
-                self.playback.volume = self.volume
-                self.playback.open()
-                codec = AacDecoder(stream, ffmpeg_path=self.ffmpeg_path)
-                codec.open()
-                while not self.closed.is_set():
-                    try:
-                        packet = self.queue.get(timeout=0.05)
-                    except queue.Empty:
-                        continue
-                    self.packets += 1
-                    for frame in codec.decode(packet):
-                        self.playback.write(frame)
-                        self.frames += 1
+                self._capture(self.muxer)
         except Exception as exc:
             if not self.closed.is_set():
                 self.failure = str(exc)
-                logger.warning("系统声音不可用: %s", exc)
+                logger.warning("系统声音不可用: %s", exc, exc_info=True)
         finally:
-            if capture:
-                capture.close()
-            if codec:
-                codec.close()
-            if self.playback:
-                self.playback.close()
+            self._stop()
 
-    def close(self):
-        self.closed.set()
-        self.worker.join(timeout=5)
+    def _capture(self, muxer: MpegTsMuxer) -> None:
+        while not self.closed.is_set() and not muxer.ready.wait(0.05):
+            pass
+        if self.closed.is_set():
+            return
+        with media_resources() as resources:
+            capture = wasapi_capture.WasapiCapture()
+            resources.callback(capture.close)
+            capture.open()
+            if self.closed.is_set():
+                return
+            encoder = AacEncoder(self.stream, bitrate_kbps=128, ffmpeg_path=self.ffmpeg_path)
+            resources.callback(encoder.close)
+            encoder.open()
+            while not self.closed.is_set():
+                frame = capture.read()
+                if self.closed.is_set():
+                    return
+                for packet in encoder.encode(frame):
+                    if self.closed.is_set():
+                        return
+                    muxer.write(packet)
+                    self.packets += 1
+                self.frames += 1
+
+    def _play(self) -> None:
+        with media_resources() as resources:
+            if self.closed.is_set():
+                return
+            playback = self.playback = wasapi_playback.WasapiPlayback()
+            resources.callback(playback.close)
+            playback.volume = self.volume
+            playback.open()
+            if self.closed.is_set():
+                return
+            decoder = AacDecoder(self.stream, ffmpeg_path=self.ffmpeg_path)
+            resources.callback(decoder.close)
+            decoder.open()
+            while not self.closed.is_set():
+                try:
+                    packet = self.queue.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                try:
+                    if self.closed.is_set():
+                        return
+                    self.packets += 1
+                    for frame in decoder.decode(packet):
+                        if self.closed.is_set():
+                            return
+                        playback.write(frame)
+                        self.frames += 1
+                finally:
+                    self.queue.task_done()
+
+    def _stop(self) -> None:
+        with self._queue_lock:
+            self.closed.set()
+            with suppress(queue.Empty):
+                while True:
+                    self.queue.get_nowait()
+                    self.queue.task_done()
+
+    def close(self) -> None:
+        """Signal shutdown and wait for device cleanup on the owning thread."""
+        self._stop()
+        if self.worker is not threading.current_thread():
+            self.worker.join(timeout=5)

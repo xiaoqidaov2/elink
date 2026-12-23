@@ -1,1 +1,2 @@
-"elink 包：backend/media/video/hwaccel/d3d12（显式包，便于打包工具与 IDE 识别）。"
+# Copyright (c) 2026 Elink contributors
+"""D3D12 纹理描述符与直通前的资源状态检查."""

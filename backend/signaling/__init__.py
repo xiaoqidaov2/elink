@@ -1,1 +1,2 @@
-"elink 包：backend/signaling（显式包，便于打包工具与 IDE 识别）。"
+# Copyright (c) 2026 Elink contributors
+"""基于长度前缀帧的信令通道和 SDP 协商."""

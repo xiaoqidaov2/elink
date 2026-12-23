@@ -59,7 +59,9 @@ class SurfaceRenderer:
         if self._bitmap is None or frame.width != self._width or frame.height != self._height:
             self._width, self._height = frame.width, frame.height
             self._bitmap = bitmap_class.createBitmap(
-                frame.width, frame.height, BITMAP_CONFIG_ARGB_8888
+                frame.width,
+                frame.height,
+                BITMAP_CONFIG_ARGB_8888,
             )
             self._bitmap.setHasAlpha(False)
 
@@ -85,11 +87,11 @@ class SurfaceRenderer:
             self._bitmap = None
         logger.info("Android Surface 渲染端关闭，共显示 %d 帧", self._frames)
 
-    def __enter__(self) -> "SurfaceRenderer":
+    def __enter__(self) -> SurfaceRenderer:
         self.open()
         return self
 
-    def __exit__(self, *exc_info) -> None:
+    def __exit__(self, *_exc_info) -> None:
         self.close()
 
 

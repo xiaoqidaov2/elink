@@ -1,4 +1,5 @@
-"""WebRTC DataChannel 封装。
+# Copyright (c) 2026 Elink contributors
+"""WebRTC DataChannel 封装.
 
 DataChannel 是 SCTP 上的可靠/半可靠消息通道，这里把它包成本项目的
 ``ControlChannel``（见 ``control_channel/datachannel.py``），上层就能无视
@@ -14,16 +15,22 @@ DataChannel 是 SCTP 上的可靠/半可靠消息通道，这里把它包成本�
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
+from backend.control_channel.datachannel import DataChannelControlChannel
 from backend.logging.logger import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = get_logger(__name__)
 
 
 @dataclass
 class DataChannelConfig:
+    """协商时使用的标签、顺序、重传策略和子协议."""
+
     label: str = "control"
     ordered: bool = True
     max_retransmits: int = -1  # -1 表示完全可靠
@@ -31,24 +38,29 @@ class DataChannelConfig:
 
 
 class DataChannel:
-    """持有底层 SCTP 通道的引用，统一收发接口。"""
+    """持有底层 SCTP 通道的引用，统一收发接口."""
 
-    def __init__(self, config: DataChannelConfig | None = None, backend=None) -> None:
+    def __init__(
+        self,
+        config: DataChannelConfig | None = None,
+        backend: object | None = None,
+    ) -> None:
+        """初始化事件注册表，底层通道打开后由 notify_open 通知."""
         self.config = config or DataChannelConfig()
         self.backend = backend
-        self._listeners: dict[str, list[Callable]] = {}
+        self._listeners: dict[str, tuple[Callable[..., None], ...]] = {}
         self._lock = threading.RLock()
         self.ready_state = "connecting"
 
     # ---- 事件 ----
-    def on(self, event: str, callback: Callable) -> None:
-        """支持 ``open`` / ``message`` / ``close`` / ``error``。"""
+    def on(self, event: str, callback: Callable[..., None]) -> None:
+        """按事件注册回调，派发时允许回调修改订阅表."""
         with self._lock:
-            self._listeners.setdefault(event, []).append(callback)
+            self._listeners[event] = (*self._listeners.get(event, ()), callback)
 
-    def _emit(self, event: str, *args) -> None:
+    def _emit(self, event: str, *args: object) -> None:
         with self._lock:
-            listeners = list(self._listeners.get(event, ()))
+            listeners = self._listeners.get(event, ())
         for listener in listeners:
             try:
                 listener(*args)
@@ -57,46 +69,78 @@ class DataChannel:
 
     # ---- 收发 ----
     def send(self, data: bytes | str) -> None:
-        if self.ready_state != "open":
-            raise RuntimeError(f"DataChannel 未就绪: {self.ready_state}")
-        if self.backend is None:
-            raise RuntimeError("DataChannel 没有底层实现")
+        """把文本或二进制消息交给底层同步通道.
 
-        payload = data.encode("utf-8") if isinstance(data, str) else data
-        sender = getattr(self.backend, "send", None)
-        if sender is None:
-            raise RuntimeError("底层实现缺少 send")
-        sender(payload)
+        Raises:
+            RuntimeError: 通道未就绪或底层缺少发送接口。
+
+        """
+        if self.ready_state != "open":
+            message = f"DataChannel 未就绪: {self.ready_state}"
+            raise RuntimeError(message)
+        if self.backend is None:
+            message = "DataChannel 没有底层实现"
+            raise RuntimeError(message)
+
+        sender: Callable[[bytes], object] | None = getattr(self.backend, "send", None)
+        if callable(sender):
+            sender(data.encode() if isinstance(data, str) else data)
+            return
+        message = "底层实现缺少 send"
+        raise RuntimeError(message)
 
     def close(self) -> None:
-        if self.backend is not None:
-            closer = getattr(self.backend, "close", None)
+        """只通知一次关闭，并在底层释放失败后保留关闭状态."""
+        with self._lock:
+            if self.ready_state == "closed":
+                return
+            self.ready_state = "closed"
+        try:
+            closer: Callable[[], object] | None = getattr(self.backend, "close", None)
             if callable(closer):
                 closer()
-        self.ready_state = "closed"
-        self._emit("close")
+        finally:
+            self._emit("close")
 
     # ---- 状态回调（由底层栈调用） ----
     def notify_open(self) -> None:
-        self.ready_state = "open"
+        """向监听方报告通道已就绪."""
+        with self._lock:
+            if self.ready_state != "connecting":
+                return
+            self.ready_state = "open"
         self._emit("open")
 
     def notify_message(self, payload: bytes | str) -> None:
-        self._emit("message", payload)
+        """将收到的消息交给当前监听方."""
+        if self.ready_state == "open":
+            self._emit("message", payload)
 
     def notify_error(self, error: Exception) -> None:
+        """将原始异常交给错误监听方."""
         self._emit("error", error)
 
     def describe(self) -> str:
+        """描述通道配置和就绪状态.
+
+        Returns:
+            不含消息内容的单行状态摘要。
+
+        """
         return (
             f"DataChannel[{self.config.label}] ordered={self.config.ordered} "
             f"retransmits={self.config.max_retransmits} state={self.ready_state}"
         )
 
 
-def create_control_channel(config: DataChannelConfig | None = None, backend=None):
-    """构造一个可直接给控制协议用的通道。"""
-    from backend.control_channel.datachannel import DataChannelControlChannel
+def create_control_channel(
+    config: DataChannelConfig | None = None,
+    backend: object | None = None,
+) -> DataChannelControlChannel:
+    """为底层实现配置 DataChannel 并包装控制协议.
 
-    channel = DataChannel(config, backend)
-    return DataChannelControlChannel(channel)
+    Returns:
+        尚未绑定消息回调的控制通道适配器。
+
+    """
+    return DataChannelControlChannel(DataChannel(config, backend))

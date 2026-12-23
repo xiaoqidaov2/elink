@@ -1,1 +1,2 @@
-"elink 包：backend/pipeline（显式包，便于打包工具与 IDE 识别）。"
+# Copyright (c) 2026 Elink contributors
+"""Configuration shared by the audio and video capture queues."""

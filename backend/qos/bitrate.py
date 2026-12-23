@@ -1,4 +1,5 @@
-"""码率分配。
+# Copyright (c) 2026 Elink contributors
+"""码率分配.
 
 原则：**音频优先**。音频码率低但对连续性极敏感，所以先按固定值预留，
 剩下的才给视频；视频拿到的是「估计可用带宽 - 音频 - 冗余开销」。
@@ -21,7 +22,7 @@ logger = get_logger(__name__)
 
 @dataclass(frozen=True)
 class Allocation:
-    """一次分配结果（kbps）。"""
+    """一次分配结果（kbps）."""
 
     video_kbps: int
     audio_kbps: int
@@ -29,9 +30,16 @@ class Allocation:
 
     @property
     def total_kbps(self) -> int:
+        """返回包含冗余开销的总码率."""
         return self.video_kbps + self.audio_kbps + self.overhead_kbps
 
     def describe(self) -> str:
+        """格式化本次分配的各项码率.
+
+        Returns:
+            视频、音频、冗余开销及总码率摘要。
+
+        """
         return (
             f"video={self.video_kbps}k audio={self.audio_kbps}k "
             f"overhead={self.overhead_kbps}k total={self.total_kbps}k"
@@ -39,7 +47,7 @@ class Allocation:
 
 
 class BitrateAllocator:
-    """把可用带宽切成「音频 + 视频 + 冗余」。"""
+    """把可用带宽切成「音频 + 视频 + 冗余」."""
 
     def __init__(
         self,
@@ -49,6 +57,7 @@ class BitrateAllocator:
         overhead_ratio: float = 0.08,
         max_step_ratio: float = 0.5,
     ) -> None:
+        """从视频码率下限开始应用步进限制."""
         self.audio_kbps = audio_kbps
         self.min_video_kbps = min_video_kbps
         self.max_video_kbps = max_video_kbps
@@ -58,9 +67,16 @@ class BitrateAllocator:
 
     @property
     def current_video_kbps(self) -> int:
+        """返回上次分配的视频码率."""
         return self._current_video_kbps
 
     def allocate(self, available_kbps: float, *, audio_enabled: bool = True) -> Allocation:
+        """预留音频和冗余带宽，按视频预算及单次变化上限分配.
+
+        Returns:
+            各项码率（kbps），视频下限和步进限制可能使总量超出可用带宽。
+
+        """
         audio = self.audio_kbps if audio_enabled else 0
         overhead = max(0, int(available_kbps * self.overhead_ratio))
         budget = available_kbps - audio - overhead
@@ -74,10 +90,12 @@ class BitrateAllocator:
         # 平滑：单次变化不超过 max_step_ratio
         lower = int(self._current_video_kbps * (1 - self.max_step_ratio))
         upper = int(self._current_video_kbps * (1 + self.max_step_ratio))
-        video = max(self.min_video_kbps, min(self.max_video_kbps, max(lower, min(upper, video))))
+        video = max(lower, min(upper, video))
+        video = max(self.min_video_kbps, min(self.max_video_kbps, video))
         self._current_video_kbps = video
 
         return Allocation(video_kbps=video, audio_kbps=audio, overhead_kbps=overhead)
 
     def reset(self) -> None:
+        """重置步进基准，不改变带宽配置."""
         self._current_video_kbps = self.min_video_kbps

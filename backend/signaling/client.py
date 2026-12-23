@@ -1,4 +1,5 @@
-"""信令客户端。
+# Copyright (c) 2026 Elink contributors
+"""信令客户端.
 
 只负责「与服务端交换 offer/answer/candidate」，不做 SDP 文本处理（那是
 ``sdp.py`` 的事），也不做重连决策（那是 ``session/reconnect.py`` 的事）。
@@ -11,157 +12,209 @@
 from __future__ import annotations
 
 import socket
-import ssl
-import struct
 import threading
-from collections.abc import Callable
+from contextlib import ExitStack, suppress
+from dataclasses import KW_ONLY, dataclass, field
+from typing import TYPE_CHECKING, TypeVar
 
 from backend.errors.network import NetworkError, TransportClosedError, TransportTimeoutError
 from backend.logging.logger import get_logger
 from backend.signaling import messages as msg
 
+if TYPE_CHECKING:
+    import ssl
+    from collections.abc import Callable
+
 logger = get_logger(__name__)
+_Response = TypeVar("_Response", bound=msg.Message)
 
-MAX_FRAME = 8 * 1024 * 1024
+
+@dataclass
+class _Pending:
+    ready: threading.Event = field(default_factory=threading.Event)
+    response: msg.Message | None = None
+
+    def wait(self, expect: type[_Response], timeout_s: float) -> _Response:
+        if not self.ready.wait(timeout_s):
+            reason = f"等待 {expect.__name__} 超时"
+            raise TransportTimeoutError(reason)
+        if not isinstance(self.response, expect):
+            reason = f"等待 {expect.__name__} 时信令连接断开"
+            raise TransportClosedError(reason)
+        return self.response
 
 
+@dataclass(eq=False, repr=False)
 class SignalingClient:
-    """线程安全的信令客户端（后台线程收包，回调在收包线程里触发）。"""
+    """由独立读线程分发应答的信令客户端."""
 
-    def __init__(
-        self,
-        host: str,
-        port: int,
-        *,
-        tls_context: ssl.SSLContext | None = None,
-        server_hostname: str | None = None,
-        timeout_s: float = 10.0,
-        on_message: Callable[[msg.Message], None] | None = None,
-        on_disconnect: Callable[[str], None] | None = None,
-    ) -> None:
-        self.host = host
-        self.port = port
-        self.tls_context = tls_context
-        self.server_hostname = server_hostname or host
-        self.timeout_s = timeout_s
-        self.on_message = on_message
-        self.on_disconnect = on_disconnect
+    host: str
+    port: int
+    _: KW_ONLY
+    tls_context: ssl.SSLContext | None = None
+    server_hostname: str | None = None
+    timeout_s: float = 10.0
+    on_message: Callable[[msg.Message], None] | None = None
+    on_disconnect: Callable[[str], None] | None = None
 
+    def __post_init__(self) -> None:
+        """确定 TLS 主机名并初始化连接和请求的同步状态."""
+        self.server_hostname = self.server_hostname or self.host
         self._socket: socket.socket | None = None
-        self._reader: threading.Thread | None = None
         self._send_lock = threading.Lock()
-        self._closed = threading.Event()
-        self._pending: dict[str, threading.Event] = {}
-        self._received: dict[str, msg.Message] = {}
+        self._lock = threading.Lock()
+        self._pending: dict[str, _Pending] = {}
 
-    # ---- 生命周期 ----
     def connect(self) -> None:
-        try:
-            raw = socket.create_connection((self.host, self.port), timeout=self.timeout_s)
-        except OSError as exc:
-            raise NetworkError(
-                f"无法连接信令服务 {self.host}:{self.port}", detail=str(exc)
-            ) from exc
+        """仅在连接及可选 TLS 握手成功后发布套接字.
 
-        if self.tls_context is not None:
-            raw = self.tls_context.wrap_socket(raw, server_hostname=self.server_hostname)
+        Raises:
+            NetworkError: 建立连接失败或已有活动连接。
 
-        raw.settimeout(None)
-        self._socket = raw
-        self._closed.clear()
-        self._reader = threading.Thread(
-            target=self._read_loop, name="signaling-client", daemon=True
-        )
-        self._reader.start()
+        """
+        with ExitStack() as cleanup:
+            try:
+                sock = self._open_socket(cleanup)
+                self._start_reader(sock)
+            except OSError as exc:
+                reason = f"无法连接信令服务 {self.host}:{self.port}"
+                raise NetworkError(reason, detail=str(exc)) from exc
+            cleanup.pop_all()
         logger.info("信令已连接: %s:%d", self.host, self.port)
 
-    def close(self, reason: str = "client closed") -> None:
-        self._closed.set()
-        if self._socket is not None:
-            try:
-                self._socket.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            self._socket.close()
-            self._socket = None
-        if self.on_disconnect is not None:
-            self.on_disconnect(reason)
+    def _open_socket(self, cleanup: ExitStack) -> socket.socket:
+        sock = socket.create_connection((self.host, self.port), timeout=self.timeout_s)
+        cleanup.callback(sock.close)
+        if self.tls_context is not None:
+            sock = self.tls_context.wrap_socket(sock, server_hostname=self.server_hostname)
+            cleanup.callback(sock.close)
+        sock.settimeout(None)
+        return sock
 
-    @property
-    def connected(self) -> bool:
-        return self._socket is not None and not self._closed.is_set()
-
-    # ---- 发送 ----
-    def send(self, message: msg.Message) -> None:
-        if self._socket is None:
-            raise TransportClosedError("信令通道未连接")
-        payload = msg.encode(message).encode("utf-8")
-        if len(payload) > MAX_FRAME:
-            raise NetworkError("信令消息过大", detail=f"{len(payload)} 字节")
-        frame = struct.pack("!I", len(payload)) + payload
-        with self._send_lock:
-            try:
-                self._socket.sendall(frame)
-            except OSError as exc:
-                raise TransportClosedError("信令发送失败", detail=str(exc)) from exc
-        logger.debug("信令发出: %s", message.type)
-
-    def request(self, message: msg.Message, expect: type[msg.Message], timeout_s: float = 10.0):
-        """发一条消息并等指定类型的应答（同步语义，便于写线性流程）。"""
-        event = threading.Event()
-        self._pending[expect.__name__] = event
-        self.send(message)
-        if not event.wait(timeout_s):
-            self._pending.pop(expect.__name__, None)
-            raise TransportTimeoutError(f"等待 {expect.__name__} 超时")
-        self._pending.pop(expect.__name__, None)
-        return self._received.pop(expect.__name__, None)
-
-    # ---- 接收 ----
-    def _read_loop(self) -> None:
-        assert self._socket is not None
-        try:
-            while not self._closed.is_set():
-                header = self._recv_exact(4)
-                if header is None:
-                    break
-                (length,) = struct.unpack("!I", header)
-                if length == 0 or length > MAX_FRAME:
-                    raise NetworkError("非法信令帧长度", detail=str(length))
-                payload = self._recv_exact(length)
-                if payload is None:
-                    break
-                try:
-                    message = msg.decode(payload)
-                except msg.SignalingError:
-                    logger.exception("无法解析信令消息，已忽略")
-                    continue
-                self._dispatch(message)
-        except (OSError, NetworkError) as exc:
-            logger.debug("信令读循环结束: %s", exc)
-        finally:
-            reason = "remote closed" if not self._closed.is_set() else "client closed"
-            self._closed.set()
+    def _start_reader(self, sock: socket.socket) -> None:
+        with self._lock:
             if self._socket is not None:
-                self._socket.close()
+                reason = "信令通道已连接"
+                raise NetworkError(reason)
+            reader = threading.Thread(
+                target=self._read_loop,
+                args=(sock,),
+                name="signaling-client",
+                daemon=True,
+            )
+            self._socket = sock
+            try:
+                reader.start()
+            except (RuntimeError, OSError):
                 self._socket = None
+                raise
+
+    def close(self, reason: str = "client closed") -> None:
+        """断开当前连接，唤醒未完成的请求并仅通知一次."""
+        sock = self._socket
+        if sock is not None:
+            self._disconnect(sock, reason)
+
+    def _disconnect(self, sock: socket.socket, reason: str) -> None:
+        with self._lock:
+            if self._socket is not sock:
+                return
+            self._socket = None
+            for pending in self._pending.values():
+                pending.ready.set()
+            self._pending.clear()
+        with suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+        try:
+            sock.close()
+        finally:
             if self.on_disconnect is not None:
                 self.on_disconnect(reason)
 
-    def _dispatch(self, message: msg.Message) -> None:
-        event = self._pending.get(message.type)
-        if event is not None:
-            self._received[message.type] = message
-            event.set()
+    @property
+    def connected(self) -> bool:
+        """当前是否有可写的连接."""
+        return self._socket is not None
+
+    def _connection(self) -> socket.socket:
+        sock = self._socket
+        if sock is None:
+            reason = "信令通道未连接"
+            raise TransportClosedError(reason)
+        return sock
+
+    def send(self, message: msg.Message) -> None:
+        """向当前连接写入一条信令消息."""
+        self._send(self._connection(), message)
+
+    def _send(self, sock: socket.socket, message: msg.Message) -> None:
+        frame = msg.encode_frame(message)
+        with self._send_lock:
+            try:
+                sock.sendall(frame)
+            except OSError as exc:
+                reason = "信令发送失败"
+                raise TransportClosedError(reason, detail=str(exc)) from exc
+
+    def request(
+        self,
+        message: msg.Message,
+        expect: type[_Response],
+        timeout_s: float = 10.0,
+    ) -> _Response:
+        """按类型等待第一条应答，同一连接不允许并发等待相同类型.
+
+        连接关闭会抛出 TransportClosedError，逾期未收到应答则抛出 TransportTimeoutError。
+
+        Returns:
+            收到的指定类型消息；该消息也会传递给 on_message。
+
+        Raises:
+            NetworkError: 同类型请求尚未结束或消息无法编码。
+
+        """
+        key = expect.__name__
+        pending = _Pending()
+        with self._lock:
+            sock = self._connection()
+            if key in self._pending:
+                reason = f"已有请求正在等待 {key}"
+                raise NetworkError(reason)
+            self._pending[key] = pending
+        try:
+            self._send(sock, message)
+            return pending.wait(expect, timeout_s)
+        finally:
+            with self._lock:
+                if self._pending.get(key) is pending:
+                    del self._pending[key]
+
+    def _read_loop(self, sock: socket.socket) -> None:
+        try:
+            self._read_messages(sock)
+        except (OSError, NetworkError) as exc:
+            logger.debug("信令读循环结束: %s", exc)
+        finally:
+            self._disconnect(sock, "remote closed")
+
+    def _read_messages(self, sock: socket.socket) -> None:
+        while self._socket is sock:
+            try:
+                message = msg.read_frame(sock)
+            except msg.SignalingError:
+                logger.warning("无法解析信令消息，已忽略")
+                continue
+            if message is None:
+                return
+            self._dispatch(sock, message)
+
+    def _dispatch(self, sock: socket.socket, message: msg.Message) -> None:
+        with self._lock:
+            if self._socket is not sock:
+                return
+            pending = self._pending.get(message.type)
+            if pending is not None and pending.response is None:
+                pending.response = message
+                pending.ready.set()
         if self.on_message is not None:
             self.on_message(message)
-
-    def _recv_exact(self, size: int) -> bytes | None:
-        assert self._socket is not None
-        chunks = bytearray()
-        while len(chunks) < size:
-            chunk = self._socket.recv(size - len(chunks))
-            if not chunk:
-                return None if not chunks else bytes(chunks).ljust(size, b"\x00")
-            chunks += chunk
-        return bytes(chunks)

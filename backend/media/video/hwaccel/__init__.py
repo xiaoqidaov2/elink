@@ -1,1 +1,2 @@
-"elink 包：backend/media/video/hwaccel（显式包，便于打包工具与 IDE 识别）。"
+# Copyright (c) 2026 Elink contributors
+"""Direct3D 纹理描述符与同域帧转发."""

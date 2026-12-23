@@ -1,4 +1,5 @@
-"""端到端加密（E2EE）。
+# Copyright (c) 2026 Elink contributors
+"""端到端加密（E2EE）.
 
 与 DTLS-SRTP 的区别：DTLS-SRTP 只保护「链路」，中间服务器（SFU/中继）能看到
 明文；E2EE 保护的是「内容」，只有两端能解。
@@ -10,8 +11,8 @@
 - AAD 绑定流标识与序号，防止把 A 流的包重放到 B 流；
 - 需要 ``cryptography`` 包；没有时明确报错，不做「假装加密」的降级。
 
-密钥轮换：按 ``max_frames_per_key`` 或时长触发，老密钥保留一小段时间用于
-解密迟到的包。
+密钥轮换：按 ``max_frames_per_key`` 或显式调用触发，保留最近两个旧版本，
+供迟到包解密使用。
 """
 
 from __future__ import annotations
@@ -20,46 +21,80 @@ import os
 import struct
 import time
 from dataclasses import dataclass
+from threading import RLock
+from typing import TYPE_CHECKING, Self
 
 from backend.errors.base import ElinkError, ErrorCode
 from backend.logging.logger import get_logger
 
+if TYPE_CHECKING:
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
 logger = get_logger(__name__)
+_HEADER = struct.Struct("!HI")
+_COUNTER_LIMIT = 1 << 32
+_MAX_KEY_ID = (1 << 16) - 1
+_PREFIX_SIZE = 4
+_RECENT_KEYS = 2
+_KEY_SIZES = frozenset({16, 24, 32})
 
-try:  # pragma: no cover - 可选依赖
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # type: ignore
 
-    _CRYPTO_AVAILABLE = True
-except ImportError:  # pragma: no cover
-    AESGCM = None  # type: ignore
-    _CRYPTO_AVAILABLE = False
+def _load_backend() -> tuple[type[AESGCM], type[InvalidTag]] | None:
+    try:
+        from cryptography.exceptions import InvalidTag
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError:
+        return None
+    return AESGCM, InvalidTag
+
+
+_BACKEND = _load_backend()
 
 
 class E2eeError(ElinkError):
+    """Frame encryption, authentication or key selection failed."""
+
     code = ErrorCode.PERMISSION
 
 
 @dataclass
 class EncryptedPayload:
-    """加密后的载荷（可直接塞进 RTP / 控制消息）。"""
+    """加密后的载荷（可直接塞进 RTP / 控制消息）."""
 
     ciphertext: bytes
     key_id: int
     counter: int
 
     def pack(self) -> bytes:
-        return struct.pack("!HI", self.key_id, self.counter) + self.ciphertext
+        """Prefix the authenticated frame with its key and sequence number.
+
+        Returns:
+            The binary header followed by the authenticated ciphertext.
+
+        """
+        return _HEADER.pack(self.key_id, self.counter) + self.ciphertext
 
     @classmethod
-    def unpack(cls, data: bytes) -> "EncryptedPayload":
-        if len(data) < 6:
-            raise E2eeError("加密载荷长度不足")
-        key_id, counter = struct.unpack("!HI", data[:6])
-        return cls(ciphertext=data[6:], key_id=key_id, counter=counter)
+    def unpack(cls, data: bytes) -> Self:
+        """Decode the wire header without copying the prefix.
+
+        Returns:
+            An encrypted frame ready for authentication.
+
+        Raises:
+            E2eeError: The header is incomplete.
+
+        """
+        if len(data) < _HEADER.size:
+            reason = "加密载荷长度不足"
+            raise E2eeError(reason)
+        key_id, counter = _HEADER.unpack_from(data)
+        return cls(ciphertext=data[_HEADER.size :], key_id=key_id, counter=counter)
 
 
 class FrameCipher:
-    """单向的帧加解密（每个方向一个实例）。"""
+    """单向的帧加解密（每个方向一个实例）."""
 
     def __init__(
         self,
@@ -69,17 +104,34 @@ class FrameCipher:
         nonce_prefix: bytes = b"",
         max_frames_per_key: int = 1_000_000,
     ) -> None:
-        if not _CRYPTO_AVAILABLE:
-            raise E2eeError("E2EE 需要 cryptography 包（pip install cryptography）")
-        if len(key) not in (16, 24, 32):
-            raise E2eeError(f"非法密钥长度: {len(key)}")
-        self._aead = AESGCM(key)
-        self.key = key
+        """Bind a single stream to an authenticated encryption context.
+
+        Raises:
+            E2eeError: The backend, stream ID, key, nonce prefix or frame limit is invalid.
+
+        """
+        if _BACKEND is None:
+            reason = "E2EE 需要 cryptography 包（pip install cryptography）"
+            raise E2eeError(reason)
+        if type(stream_id) is not int or not 0 <= stream_id < _COUNTER_LIMIT:
+            reason = "流编号超出协议范围"
+            raise E2eeError(reason)
+        if type(max_frames_per_key) is not int or not 1 <= max_frames_per_key <= _COUNTER_LIMIT:
+            reason = "密钥帧数限制超出协议范围"
+            raise E2eeError(reason)
+        if len(key) not in _KEY_SIZES:
+            reason = f"非法密钥长度: {len(key)}"
+            raise E2eeError(reason)
+        self._prefix = nonce_prefix or bytes(_PREFIX_SIZE)
+        if len(self._prefix) != _PREFIX_SIZE:
+            reason = "nonce 前缀必须是 4 字节"
+            raise E2eeError(reason)
+        self._lock = RLock()
+        self._factory, self._invalid_tag = _BACKEND
+        self._aead = self._factory(key)
+        self.key: bytes = key
         self.key_id = 0
         self.stream_id = stream_id
-        self._prefix = nonce_prefix or b"\x00\x00\x00\x00"
-        if len(self._prefix) != 4:
-            raise E2eeError("nonce 前缀必须是 4 字节")
         self._counter = 0
         self._rotate_after = max_frames_per_key
         self._created_at = time.monotonic()
@@ -87,62 +139,107 @@ class FrameCipher:
 
     @property
     def counter(self) -> int:
+        """Number of frames reserved using the current key."""
         return self._counter
 
-    def _next_nonce(self) -> tuple[bytes, int]:
-        counter = self._counter
-        self._counter += 1
-        return self._prefix + struct.pack("!Q", counter & 0xFFFFFFFFFFFFFFFF), counter
-
     def _aad(self, key_id: int, counter: int) -> bytes:
-        return struct.pack("!I I I Q", self.stream_id, key_id, 0, counter)
+        return struct.pack("!IIIQ", self.stream_id, key_id, 0, counter)
 
     def encrypt(self, plaintext: bytes) -> EncryptedPayload:
-        if self._counter >= self._rotate_after:
-            self.rotate()
+        """Reserve a counter and the associated key together before encrypting.
 
-        nonce, counter = self._next_nonce()
-        ciphertext = self._aead.encrypt(nonce, plaintext, self._aad(self.key_id, counter))
-        return EncryptedPayload(ciphertext=ciphertext, key_id=self.key_id, counter=counter)
+        Returns:
+            The sealed frame with the key ID and counter used for authentication.
+
+        """
+        with self._lock:
+            if self._counter >= self._rotate_after:
+                self.rotate()
+            aead, key_id, counter = self._aead, self.key_id, self._counter
+            self._counter += 1
+        nonce = self._prefix + struct.pack("!Q", counter)
+        ciphertext = aead.encrypt(nonce, plaintext, self._aad(key_id, counter))
+        return EncryptedPayload(ciphertext=ciphertext, key_id=key_id, counter=counter)
 
     def decrypt(self, payload: EncryptedPayload) -> bytes:
-        aead = (
-            self._aead if payload.key_id == self.key_id else self._recent_keys.get(payload.key_id)
-        )
-        if aead is None:
-            raise E2eeError(f"未知的密钥版本: {payload.key_id}")
+        """Authenticate a current or recently rotated frame.
 
-        nonce = self._prefix + struct.pack("!Q", payload.counter & 0xFFFFFFFFFFFFFFFF)
+        Returns:
+            The original frame contents.
+
+        Raises:
+            E2eeError: The header, key version or authentication tag is invalid.
+
+        """
+        if not 0 <= payload.counter < _COUNTER_LIMIT:
+            reason = "帧编号超出协议范围"
+            raise E2eeError(reason)
+        with self._lock:
+            aead = (
+                self._aead
+                if payload.key_id == self.key_id
+                else self._recent_keys.get(payload.key_id)
+            )
+        if aead is None:
+            reason = f"未知的密钥版本: {payload.key_id}"
+            raise E2eeError(reason)
+        nonce = self._prefix + struct.pack("!Q", payload.counter)
         try:
             return aead.decrypt(
-                nonce, payload.ciphertext, self._aad(payload.key_id, payload.counter)
+                nonce,
+                payload.ciphertext,
+                self._aad(payload.key_id, payload.counter),
             )
-        except Exception as exc:  # cryptography 抛 InvalidTag
-            raise E2eeError("E2EE 解密失败（密钥不匹配或数据被篡改）") from exc
+        except self._invalid_tag as exc:
+            reason = "E2EE 解密失败（密钥不匹配或数据被篡改）"
+            raise E2eeError(reason) from exc
 
     def rotate(self, new_key: bytes | None = None) -> int:
-        """轮换密钥；老密钥保留用于解密迟到包。"""
-        old_id = self.key_id
-        self._recent_keys[old_id] = self._aead
-        self.key = new_key or os.urandom(32)
-        self._aead = AESGCM(self.key)
-        self.key_id = (self.key_id + 1) & 0xFFFF
-        self._counter = 0
-        self._created_at = time.monotonic()
-        if len(self._recent_keys) > 2:
-            oldest = min(self._recent_keys)
-            self._recent_keys.pop(oldest, None)
-        logger.info("E2EE 密钥轮换: id=%d", self.key_id)
-        return self.key_id
+        """Install the new context only after key validation succeeds.
+
+        Returns:
+            The new wire key ID.
+
+        Raises:
+            E2eeError: The requested key is invalid or already in use.
+
+        """
+        key = os.urandom(32) if new_key is None else new_key
+        with self._lock:
+            if len(key) not in _KEY_SIZES or key == self.key:
+                reason = "新密钥长度无效或与当前密钥相同"
+                raise E2eeError(reason)
+            replacement = self._factory(key)
+            self._recent_keys[self.key_id] = self._aead
+            if len(self._recent_keys) > _RECENT_KEYS:
+                del self._recent_keys[next(iter(self._recent_keys))]
+            key_id = (self.key_id + 1) & _MAX_KEY_ID
+            self.key, self._aead, self.key_id = key, replacement, key_id
+            self._counter = 0
+            self._created_at = time.monotonic()
+        logger.info("E2EE 密钥轮换: id=%d", key_id)
+        return key_id
 
     def stats(self) -> dict[str, float]:
-        return {
-            "key_id": float(self.key_id),
-            "counter": float(self._counter),
-            "age_s": time.monotonic() - self._created_at,
-        }
+        """Return counters for a single key version without exposing the key.
+
+        Returns:
+            The key ID, frame counter and age in seconds from one snapshot.
+
+        """
+        with self._lock:
+            return {
+                "key_id": float(self.key_id),
+                "counter": float(self._counter),
+                "age_s": time.monotonic() - self._created_at,
+            }
 
 
 def available() -> bool:
-    """E2EE 是否可用（取决于是否装了 cryptography）。"""
-    return _CRYPTO_AVAILABLE
+    """Report whether the optional authenticated encryption backend loaded.
+
+    Returns:
+        True if encrypted frames can be authenticated and decrypted.
+
+    """
+    return _BACKEND is not None

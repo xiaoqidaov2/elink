@@ -1,18 +1,58 @@
-"""缩放（最近邻 / 双线性）。
+# Copyright (c) 2026 Elink contributors
+"""缩放（最近邻 / 双线性）.
 
 窗口缩放这种「下行链路」场景用最近邻就够（快、无振铃）；需要保真时用双线性。
-最近邻使用 NumPy 批量索引；双线性保留按行处理。
+两种模式都使用 NumPy 批量索引，避免在视频帧路径执行 Python 逐像素循环。
 """
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 
-from backend.media.frame import Frame
 from backend.media.video.filter.pixel_format import BaseVideoFilter
+
+if TYPE_CHECKING:
+    from numpy.typing import NDArray
+
+    from backend.media.frame import Frame
+
+
+def _linear_axis(
+    source: int,
+    target: int,
+) -> tuple[NDArray[np.intp], NDArray[np.intp], NDArray[np.float64]]:
+    positions = (np.arange(target) + 0.5) * source / target - 0.5
+    np.maximum(positions, 0, out=positions)
+    start = positions.astype(np.intp)
+    return start, np.minimum(source - 1, start + 1), positions - start
+
+
+def _bilinear(pixels: NDArray[np.uint8], width: int, height: int) -> NDArray[np.uint8]:
+    x0, x1, wx = _linear_axis(pixels.shape[1], width)
+    y0, y1, wy = _linear_axis(pixels.shape[0], height)
+    wx = wx[:, None]
+    wy = wy[:, None, None]
+    left = 1 - wx
+    out = np.empty((height, width, 4), dtype=np.uint8)
+    # Limit floating-point scratch memory to a band of output rows.
+    for start in range(0, height, 64):
+        band = slice(start, start + 64)
+        top = pixels[y0[band, None], x0] * left
+        top += pixels[y0[band, None], x1] * wx
+        bottom = pixels[y1[band, None], x0] * left
+        bottom += pixels[y1[band, None], x1] * wx
+        top *= 1 - wy[band]
+        bottom *= wy[band]
+        top += bottom
+        out[band] = top
+    return out
 
 
 class Scaler(BaseVideoFilter):
+    """Resize video with nearest-neighbor or bilinear sampling."""
+
     name = "scaler"
 
     def __init__(
@@ -23,8 +63,15 @@ class Scaler(BaseVideoFilter):
         bilinear: bool = False,
         keep_aspect: bool = False,
     ) -> None:
+        """Select the output bounds and interpolation policy.
+
+        Raises:
+            ValueError: A target dimension is nonpositive.
+
+        """
         if width <= 0 or height <= 0:
-            raise ValueError("缩放目标尺寸必须大于 0")
+            message = "缩放目标尺寸必须大于 0"
+            raise ValueError(message)
         self.width = width
         self.height = height
         self.bilinear = bilinear
@@ -40,15 +87,19 @@ class Scaler(BaseVideoFilter):
         return max(2, int(self.height * source_ratio)), self.height
 
     def process(self, frame: Frame) -> Frame:
+        """Sample visible pixels at the requested dimensions.
+
+        Returns:
+            The original frame at native size, otherwise packed BGRA.
+
+        """
         target_width, target_height = self._target_size(frame)
         if (target_width, target_height) == (frame.width, frame.height):
             return frame
         frame = frame.bgra()
 
-        source = bytes(frame.data)
-        source_stride = frame.width * 4
+        pixels = frame.packed_pixels()
         if not self.bilinear:
-            pixels = np.frombuffer(source, dtype=np.uint8).reshape(frame.height, frame.width, 4)
             xs = np.minimum(
                 (np.arange(target_width) * (frame.width / target_width)).astype(int),
                 frame.width - 1,
@@ -57,35 +108,12 @@ class Scaler(BaseVideoFilter):
                 (np.arange(target_height) * (frame.height / target_height)).astype(int),
                 frame.height - 1,
             )
-            out = pixels[ys[:, None], xs].tobytes()
+            out = pixels[ys[:, None], xs]
         else:
-            out = bytearray(target_width * target_height * 4)
-            for y in range(target_height):
-                y_ratio = (y + 0.5) * frame.height / target_height - 0.5
-                y0 = max(0, int(y_ratio))
-                y1 = min(frame.height - 1, y0 + 1)
-                wy = y_ratio - y0
-                row0 = y0 * source_stride
-                row1 = y1 * source_stride
-                target_row = y * target_width * 4
-                for x in range(target_width):
-                    x_ratio = (x + 0.5) * frame.width / target_width - 0.5
-                    x0 = max(0, int(x_ratio))
-                    x1 = min(frame.width - 1, x0 + 1)
-                    wx = x_ratio - x0
-
-                    base0 = row0 + x0 * 4
-                    base1 = row0 + x1 * 4
-                    base2 = row1 + x0 * 4
-                    base3 = row1 + x1 * 4
-                    for channel in range(4):
-                        top = source[base0 + channel] * (1 - wx) + source[base1 + channel] * wx
-                        bottom = source[base2 + channel] * (1 - wx) + source[base3 + channel] * wx
-                        value = top * (1 - wy) + bottom * wy
-                        out[target_row + x * 4 + channel] = int(value)
+            out = _bilinear(pixels, target_width, target_height)
 
         return frame.with_data(
-            bytes(out),
+            out.data.cast("B"),
             width=target_width,
             height=target_height,
             linesize=target_width * 4,
