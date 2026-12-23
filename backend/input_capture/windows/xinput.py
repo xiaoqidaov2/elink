@@ -1,4 +1,5 @@
-"""XInput 手柄采集（Windows）。
+# Copyright (c) 2026 Elink contributors
+"""XInput 手柄采集（Windows）.
 
 轮询最多 4 个物理手柄，状态变化时回调 ``(index, values)``；values 与
 ``input_injection/windows/vigem.py`` 的 ``_Pad`` 字段顺序一致：
@@ -10,104 +11,155 @@
 
 from __future__ import annotations
 
-import ctypes as C
+import ctypes as c
 import os
 import threading
-from ctypes import wintypes as W
+from ctypes import wintypes as w
+from typing import TYPE_CHECKING
+
+from backend.logging.logger import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
+
+logger = get_logger(__name__)
 
 
-class _Pad(C.Structure):
+class _Pad(c.Structure):
+    buttons: int
+    lt: int
+    rt: int
+    lx: int
+    ly: int
+    rx: int
+    ry: int
+
     _fields_ = [
-        ("buttons", C.c_ushort),
-        ("lt", C.c_ubyte),
-        ("rt", C.c_ubyte),
-        ("lx", C.c_short),
-        ("ly", C.c_short),
-        ("rx", C.c_short),
-        ("ry", C.c_short),
+        ("buttons", c.c_ushort),
+        ("lt", c.c_ubyte),
+        ("rt", c.c_ubyte),
+        ("lx", c.c_short),
+        ("ly", c.c_short),
+        ("rx", c.c_short),
+        ("ry", c.c_short),
     ]
 
 
-class _PadState(C.Structure):
-    _fields_ = [("packet", W.DWORD), ("pad", _Pad)]
+class _PadState(c.Structure):
+    packet: int
+    pad: _Pad
+
+    _fields_ = [("packet", w.DWORD), ("pad", _Pad)]
 
 
-class _Vibration(C.Structure):
-    _fields_ = [("left", C.c_ushort), ("right", C.c_ushort)]
+class _Vibration(c.Structure):
+    left: int
+    right: int
+
+    _fields_ = [("left", c.c_ushort), ("right", c.c_ushort)]
 
 
 def available() -> bool:
+    """判断平台是否支持 XInput，不加载系统库.
+
+    Returns:
+        当前是否运行在 Windows 上。
+
+    """
     return os.name == "nt"
 
 
 class XInputPoller:
-    """独立线程轮询 XInput；仅在状态变化时回调，默认 60Hz。"""
+    """独立线程轮询 XInput；仅在状态变化时回调，默认 60Hz."""
 
-    def __init__(self, on_state, indices=range(4), interval_s: float = 1 / 60) -> None:
+    def __init__(
+        self,
+        on_state: Callable[[int, list[int]], None],
+        indices: Iterable[int] = range(4),
+        interval_s: float = 1 / 60,
+    ) -> None:
+        """记录轮询参数，启动前不加载系统库."""
         self._on_state = on_state
         self._indices = tuple(indices)
         self._interval = interval_s
-        self._stop = threading.Event()
+        self._stop: threading.Event | None = None
         self._thread: threading.Thread | None = None
-        self._last: dict[int, tuple[int, ...]] = {}
-        self._dll = None
+        self._dll: c.WinDLL | None = None
 
     @property
     def running(self) -> bool:
+        """当前轮询线程是否存活."""
         return self._thread is not None and self._thread.is_alive()
 
     def start(self) -> bool:
-        if self.running or os.name != "nt":
+        """按优先顺序加载 XInput 运行库并启动轮询.
+
+        Returns:
+            仅在本次启动了新线程时返回真。
+
+        """
+        if self.running or not available():
             return False
-        try:
-            self._dll = C.WinDLL("xinput1_4")
-            self._dll.XInputGetState.argtypes = [W.DWORD, C.POINTER(_PadState)]
-            self._dll.XInputGetState.restype = W.DWORD
-            self._dll.XInputSetState.argtypes = [W.DWORD, C.POINTER(_Vibration)]
-            self._dll.XInputSetState.restype = W.DWORD
-        except OSError:
+        for name in ("xinput1_4", "xinput9_1_0"):
             try:
-                self._dll = C.WinDLL("xinput9_1_0")
-                self._dll.XInputGetState.argtypes = [W.DWORD, C.POINTER(_PadState)]
-                self._dll.XInputGetState.restype = W.DWORD
-                self._dll.XInputSetState.argtypes = [W.DWORD, C.POINTER(_Vibration)]
-                self._dll.XInputSetState.restype = W.DWORD
+                dll = c.WinDLL(name)
             except OSError:
-                return False
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._loop, name="xinput-poller", daemon=True)
+                continue
+            break
+        else:
+            return False
+        dll.XInputGetState.argtypes = [w.DWORD, c.POINTER(_PadState)]
+        dll.XInputGetState.restype = w.DWORD
+        dll.XInputSetState.argtypes = [w.DWORD, c.POINTER(_Vibration)]
+        dll.XInputSetState.restype = w.DWORD
+        self._dll = dll
+        # 每轮使用独立的停止信号，立即重启时不得重新唤醒旧线程。
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._loop,
+            args=(dll, self._stop),
+            name="xinput-poller",
+            daemon=True,
+        )
         self._thread.start()
         return True
 
     def stop(self) -> None:
-        self._stop.set()
+        """通知当前轮询线程退出，不阻塞调用方."""
+        if self._stop is not None:
+            self._stop.set()
+            self._stop = None
         self._thread = None
-        self._last.clear()
 
     def set_rumble(self, index: int, left: int, right: int) -> None:
+        """限制两个马达的强度并尝试发送震动反馈."""
         if self._dll is None:
             return
         try:
             left_value = max(0, min(65535, int(left)))
             right_value = max(0, min(65535, int(right)))
-            self._dll.XInputSetState(int(index), C.byref(_Vibration(left_value, right_value)))
-        except Exception:
-            pass
+            self._dll.XInputSetState(int(index), c.byref(_Vibration(left_value, right_value)))
+        except (OSError, c.ArgumentError, TypeError, ValueError, OverflowError):
+            logger.debug("XInput 震动反馈失败", exc_info=True)
 
-    def _loop(self) -> None:
-        while not self._stop.wait(self._interval):
+    def _loop(self, dll: c.WinDLL, stop: threading.Event) -> None:
+        last: dict[int, tuple[int, ...]] = {}
+        state = _PadState()
+        while not stop.wait(self._interval):
             for index in self._indices:
-                state = _PadState()
+                if stop.is_set():
+                    return
                 try:
-                    if self._dll.XInputGetState(index, C.byref(state)) != 0:
+                    if dll.XInputGetState(index, c.byref(state)) != 0:
                         continue
-                    values = tuple(getattr(state.pad, name) for name, _ in _Pad._fields_)
-                except Exception:
+                except (OSError, c.ArgumentError):
                     continue
-                if self._last.get(index) == values:
+                pad = state.pad
+                values = (pad.buttons, pad.lt, pad.rt, pad.lx, pad.ly, pad.rx, pad.ry)
+                if last.get(index) == values:
                     continue
-                self._last[index] = values
+                last[index] = values
                 try:
                     self._on_state(index, list(values))
                 except Exception:
-                    continue
+                    logger.debug("XInput 状态回调失败", exc_info=True)

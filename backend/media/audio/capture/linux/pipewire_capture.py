@@ -1,4 +1,5 @@
-"""Linux 音频采集（PipeWire）。
+# Copyright (c) 2026 Elink contributors
+"""Linux 音频采集（PipeWire）.
 
 优先用 ``pw-cat``（PipeWire 官方命令行，延迟低、无需绑定库），没有时回退到
 ffmpeg 的 ``pulse`` 输入设备。两条路径都输出 16bit 小端 PCM，所以上层拿到的
@@ -11,25 +12,45 @@ ffmpeg 的 ``pulse`` 输入设备。两条路径都输出 16bit 小端 PCM，所
 from __future__ import annotations
 
 import shutil
-import subprocess
-from collections import deque
+from typing import TYPE_CHECKING, Self
 
-from backend.capture_process import stop_capture_process
 from backend.errors.base import ElinkError, ErrorCode
 from backend.logging.logger import get_logger
 from backend.media.frame import Frame
+from backend.media.pipes import close_device_process, open_media_process
 from backend.media.stream import MediaType
 from backend.media.timebase import Timebase
+
+if TYPE_CHECKING:
+    from typing import IO
+
+    from backend.media.pipes import MediaProcess
 
 logger = get_logger(__name__)
 
 
 class AudioCaptureError(ElinkError):
+    """The PCM source could not be opened or stopped producing data."""
+
     code = ErrorCode.IO
 
 
+def _read_pcm(stream: IO[bytes], size: int) -> bytes:
+    data = stream.read(size)
+    if len(data) == size:
+        return data
+    partial = bytearray(data)
+    while data and len(partial) < size:
+        data = stream.read(size - len(partial))
+        partial.extend(data)
+    if not data:
+        message = "音频采集进程已退出"
+        raise AudioCaptureError(message)
+    return bytes(partial)
+
+
 class PipeWireCapture:
-    """``read()`` 产出一帧 16bit PCM。"""
+    """按指定帧长采集交错的有符号 16 位 PCM."""
 
     backend = "pipewire"
 
@@ -41,25 +62,33 @@ class PipeWireCapture:
         target: str = "",
         timebase: Timebase | None = None,
     ) -> None:
+        """Set the PCM frame size before starting the device.
+
+        Raises:
+            ValueError: One frame would not contain any complete samples.
+
+        """
+        if min(sample_rate, channels, frame_ms) < 1 or sample_rate * frame_ms // 1000 < 1:
+            reason = "音频采集帧大小无效"
+            raise ValueError(reason)
         self.sample_rate = sample_rate
         self.channels = channels
         self.frame_ms = frame_ms
         self.target = target
         self.timebase = timebase or Timebase.microseconds()
-        self._proc: subprocess.Popen[bytes] | None = None
-        self._stderr_tail: deque[str] = deque(maxlen=20)
-        self._buffer = bytearray()
+        self._proc: MediaProcess | None = None
         self._samples_read = 0
 
     @property
     def frame_bytes(self) -> int:
-        return int(self.sample_rate * self.frame_ms / 1000) * self.channels * 2
+        """Number of interleaved PCM bytes in a complete capture frame."""
+        return self.sample_rate * self.frame_ms // 1000 * self.channels * 2
 
     def _build_command(self) -> list[str]:
-        if shutil.which("pw-cat"):
+        if binary := shutil.which("pw-cat"):
             self.backend = "pw-cat"
             command = [
-                "pw-cat",
+                binary,
                 "--record",
                 "--format",
                 "s16",
@@ -70,12 +99,14 @@ class PipeWireCapture:
                 "--raw",
             ]
             if self.target:
-                command += ["--target", self.target]
-            return command + ["-"]
+                command.extend(("--target", self.target))
+            command.append("-")
+            return command
 
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
-            raise AudioCaptureError("既没有 pw-cat 也没有 ffmpeg，无法采集音频")
+            message = "既没有 pw-cat 也没有 ffmpeg，无法采集音频"
+            raise AudioCaptureError(message)
         self.backend = "ffmpeg-pulse"
         return [
             ffmpeg,
@@ -97,40 +128,50 @@ class PipeWireCapture:
         ]
 
     def open(self) -> None:
+        """Start a single capture process and reset its sample clock.
+
+        Raises:
+            AudioCaptureError: The selected device program could not start.
+
+        """
+        if self._proc is not None:
+            return
         command = self._build_command()
-        logger.info("音频采集就绪(%s): %dHz/%dch", self.backend, self.sample_rate, self.channels)
         try:
-            self._proc = subprocess.Popen(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-            )
-        except OSError as exc:
-            raise AudioCaptureError("启动音频采集失败", detail=str(exc)) from exc
+            self._proc = open_media_process(command, mode="capture")
+        except (OSError, ValueError) as exc:
+            message = "启动音频采集失败"
+            raise AudioCaptureError(message, detail=str(exc)) from exc
+        self._samples_read = 0
+        logger.info("音频采集就绪(%s): %dHz/%dch", self.backend, self.sample_rate, self.channels)
 
     def close(self) -> None:
-        proc = self._proc
-        if proc is None:
-            return
-        stop_capture_process(proc)
-        self._proc = None
+        """Detach and reap the source exactly once."""
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            close_device_process(proc, capture=True)
 
     def read(self) -> Frame:
+        """Read one complete PCM frame, including across short pipe reads.
+
+        Returns:
+            A frame timestamped at its first sample.
+
+        Raises:
+            AudioCaptureError: The device is not open or did not supply a full frame.
+
+        """
         proc = self._proc
         if proc is None or proc.stdout is None:
-            raise AudioCaptureError("采集器未打开")
-
-        while len(self._buffer) < self.frame_bytes:
-            chunk = proc.stdout.read(self.frame_bytes - len(self._buffer))
-            if not chunk:
-                raise AudioCaptureError("音频采集进程已退出")
-            self._buffer += chunk
-
-        data = bytes(self._buffer[: self.frame_bytes])
-        del self._buffer[: self.frame_bytes]
-        samples = self.frame_bytes // (self.channels * 2)
+            message = "采集器未打开"
+            raise AudioCaptureError(message)
+        size = self.frame_bytes
+        try:
+            data = _read_pcm(proc.stdout, size)
+        except (OSError, ValueError) as exc:
+            message = "读取音频采集进程失败"
+            raise AudioCaptureError(message, detail=str(exc)) from exc
+        samples = size // (self.channels * 2)
         pts = self.timebase.ticks(self._samples_read / self.sample_rate)
         self._samples_read += samples
         return Frame(
@@ -144,16 +185,34 @@ class PipeWireCapture:
             samples=samples,
         )
 
-    def __enter__(self) -> "PipeWireCapture":
+    def __enter__(self) -> Self:
+        """Start recording for the duration of this context.
+
+        Returns:
+            This source ready to read PCM frames.
+
+        """
         self.open()
         return self
 
-    def __exit__(self, *exc_info) -> None:
+    def __exit__(self, *_exc_info: object) -> None:
+        """Stop recording on context exit."""
         self.close()
 
 
-def create_capture(config=None) -> PipeWireCapture:
-    """平台注册表用的工厂。"""
-    sample_rate = getattr(config, "sample_rate", 48_000) if config else 48_000
-    channels = getattr(config, "channels", 2) if config else 2
+def create_capture(config: object = None) -> PipeWireCapture:
+    """Build a source with the platform registry's optional PCM settings.
+
+    Returns:
+        The unopened source.
+
+    Raises:
+        ValueError: The rate or channel count is not an integer.
+
+    """
+    sample_rate: object = getattr(config, "sample_rate", 48_000)
+    channels: object = getattr(config, "channels", 2)
+    if type(sample_rate) is not int or type(channels) is not int:
+        reason = "采样率和声道数必须是整数"
+        raise ValueError(reason)
     return PipeWireCapture(sample_rate=sample_rate, channels=channels)

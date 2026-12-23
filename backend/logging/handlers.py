@@ -1,10 +1,15 @@
-"""日志输出端构造。"""
+# Copyright (c) 2026 Elink contributors
+"""创建采用统一时间和消息格式的日志输出端."""
 
 from __future__ import annotations
 
 import logging
 import re
 import sys
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from typing import TextIO
 
 DEFAULT_FORMAT = "%(asctime)s.%(msecs)03d %(levelname)-5s [%(name)s] %(message)s"
 DEFAULT_DATEFMT = "%H:%M:%S"
@@ -30,18 +35,28 @@ class RedactingFormatter(logging.Formatter):
 
 def build_console_handler(
     level: int = logging.INFO,
-    stream=None,
+    stream: TextIO | None = None,
 ) -> logging.Handler:
-    """控制台输出端；stdout 为管道时同样可用。"""
-    handler = logging.StreamHandler(stream or sys.stderr)
-    handler.setLevel(level)
-    handler.setFormatter(RedactingFormatter(DEFAULT_FORMAT, DEFAULT_DATEFMT))
-    return handler
+    """创建控制台或管道日志输出端.
+
+    Returns:
+        写入指定文本流的处理器，默认使用标准错误流。
+
+    """
+    return _configure(logging.StreamHandler(stream or sys.stderr), level)
 
 
 def build_file_handler(path: str, level: int = logging.DEBUG) -> logging.Handler:
-    """文件输出端。"""
-    handler = logging.FileHandler(path, encoding="utf-8")
+    """以追加模式打开日志文件.
+
+    Returns:
+        使用 UTF-8 写入文件的处理器。
+
+    """
+    return _configure(logging.FileHandler(path, encoding="utf-8"), level)
+
+
+def _configure(handler: logging.Handler, level: int) -> logging.Handler:
     handler.setLevel(level)
     handler.setFormatter(RedactingFormatter(DEFAULT_FORMAT, DEFAULT_DATEFMT))
     return handler

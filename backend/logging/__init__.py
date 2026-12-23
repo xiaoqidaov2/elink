@@ -1,1 +1,2 @@
-"elink 包：backend/logging（显式包，便于打包工具与 IDE 识别）。"
+# Copyright (c) 2026 Elink contributors
+"""Elink 日志配置和输出端."""

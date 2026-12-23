@@ -135,9 +135,9 @@ class InputEventCapture:
                     )
         return None
 
-    def __enter__(self) -> "InputEventCapture":
+    def __enter__(self) -> InputEventCapture:
         self.open()
         return self
 
-    def __exit__(self, *exc_info) -> None:
+    def __exit__(self, *_exc_info) -> None:
         self.close()

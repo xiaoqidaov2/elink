@@ -1,1 +1,2 @@
-"elink 包：backend/event（显式包，便于打包工具与 IDE 识别）。"
+# Copyright (c) 2026 Elink contributors
+"""管线事件及同步订阅和派发."""

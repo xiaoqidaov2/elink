@@ -63,7 +63,8 @@ class InputInjector:
             return self._inject_touch(event)
         if event.event_type in (protocol.EventType.MOUSE_BUTTON, protocol.EventType.MOUSE_MOVE):
             return self._inject_touch(
-                event, move_only=event.event_type is protocol.EventType.MOUSE_MOVE
+                event,
+                move_only=event.event_type is protocol.EventType.MOUSE_MOVE,
             )
         if event.event_type is protocol.EventType.KEY:
             return self._inject_key(event)
@@ -120,9 +121,9 @@ class InputInjector:
         finally:
             motion.recycle()
 
-    def __enter__(self) -> "InputInjector":
+    def __enter__(self) -> InputInjector:
         self.open()
         return self
 
-    def __exit__(self, *exc_info) -> None:
+    def __exit__(self, *_exc_info) -> None:
         self.close()

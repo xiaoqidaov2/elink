@@ -1,4 +1,5 @@
-"""依赖装配。
+# Copyright (c) 2026 Elink contributors
+"""依赖装配.
 
 把「配置 -> 注册表 -> 能力探测 -> 具体实现 -> 管线」串起来。这里是唯一
 知道具体后端名字（``libx264`` / ``mpegts`` / ``gdi``）的装配处，管线本身
@@ -9,15 +10,15 @@ from __future__ import annotations
 
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 from backend.config.schema import WINDOWS_CAPTURE_BACKENDS, AppConfig
 from backend.errors.base import ElinkError, ErrorCode
-from backend.event.bus import EventBus
 from backend.logging.logger import get_logger
-from backend.media.container.demuxer import Demuxer
 from backend.media.container.mpegts import MpegTsDemuxer, MpegTsMuxer
+from backend.media.lifecycle import media_resources
 from backend.media.stream import CodecId
 from backend.media.video.codec.probe import (
     ProbeResult,
@@ -25,15 +26,31 @@ from backend.media.video.codec.probe import (
     probe_video_codecs,
     resolve_ffmpeg_path,
 )
+from backend.media.video.filter.framerate import FrameRateAdapter
 from backend.media.video.render.image_sink import ImageSinkRenderer
+from backend.pipeline.audio_pipeline import SessionAudio
 from backend.pipeline.receive_pipeline import ReceivePipeline
 from backend.pipeline.video_pipeline import VideoPipeline
 from backend.registry.codec_registry import CodecRegistry, build_default_registry
+
+if TYPE_CHECKING:
+    from contextlib import ExitStack
+
+    from backend.config.schema import VideoEncodeConfig
+    from backend.event.bus import EventBus
+    from backend.media.stream import StreamInfo
+    from backend.media.video.capture.linux.pipewire import X11GrabCapture
+    from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
+    from backend.media.video.codec.base import BaseDecoder
+
+_Pipeline = TypeVar("_Pipeline", VideoPipeline, ReceivePipeline)
 
 logger = get_logger(__name__)
 
 
 class BootstrapError(ElinkError):
+    """The requested media setup cannot be assembled."""
+
     code = ErrorCode.INVALID_STATE
 
 
@@ -41,89 +58,88 @@ class FFmpegUnavailableError(BootstrapError):
     """The executable itself failed, independently of the selected codec."""
 
 
-class Runtime:
-    """一次运行持有的资源，按构建顺序反向释放。"""
+@dataclass(slots=True)
+class Runtime(Generic[_Pipeline]):
+    """Own the file and optional audio worker; the pipeline owns the devices it opens."""
 
-    def __init__(self, **resources: object) -> None:
-        self._resources = resources
-        self._closed = False
-
-    def get(self, name: str):
-        return self._resources.get(name)
+    pipeline: _Pipeline
+    audio: SessionAudio | None
+    _resources: ExitStack
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        for name in reversed(list(self._resources)):
-            resource = self._resources[name]
-            closer = getattr(resource, "close", None)
-            if closer is None:
-                continue
-            try:
-                closer()
-            except Exception:  # 释放阶段的异常不应掩盖主流程结果
-                logger.exception("释放资源失败: %s", name)
+        """Stop audio before closing the file, once even on repeated shutdown."""
+        self._resources.close()
 
 
 # ---- 环境探测 ----
 def prepare_environment(config: AppConfig) -> tuple[ProbeResult, CodecRegistry]:
-    """探测 ffmpeg 能力并构建注册表；两者缺一不可。"""
+    """探测 ffmpeg 能力并构建注册表；两者缺一不可.
+
+    Returns:
+        探测结果和使用同一可执行文件构建的编解码器注册表。
+
+    Raises:
+        FFmpegUnavailableError: 指定的 ffmpeg 不可用。
+        BootstrapError: 所选编解码器未注册或不可用。
+
+    """
     config.encode.ffmpeg_path = resolve_ffmpeg_path(config.encode.ffmpeg_path)
     probe = probe_ffmpeg(config.encode.ffmpeg_path)
     if not probe.available:
-        raise FFmpegUnavailableError(
-            "未找到可用的 ffmpeg，请在 PATH 中提供或设置 encode.ffmpeg_path",
-            detail=probe.error,
-        )
+        message = "未找到可用的 ffmpeg，请在 PATH 中提供或设置 encode.ffmpeg_path"
+        raise FFmpegUnavailableError(message, detail=probe.error)
 
     encoder_name = config.encode.encoder
     registry = build_default_registry(config.encode.ffmpeg_path)
-    if (
-        config.mode != "receive"
-        and encoder_name != "auto"
-        and encoder_name not in registry.encoder_names(config.encode.codec)
-    ):
-        raise BootstrapError(f"ffmpeg 缺少编码器 {encoder_name}", detail=probe.describe())
-    config.encode.encoder = encoder_name
-    field = "decoder" if config.mode == "receive" else "encoder"
-    if getattr(config.encode, field) == "auto" and not (
-        config.mode == "receive" and config.transport.kind == "file"
-    ):
-        kind = "decoders" if field == "decoder" else "encoders"
-        snapshot = probe_video_codecs(
-            config.encode.ffmpeg_path, on_demand_keyframes=config.encode.on_demand_keyframes
-        )
-        names = [
-            name
-            for name, item in snapshot[kind].items()
-            if item["codec"] == config.encode.codec and item["state"] == "available"
-        ]
-        if not names:
-            raise BootstrapError(f"{config.encode.codec} 没有实际可用的{field}")
-        setattr(config.encode, field, names[0])
-
+    receiving = config.mode == "receive"
+    if not receiving and encoder_name != "auto":
+        if encoder_name not in registry.encoder_names(config.encode.codec):
+            message = f"ffmpeg 缺少编码器 {encoder_name}"
+            raise BootstrapError(message, detail=probe.describe())
+    elif receiving and config.encode.decoder == "auto" and config.transport.kind != "file":
+        config.encode.decoder = _select(config.encode, "decoder", config.encode.codec)
+    elif not receiving:
+        config.encode.encoder = _select(config.encode, "encoder", config.encode.codec)
     return probe, registry
 
 
+def _select(config: VideoEncodeConfig, kind: str, codec: str) -> str:
+    snapshot = probe_video_codecs(
+        config.ffmpeg_path,
+        on_demand_keyframes=config.on_demand_keyframes,
+    )
+    for name, item in snapshot[kind + "s"].items():
+        if item["codec"] == codec and item["state"] == "available":
+            return name
+    message = f"{codec} 没有实际可用的{kind}"
+    raise BootstrapError(message)
+
+
 # ---- 采集 ----
-def build_capture(config: AppConfig):
-    """按平台构建屏幕采集实现。"""
+def build_capture(config: AppConfig) -> DesktopCapture | X11GrabCapture:
+    """按平台构建屏幕采集实现.
+
+    Returns:
+        适用于本机和指定后端、尚未启动的采集对象。
+
+    Raises:
+        BootstrapError: 后端未知或当前平台不支持该后端。
+
+    """
     backend = config.capture.backend
-    if backend in ("auto", *WINDOWS_CAPTURE_BACKENDS):
-        if os.name == "nt":
-            from backend.media.video.capture.windows.dxgi_desktop_duplication import (
-                DesktopCapture,
-            )
+    if backend != "auto" and backend not in WINDOWS_CAPTURE_BACKENDS:
+        message = f"未知采集后端: {backend}"
+        raise BootstrapError(message, detail=backend)
+    if os.name == "nt":
+        from backend.media.video.capture.windows.dxgi_desktop_duplication import DesktopCapture
 
-            return DesktopCapture(config.capture)
-        if sys.platform.startswith("linux") and backend == "auto":
-            from backend.media.video.capture.linux.pipewire import create_capture
+        return DesktopCapture(config.capture)
+    if sys.platform.startswith("linux") and backend == "auto":
+        from backend.media.video.capture.linux.pipewire import create_capture
 
-            return create_capture(config.capture, ffmpeg_path=config.encode.ffmpeg_path)
-        raise BootstrapError(f"当前平台不支持屏幕采集方式: {backend}", detail=os.name)
-
-    raise BootstrapError(f"未知采集后端: {backend}", detail=backend)
+        return create_capture(config.capture, ffmpeg_path=config.encode.ffmpeg_path)
+    message = f"当前平台不支持屏幕采集方式: {backend}"
+    raise BootstrapError(message, detail=os.name)
 
 
 # ---- 发送侧 ----
@@ -131,42 +147,50 @@ def build_send_resources(
     config: AppConfig,
     registry: CodecRegistry,
     bus: EventBus | None = None,
-) -> Runtime:
-    """组装本地文件链路：采集 -> 编码 -> MPEG-TS。"""
+) -> Runtime[VideoPipeline]:
+    """Assemble a file sender without opening the capture device.
+
+    Returns:
+        The pipeline and its file-level resources.
+
+    Raises:
+        BootstrapError: The transport is not a file.
+
+    """
     transport = config.transport
-    sink: BinaryIO
-    resources: dict[str, object] = {}
-
-    if transport.kind == "file":
-        path = Path(transport.path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        sink = path.open("wb")
-        resources["sink"] = sink
-        logger.info("发送目标: 文件 %s", path.resolve())
-    else:
-        raise BootstrapError(f"未知传输类型: {transport.kind}", detail=transport.kind)
-
-    muxer = MpegTsMuxer(sink, config.mux)
+    if transport.kind != "file":
+        message = f"未知传输类型: {transport.kind}"
+        raise BootstrapError(message, detail=transport.kind)
     capture = build_capture(config)
-
-    pipeline = VideoPipeline(
-        capture=capture,
-        encoder_factory=lambda stream, encode_config: registry.create_encoder(
-            stream.codec.value, config.encode.encoder, stream, encode_config
-        ),
-        muxer=muxer,
-        encode_config=config.encode,
-        codec=CodecId(config.encode.codec),
-        queue_size=config.pipeline.queue_size,
-        bus=bus,
-    )
-
-    resources.update({"pipeline": pipeline, "muxer": muxer, "capture": capture})
-    if config.audio.enabled:
-        from backend.pipeline.audio_pipeline import SessionAudio
-
-        resources["audio"] = SessionAudio(muxer=muxer, ffmpeg_path=config.encode.ffmpeg_path)
-    return Runtime(**resources)
+    codec = CodecId(config.encode.codec)
+    path = Path(transport.path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with media_resources() as resources:
+        sink = resources.enter_context(path.open("wb"))
+        logger.info("发送目标: 文件 %s", path.resolve())
+        muxer = MpegTsMuxer(sink, config.mux)
+        pipeline = VideoPipeline(
+            capture=capture,
+            encoder_factory=lambda stream, settings: registry.create_encoder(
+                stream.codec.value,
+                settings.encoder,
+                stream,
+                settings,
+            ),
+            muxer=muxer,
+            encode_config=config.encode,
+            codec=codec,
+            queue_size=config.pipeline.queue_size,
+            drop_oldest=config.pipeline.drop_oldest,
+            bus=bus,
+        )
+        if 0 < config.encode.framerate < config.capture.fps:
+            pipeline.filters.append(FrameRateAdapter(config.encode.framerate))
+        audio = None
+        if config.audio.enabled:
+            audio = SessionAudio(muxer=muxer, ffmpeg_path=config.encode.ffmpeg_path)
+            resources.callback(audio.close)
+        return Runtime(pipeline, audio, resources.pop_all())
 
 
 # ---- 接收侧 ----
@@ -176,56 +200,43 @@ def build_receive_resources(
     bus: EventBus | None = None,
     *,
     source_path: str | Path | None = None,
-) -> Runtime:
-    """组装接收链路：字节源 -> MPEG-TS 解封装 -> 解码 -> 渲染（写图）。"""
-    resources: dict[str, object] = {}
+) -> Runtime[ReceivePipeline]:
+    """Assemble a receiver, deferring automatic selection until the stream is known.
 
-    if source_path is not None:
-        path = Path(source_path)
-        if not path.is_file():
-            raise BootstrapError(f"输入文件不存在: {path}", detail=str(path))
-        source: BinaryIO = path.open("rb")
-        resources["source"] = source
-        logger.info("接收来源: 文件 %s", path.resolve())
-    elif config.transport.kind == "file":
-        path = Path(config.transport.path)
-        if not path.is_file():
-            raise BootstrapError(f"输入文件不存在: {path}", detail=str(path))
-        source = path.open("rb")
-        resources["source"] = source
-    else:
-        raise BootstrapError(f"未知传输类型: {config.transport.kind}", detail=config.transport.kind)
+    Returns:
+        The pipeline and its file-level resources.
 
-    demuxer: Demuxer = MpegTsDemuxer(source)
-    renderer = ImageSinkRenderer(config.frames_dir)
+    Raises:
+        BootstrapError: The selected transport or file is unavailable.
 
-    def decoder_factory(stream, encode_config):
-        name = config.encode.decoder
+    """
+    if source_path is None and config.transport.kind != "file":
+        message = f"未知传输类型: {config.transport.kind}"
+        raise BootstrapError(message, detail=config.transport.kind)
+    path = Path(config.transport.path if source_path is None else source_path)
+    if not path.is_file():
+        message = f"输入文件不存在: {path}"
+        raise BootstrapError(message, detail=str(path))
+
+    def decoder_factory(stream: StreamInfo, settings: VideoEncodeConfig) -> BaseDecoder:
+        name = settings.decoder
         if name == "auto":
-            snapshot = probe_video_codecs(config.encode.ffmpeg_path)
-            names = [
-                name
-                for name, item in snapshot["decoders"].items()
-                if item["codec"] == stream.codec.value and item["state"] == "available"
-            ]
-            if not names:
-                raise BootstrapError(f"{stream.codec.value} 没有实际可用的解码器")
-            name = names[0]
-        return registry.create_decoder(stream.codec.value, name, stream, encode_config)
+            name = _select(settings, "decoder", stream.codec.value)
+        return registry.create_decoder(stream.codec.value, name, stream, settings)
 
-    pipeline = ReceivePipeline(
-        demuxer=demuxer,
-        decoder_factory=decoder_factory,
-        renderer=renderer,
-        encode_config=config.encode,
-        bus=bus,
-    )
-
-    resources.update({"pipeline": pipeline, "demuxer": demuxer, "renderer": renderer})
-    if config.audio.enabled:
-        from backend.pipeline.audio_pipeline import SessionAudio
-
-        audio = SessionAudio(ffmpeg_path=config.encode.ffmpeg_path, muted=config.audio.muted)
-        pipeline.audio_sink = audio.submit
-        resources["audio"] = audio
-    return Runtime(**resources)
+    with media_resources() as resources:
+        source = resources.enter_context(path.open("rb"))
+        logger.info("接收来源: 文件 %s", path.resolve())
+        pipeline = ReceivePipeline(
+            demuxer=MpegTsDemuxer(source),
+            decoder_factory=decoder_factory,
+            renderer=ImageSinkRenderer(config.frames_dir),
+            encode_config=config.encode,
+            bus=bus,
+        )
+        audio = None
+        if config.audio.enabled:
+            audio = SessionAudio(ffmpeg_path=config.encode.ffmpeg_path, muted=config.audio.muted)
+            resources.callback(audio.close)
+            pipeline.audio_sink = audio.submit
+        return Runtime(pipeline, audio, resources.pop_all())

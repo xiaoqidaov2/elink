@@ -1,4 +1,5 @@
-"""Windows 输入事件捕获（低级钩子）。
+# Copyright (c) 2026 Elink contributors
+"""Windows 输入事件捕获（低级钩子）.
 
 用 ``WH_KEYBOARD_LL`` / ``WH_MOUSE_LL`` 全局低级钩子采集键鼠事件：
 
@@ -17,10 +18,15 @@ import queue
 import threading
 import time
 from ctypes import wintypes
+from typing import TYPE_CHECKING, Self
 
 from backend.control_channel import protocol
 from backend.errors.base import ElinkError, ErrorCode
 from backend.logging.logger import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from types import TracebackType
 
 logger = get_logger(__name__)
 
@@ -57,12 +63,24 @@ _MODIFIERS = {
     0x5C: "win",
 }
 _LOCAL_ACTIONS = {ord("Z"): "release", ord("Q"): "disconnect"}
+_VK_TAB = 0x09
+_MOUSE_BUTTONS = {
+    WM_LBUTTONDOWN: (1, True),
+    WM_LBUTTONUP: (1, False),
+    WM_RBUTTONDOWN: (2, True),
+    WM_RBUTTONUP: (2, False),
+    WM_MBUTTONDOWN: (3, True),
+    WM_MBUTTONUP: (3, False),
+}
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 
 class _KBDLLHOOKSTRUCT(ctypes.Structure):
+    flags: int
+    time: int
+
     _fields_ = [
         ("vkCode", wintypes.DWORD),
         ("scanCode", wintypes.DWORD),
@@ -73,6 +91,10 @@ class _KBDLLHOOKSTRUCT(ctypes.Structure):
 
 
 class _MSLLHOOKSTRUCT(ctypes.Structure):
+    pt: wintypes.POINT
+    flags: int
+    time: int
+
     _fields_ = [
         ("pt", wintypes.POINT),
         ("mouseData", wintypes.DWORD),
@@ -110,11 +132,13 @@ kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 
 
 class HookError(ElinkError):
+    """低级钩子安装或启动失败."""
+
     code = ErrorCode.IO
 
 
 class SendInputHookCapture:
-    """全局键鼠捕获：``read()`` 从队列取事件。"""
+    """全局键鼠捕获：``read()`` 从队列取事件."""
 
     backend = "lowlevel_hook"
 
@@ -123,51 +147,68 @@ class SendInputHookCapture:
         *,
         capture_injected: bool = False,
         keyboard_only: bool = False,
-        active=lambda: True,
+        active: Callable[[], bool] = lambda: True,
         foreground_window: int | None = None,
     ) -> None:
+        """保存过滤条件及原生回调引用，打开时再安装钩子."""
         self.capture_injected = capture_injected
         self.keyboard_only = keyboard_only
         self.active = active
-        self._error = None
+        self._error: Exception | None = None
+        self._alt_down = False
         self._foreground_window = foreground_window
         self._shortcut_down: set[int] = set()
         self._qt_down: set[int] = set()
-        self._queue: "queue.Queue[protocol.InputEvent]" = queue.Queue()
+        self._queue: queue.Queue[protocol.InputEvent] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._thread_id = 0
         self._keyboard_hook: int | None = None
         self._mouse_hook: int | None = None
         self._running = threading.Event()
+        self._closing = threading.Event()
         self._keyboard_proc = HOOKPROC(self._keyboard_callback)
         self._mouse_proc = HOOKPROC(self._mouse_callback)
         self.modifiers = 0
 
     # ---- 生命周期 ----
     def open(self) -> None:
-        if self._thread is not None:
+        """启动消息循环并等待钩子就绪，安装异常原样交给调用方."""
+        if self._thread is not None and self._thread.is_alive():
             return
         self._running.clear()
+        self._closing.clear()
         self._error = None
-        self._thread = threading.Thread(target=self._run, name="input-hook", daemon=True)
-        self._thread.start()
+        thread = threading.Thread(target=self._run, name="input-hook", daemon=True)
+        thread.start()
+        self._thread = thread
+        self._wait_ready()
+        logger.info("输入捕获已启动（后端=%s）", self.backend)
+
+    def _wait_ready(self) -> None:
         if not self._running.wait(3):
             self.close()
-            raise HookError("低级钩子安装超时")
+            message = "低级钩子安装超时"
+            raise HookError(message)
         if self._error is not None:
             error = self._error
             self.close()
             raise error
-        logger.info("输入捕获已启动（后端=%s）", self.backend)
 
     def close(self) -> None:
-        if self._thread is not None:
-            if self._thread_id:
-                user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
-            self._thread.join(timeout=3)
+        """通知消息循环退出，由安装线程释放钩子."""
+        thread = self._thread
+        if thread is None:
+            return
+        self._closing.set()
+        thread_id = self._thread_id
+        if thread_id:
+            user32.PostThreadMessageW(thread_id, WM_QUIT, 0, 0)
+        if thread is threading.current_thread():
+            return
+        thread.join(timeout=3)
+        if not thread.is_alive():
             self._thread = None
-            self._thread_id = 0
-        self._running.clear()
+            self._running.clear()
         self._shortcut_down.clear()
         self._qt_down.clear()
         if self.keyboard_only:
@@ -175,13 +216,25 @@ class SendInputHookCapture:
 
     # ---- 读取 ----
     def read(self, timeout_s: float | None = 1.0) -> protocol.InputEvent | None:
+        """等待一个队列事件.
+
+        Returns:
+            捕获的事件，等待超时则为 None。
+
+        """
         try:
             return self._queue.get(timeout=timeout_s)
         except queue.Empty:
             return None
 
     def read_all(self) -> list[protocol.InputEvent]:
-        events = []
+        """按入队顺序取出当前可读的全部事件.
+
+        Returns:
+            已取出的事件列表。
+
+        """
+        events: list[protocol.InputEvent] = []
         while True:
             try:
                 events.append(self._queue.get_nowait())
@@ -189,29 +242,45 @@ class SendInputHookCapture:
                 return events
 
     # ---- 钩子线程 ----
-    def _run(self) -> None:
-        self._thread_id = kernel32.GetCurrentThreadId()
-        module = kernel32.GetModuleHandleW(None)
+    def _install_hooks(self) -> None:
+        module: int | None = kernel32.GetModuleHandleW(None)
 
         self._keyboard_hook = user32.SetWindowsHookExW(
-            WH_KEYBOARD_LL, self._keyboard_proc, module, 0
+            WH_KEYBOARD_LL,
+            self._keyboard_proc,
+            module,
+            0,
         )
+        if not self.keyboard_only:
+            self._mouse_hook = user32.SetWindowsHookExW(
+                WH_MOUSE_LL,
+                self._mouse_proc,
+                module,
+                0,
+            )
+        if not self._keyboard_hook or (not self.keyboard_only and not self._mouse_hook):
+            message = "钩子安装失败"
+            raise HookError(message, detail={"win32": ctypes.get_last_error()})
+
+    def _message_loop(self) -> None:
+        message = wintypes.MSG()
+        user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 0)
+        self._thread_id = kernel32.GetCurrentThreadId()
+        self._running.set()
+        message_ptr = ctypes.byref(message)
+        while not self._closing.is_set() and user32.GetMessageW(message_ptr, None, 0, 0) > 0:
+            user32.TranslateMessage(message_ptr)
+            user32.DispatchMessageW(message_ptr)
+
+    def _run(self) -> None:
         try:
-            if not self.keyboard_only:
-                self._mouse_hook = user32.SetWindowsHookExW(
-                    WH_MOUSE_LL, self._mouse_proc, module, 0
-                )
-            if not self._keyboard_hook or (not self.keyboard_only and not self._mouse_hook):
-                raise HookError("钩子安装失败", detail={"win32": ctypes.get_last_error()})
-            message = wintypes.MSG()
-            user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 0)
-            self._running.set()
-            while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
-                user32.TranslateMessage(ctypes.byref(message))
-                user32.DispatchMessageW(ctypes.byref(message))
+            self._install_hooks()
+            self._message_loop()
         except Exception as exc:
             self._error = exc
+            logger.debug("输入钩子线程异常退出", exc_info=True)
         finally:
+            self._thread_id = 0
             if self._keyboard_hook:
                 user32.UnhookWindowsHookEx(self._keyboard_hook)
             if self._mouse_hook:
@@ -238,58 +307,62 @@ class SendInputHookCapture:
             return _LOCAL_ACTIONS[vk]
         return "remote"
 
-    def _keyboard_callback(self, code, wparam, lparam):  # pragma: no cover - 系统回调
+    def _keyboard_callback(self, code: int, wparam: int, lparam: int) -> int:
         if (
-            code < 0
-            or not self.active()
-            or (
-                self._foreground_window is not None
-                and user32.GetForegroundWindow() != self._foreground_window
+            code >= 0
+            and self.active()
+            and (
+                self._foreground_window is None
+                or user32.GetForegroundWindow() == self._foreground_window
             )
         ):
-            return user32.CallNextHookEx(None, code, wparam, lparam)
-        data = ctypes.cast(lparam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
-        injected = bool(data.flags & LLKHF_INJECTED)
-        if injected and not self.capture_injected:
-            return user32.CallNextHookEx(None, code, wparam, lparam)
-        pressed = wparam in (WM_KEYDOWN, WM_SYSKEYDOWN)
-        vk = int(data.vkCode)
-        extra = {"injected": injected, "extended": bool(data.flags & 1)}
-        if self.keyboard_only:
-            route = self._shortcut_route(vk, pressed)
-            if route == "qt":
-                return user32.CallNextHookEx(None, code, wparam, lparam)
-            if route == "repeat":
-                return 1
-            if route != "remote":
-                # UI 线程按队列顺序执行本机操作，然后丢弃本次接管剩余事件。
-                extra["local_shortcut"] = route
-        self._enqueue(
-            protocol.InputEvent(
-                event_type=protocol.EventType.KEY,
-                timestamp_ms=int(time.time() * 1000),
-                key_code=vk,
-                scan_code=int(data.scanCode),
-                pressed=pressed,
-                modifiers=self.modifiers,
-                extra=extra,
-            )
-        )
-        if self.keyboard_only:
-            return 1
-        return user32.CallNextHookEx(None, code, wparam, lparam)
+            data = ctypes.cast(lparam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
+            injected = bool(data.flags & LLKHF_INJECTED)
+            if self.capture_injected or not injected:
+                pressed = wparam in {WM_KEYDOWN, WM_SYSKEYDOWN}
+                vk: int = data.vkCode
+                extra = {"injected": injected, "extended": bool(data.flags & 1)}
+                if self.keyboard_only:
+                    route = self._shortcut_route(vk, pressed)
+                    if route == "qt":
+                        return int(user32.CallNextHookEx(None, code, wparam, lparam))
+                    if route == "repeat":
+                        return 1
+                    if route != "remote":
+                        # UI 线程按队列顺序执行本机操作，然后丢弃本次接管剩余事件。
+                        extra["local_shortcut"] = route
+                self._enqueue(
+                    protocol.InputEvent(
+                        event_type=protocol.EventType.KEY,
+                        timestamp_ms=int(time.time() * 1000),
+                        key_code=vk,
+                        scan_code=int(data.scanCode),
+                        pressed=pressed,
+                        modifiers=self.modifiers,
+                        extra=extra,
+                    ),
+                )
+                if self.keyboard_only:
+                    return 1
+        return int(user32.CallNextHookEx(None, code, wparam, lparam))
 
-    def _mouse_callback(self, code, wparam, lparam):  # pragma: no cover - 系统回调
+    def _mouse_callback(self, code: int, wparam: int, lparam: int) -> int:
         if code >= 0:
             data = ctypes.cast(lparam, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
             injected = bool(data.flags & LLMHF_INJECTED)
             if self.capture_injected or not injected:
-                event = self._translate_mouse(wparam, data, injected)
+                event = self._translate_mouse(wparam, data, injected=injected)
                 if event is not None:
                     self._enqueue(event)
-        return user32.CallNextHookEx(None, code, wparam, lparam)
+        return int(user32.CallNextHookEx(None, code, wparam, lparam))
 
-    def _translate_mouse(self, message, data, injected: bool) -> protocol.InputEvent | None:
+    @staticmethod
+    def _translate_mouse(
+        message: int,
+        data: _MSLLHOOKSTRUCT,
+        *,
+        injected: bool,
+    ) -> protocol.InputEvent | None:
         now = int(time.time() * 1000)
         x, y = data.pt.x, data.pt.y
         extra = {"injected": injected}
@@ -303,7 +376,8 @@ class SendInputHookCapture:
                 extra=extra,
             )
         if message == WM_MOUSEWHEEL:
-            delta = ctypes.c_short((data.mouseData >> 16) & 0xFFFF).value
+            mouse_data: int = data.mouseData
+            delta = ctypes.c_short((mouse_data >> 16) & 0xFFFF).value
             return protocol.InputEvent(
                 event_type=protocol.EventType.MOUSE_WHEEL,
                 timestamp_ms=now,
@@ -313,17 +387,10 @@ class SendInputHookCapture:
                 extra=extra,
             )
 
-        buttons = {
-            WM_LBUTTONDOWN: (1, True),
-            WM_LBUTTONUP: (1, False),
-            WM_RBUTTONDOWN: (2, True),
-            WM_RBUTTONUP: (2, False),
-            WM_MBUTTONDOWN: (3, True),
-            WM_MBUTTONUP: (3, False),
-        }
-        if message not in buttons:
+        mapping = _MOUSE_BUTTONS.get(message)
+        if mapping is None:
             return None
-        button, pressed = buttons[message]
+        button, pressed = mapping
         return protocol.InputEvent(
             event_type=protocol.EventType.MOUSE_BUTTON,
             timestamp_ms=now,
@@ -338,9 +405,21 @@ class SendInputHookCapture:
         # 控制事件不丢：队列无界，回调内只做入队
         self._queue.put(event)
 
-    def __enter__(self) -> "SendInputHookCapture":
+    def __enter__(self) -> Self:
+        """打开捕获会话.
+
+        Returns:
+            当前捕获实例。
+
+        """
         self.open()
         return self
 
-    def __exit__(self, *exc_info) -> None:
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc: BaseException | None,
+        _traceback: TracebackType | None,
+    ) -> None:
+        """退出时释放钩子."""
         self.close()

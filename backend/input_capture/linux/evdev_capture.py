@@ -1,4 +1,5 @@
-"""Linux 输入捕获（evdev，X11 会话）。
+# Copyright (c) 2026 Elink contributors
+"""Linux 输入捕获（evdev，X11 会话）.
 
 直接读 ``/dev/input/event*``：结构体是 ``struct input_event``（64 位下 24 字节：
 ``llHHi`` = 秒、微秒、type、code、value）。这种方式拿到的是**原始输入**，
@@ -10,10 +11,12 @@ Wayland 下读 evdev 也能拿到事件，但注入需要 uinput（见 ``input_i
 
 from __future__ import annotations
 
-import glob
 import os
 import select
 import struct
+from contextlib import ExitStack, suppress
+from pathlib import Path
+from typing import Self
 
 from backend.control_channel import protocol
 from backend.errors.base import ElinkError, ErrorCode
@@ -40,33 +43,64 @@ EVENT_SIZE = EVENT_STRUCT.size
 
 
 class CaptureError(ElinkError):
+    """The requested event source is unavailable."""
+
     code = ErrorCode.IO
 
 
 def find_devices() -> list[str]:
-    """找出键盘/鼠标设备节点（``/dev/input/event*``）。"""
-    return sorted(glob.glob("/dev/input/event*"))
+    """枚举 Linux 输入事件节点，不预先打开设备.
+
+    Returns:
+        按路径排序的候选节点，权限不足或没有设备时为空列表。
+
+    """
+    return sorted(str(path) for path in Path("/dev/input").glob("event*"))
 
 
 class EvdevCapture:
-    """从多个 evdev 节点采集键鼠事件。"""
+    """从多个 evdev 节点采集键鼠事件."""
 
     backend = "evdev"
 
     def __init__(self, devices: list[str] | None = None) -> None:
+        """记录指定节点；仅未指定时自动枚举."""
         self.devices = devices if devices is not None else find_devices()
         self._fds: dict[int, str] = {}
         self._buffer: dict[int, bytearray] = {}
-        self._pending: list[protocol.InputEvent] = []
         self._x = 0
         self._y = 0
 
     def open(self) -> None:
-        if not self.devices:
-            raise CaptureError("没有找到 /dev/input/event* 设备")
+        """Open accessible Linux event sources once.
+
+        Raises:
+            CaptureError: The platform or device list is unsupported.
+            PermissionDeniedError: No configured source could be opened.
+
+        """
+        if self._fds:
+            return
+        nonblock: int | None = getattr(os, "O_NONBLOCK", None)
+        if not self.devices or nonblock is None:
+            message = "没有找到可用的 /dev/input/event* 设备"
+            raise CaptureError(message)
+        with ExitStack() as startup:
+            startup.callback(self.close)
+            self._open_devices(nonblock)
+            if not self._fds:
+                message = "无法读取任何输入设备（权限不足）"
+                raise PermissionDeniedError(
+                    message,
+                    detail="sudo usermod -aG input $USER 后重新登录",
+                )
+            startup.pop_all()
+        logger.info("evdev 采集就绪: %d 个设备", len(self._fds))
+
+    def _open_devices(self, nonblock: int) -> None:
         for path in self.devices:
             try:
-                handle = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                handle = os.open(path, os.O_RDONLY | nonblock)
             except PermissionError as exc:
                 logger.warning("无权读取 %s（需要加入 input 组）: %s", path, exc)
                 continue
@@ -76,23 +110,22 @@ class EvdevCapture:
             self._fds[handle] = path
             self._buffer[handle] = bytearray()
 
-        if not self._fds:
-            raise PermissionDeniedError(
-                "无法读取任何输入设备（权限不足）",
-                detail="sudo usermod -aG input $USER 后重新登录",
-            )
-        logger.info("evdev 采集就绪: %d 个设备", len(self._fds))
-
     def close(self) -> None:
-        for handle in list(self._fds):
-            try:
+        """Release all descriptors and discard incomplete records on a restart."""
+        for handle in self._fds:
+            with suppress(OSError):
                 os.close(handle)
-            except OSError:
-                pass
         self._fds.clear()
         self._buffer.clear()
+        self._x = self._y = 0
 
     def read(self, timeout_s: float = 0.1) -> list[protocol.InputEvent]:
+        """Poll open descriptors for up to ``timeout_s`` seconds.
+
+        Returns:
+            Complete events from ready sources, or an empty list on timeout.
+
+        """
         if not self._fds:
             return []
         readable, _, _ = select.select(list(self._fds), [], [], timeout_s)
@@ -113,13 +146,13 @@ class EvdevCapture:
         buffer += data
         events: list[protocol.InputEvent] = []
 
-        while len(buffer) >= EVENT_SIZE:
-            seconds, micros, event_type, code, value = EVENT_STRUCT.unpack(buffer[:EVENT_SIZE])
-            del buffer[:EVENT_SIZE]
+        complete = len(buffer) - len(buffer) % EVENT_SIZE
+        for offset in range(0, complete, EVENT_SIZE):
+            seconds, micros, event_type, code, value = EVENT_STRUCT.unpack_from(buffer, offset)
             timestamp_ms = seconds * 1000 + micros // 1000
 
             if event_type == EV_KEY:
-                if code >= BTN_LEFT and code <= BTN_MIDDLE:
+                if BTN_LEFT <= code <= BTN_MIDDLE:
                     events.append(
                         protocol.InputEvent(
                             event_type=protocol.EventType.MOUSE_BUTTON,
@@ -128,16 +161,16 @@ class EvdevCapture:
                             y=self._y,
                             button=code - BTN_LEFT + 1,
                             pressed=bool(value),
-                        )
+                        ),
                     )
-                elif value in (0, 1, 2):
+                elif value in {0, 1, 2}:
                     events.append(
                         protocol.InputEvent(
                             event_type=protocol.EventType.KEY,
                             timestamp_ms=timestamp_ms,
                             key_code=code,
                             pressed=bool(value),
-                        )
+                        ),
                     )
             elif event_type == EV_REL:
                 if code == REL_X:
@@ -152,26 +185,30 @@ class EvdevCapture:
                             x=self._x,
                             y=self._y,
                             delta=-value * 120,  # 与 Windows 的 120 步进对齐
-                        )
+                        ),
                     )
-                if code in (REL_X, REL_Y):
+                if code in {REL_X, REL_Y}:
                     events.append(
                         protocol.InputEvent(
                             event_type=protocol.EventType.MOUSE_MOVE,
                             timestamp_ms=timestamp_ms,
                             x=self._x,
                             y=self._y,
-                        )
+                        ),
                     )
-            elif event_type == EV_SYN:
-                # 一次同步代表一批事件结束，可以在这里做批处理优化
-                pass
-
+        del buffer[:complete]
         return events
 
-    def __enter__(self) -> "EvdevCapture":
+    def __enter__(self) -> Self:
+        """Open the configured event sources.
+
+        Returns:
+            This capture with its accessible descriptors ready for polling.
+
+        """
         self.open()
         return self
 
-    def __exit__(self, *exc_info) -> None:
+    def __exit__(self, *_exc_info: object) -> None:
+        """Release the input descriptors."""
         self.close()

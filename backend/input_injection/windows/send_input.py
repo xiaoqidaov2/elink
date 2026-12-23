@@ -1,4 +1,5 @@
-"""Windows 输入注入（``SendInput``）。
+# Copyright (c) 2026 Elink contributors
+"""Windows 输入注入（``SendInput``）.
 
 要点：
 
@@ -42,10 +43,23 @@ KEYEVENTF_UNICODE = 0x0004
 KEYEVENTF_SCANCODE = 0x0008
 VK_PACKET = 0xE7
 
+_BUTTON_FLAGS = {
+    (1, True): MOUSEEVENTF_LEFTDOWN,
+    (1, False): MOUSEEVENTF_LEFTUP,
+    (2, True): MOUSEEVENTF_RIGHTDOWN,
+    (2, False): MOUSEEVENTF_RIGHTUP,
+    (3, True): MOUSEEVENTF_MIDDLEDOWN,
+    (3, False): MOUSEEVENTF_MIDDLEUP,
+}
+
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 
 
 class _MOUSEINPUT(ctypes.Structure):
+    dx: int
+    dy: int
+    time: int
+
     _fields_ = [
         ("dx", wintypes.LONG),
         ("dy", wintypes.LONG),
@@ -75,17 +89,26 @@ class _HARDWAREINPUT(ctypes.Structure):
 
 
 class _INPUTUNION(ctypes.Union):
+    mi: _MOUSEINPUT
+    ki: _KEYBDINPUT
+    hi: _HARDWAREINPUT
+
     _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT), ("hi", _HARDWAREINPUT)]
 
 
 class _INPUT(ctypes.Structure):
+    type: int
+    union: _INPUTUNION
+
     _fields_ = [("type", wintypes.DWORD), ("union", _INPUTUNION)]
 
 
 user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
+user32.SendInput.restype = wintypes.UINT
 user32.GetSystemMetrics.argtypes = [ctypes.c_int]
 user32.GetPhysicalCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
 user32.GetPhysicalCursorPos.restype = wintypes.BOOL
+user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
 
 SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
@@ -94,15 +117,23 @@ SM_CYVIRTUALSCREEN = 79
 
 
 class InjectionError(ElinkError):
+    """Windows 未能写入指定数量的输入事件."""
+
     code = ErrorCode.IO
 
 
 class SendInputInjector:
-    """把 ``InputEvent`` 注入系统。"""
+    """把 ``InputEvent`` 注入系统."""
 
     backend = "sendinput"
 
-    def __init__(self, *, use_scan_codes: bool = True, region: tuple | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        use_scan_codes: bool = True,
+        region: tuple[int, int, int, int] | None = None,
+    ) -> None:
+        """设置键盘扫描码策略与归一化坐标对应的屏幕区域."""
         self.use_scan_codes = use_scan_codes
         self.region = region
         self.injected = 0
@@ -111,6 +142,7 @@ class SendInputInjector:
         self._touch_checked = False
 
     def touch_available(self) -> bool:
+        """检查本机是否支持原生触控注入."""
         if not self._touch_checked:
             self._touch_checked = True
             try:
@@ -123,22 +155,34 @@ class SendInputInjector:
 
     # ---- 对外接口 ----
     def inject(self, event: protocol.InputEvent) -> bool:
-        handler = {
-            protocol.EventType.TOUCH: self._touch,
-            protocol.EventType.MOUSE_MOVE: self._mouse_move,
-            protocol.EventType.MOUSE_BUTTON: self._mouse_button,
-            protocol.EventType.MOUSE_WHEEL: self._mouse_wheel,
-            protocol.EventType.KEY: self._key,
-            protocol.EventType.TEXT: self._text,
-            protocol.EventType.CONTROL: self._control,
-        }.get(event.event_type)
+        """按事件类型选择输入处理方法.
 
-        if handler is None:
-            logger.debug("忽略不支持的注入类型: %s", event.event_type)
-            return False
+        Returns:
+            事件是否已处理。
+
+        """
+        match event.event_type:
+            case protocol.EventType.TOUCH:
+                handler = self._touch
+            case protocol.EventType.MOUSE_MOVE:
+                handler = self._mouse_move
+            case protocol.EventType.MOUSE_BUTTON:
+                handler = self._mouse_button
+            case protocol.EventType.MOUSE_WHEEL:
+                handler = self._mouse_wheel
+            case protocol.EventType.KEY:
+                handler = self._key
+            case protocol.EventType.TEXT:
+                handler = self._text
+            case protocol.EventType.CONTROL:
+                handler = self._control
+            case _:
+                logger.debug("忽略不支持的注入类型: %s", event.event_type)
+                return False
         return bool(handler(event))
 
     def close(self) -> None:
+        """结束注入会话；SendInput 不持有设备句柄."""
         if self._touch_injector is not None:
             self._touch_injector.close()
 
@@ -195,14 +239,7 @@ class SendInputInjector:
         self._motion_sample = epoch, now, target, position, stationary
 
     def _mouse_button(self, event: protocol.InputEvent) -> bool:
-        flags = {
-            (1, True): MOUSEEVENTF_LEFTDOWN,
-            (1, False): MOUSEEVENTF_LEFTUP,
-            (2, True): MOUSEEVENTF_RIGHTDOWN,
-            (2, False): MOUSEEVENTF_RIGHTUP,
-            (3, True): MOUSEEVENTF_MIDDLEDOWN,
-            (3, False): MOUSEEVENTF_MIDDLEUP,
-        }.get((event.button, event.pressed))
+        flags = _BUTTON_FLAGS.get((event.button, event.pressed))
         if flags is None:
             return False
 
@@ -215,10 +252,10 @@ class SendInputInjector:
         return self._send_mouse(flags=MOUSEEVENTF_WHEEL, data=event.delta & 0xFFFFFFFF)
 
     def _absolute_move(self, x: int, y: int) -> bool:
-        screen_x = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
-        screen_y = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
-        screen_w = max(1, user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
-        screen_h = max(1, user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+        screen_x: int = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+        screen_y: int = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+        screen_w: int = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
+        screen_h: int = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
 
         normalized_x = int((x - screen_x) * 65535 / max(1, screen_w - 1))
         normalized_y = int((y - screen_y) * 65535 / max(1, screen_h - 1))
@@ -236,7 +273,12 @@ class SendInputInjector:
         item = _INPUT()
         item.type = INPUT_MOUSE
         item.union.mi = _MOUSEINPUT(
-            dx=dx, dy=dy, mouseData=data, dwFlags=flags, time=0, dwExtraInfo=0
+            dx=dx,
+            dy=dy,
+            mouseData=data,
+            dwFlags=flags,
+            time=0,
+            dwExtraInfo=0,
         )
         return self._send(item)
 
@@ -263,7 +305,12 @@ class SendInputInjector:
         return self._send(item)
 
     def _text(self, event: protocol.InputEvent) -> bool:
-        """按字符逐个注入：非 ASCII 用 ``SendInput`` 的 VK_PACKET 通道。"""
+        """按字符逐个注入：非 ASCII 用 ``SendInput`` 的 VK_PACKET 通道.
+
+        Returns:
+            所有字符的按下与释放是否都成功。
+
+        """
         success = True
         units = event.text.encode("utf-16-le")
         for offset in range(0, len(units), 2):
@@ -283,7 +330,8 @@ class SendInputInjector:
             time.sleep(0.001)
         return success
 
-    def _control(self, event: protocol.InputEvent) -> bool:
+    @staticmethod
+    def _control(event: protocol.InputEvent) -> bool:
         action = event.extra.get("action", "")
         if action == "screenshot_pause":
             time.sleep(0.1)
@@ -292,19 +340,21 @@ class SendInputInjector:
         return False
 
     def _send(self, item: _INPUT, count: int = 1) -> bool:
-        sent = user32.SendInput(count, ctypes.byref(item), ctypes.sizeof(_INPUT))
+        sent: int = user32.SendInput(count, ctypes.byref(item), ctypes.sizeof(_INPUT))
         if sent != count:
+            message = "Windows 输入注入失败"
+            flags: int = (
+                item.union.mi.dwFlags if item.type == INPUT_MOUSE else item.union.ki.dwFlags
+            )
             raise InjectionError(
-                "Windows 输入注入失败",
+                message,
                 detail={
                     "stage": "SendInput",
                     "sent": sent,
                     "expected": count,
                     "win32": ctypes.get_last_error(),
                     "input_type": item.type,
-                    "flags": item.union.mi.dwFlags
-                    if item.type == INPUT_MOUSE
-                    else item.union.ki.dwFlags,
+                    "flags": flags,
                 },
             )
         self.injected += count

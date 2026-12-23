@@ -1,4 +1,5 @@
-"""Linux 输入注入（``/dev/uinput`` 虚拟设备）。
+# Copyright (c) 2026 Elink contributors
+"""Linux 输入注入（``/dev/uinput`` 虚拟设备）.
 
 做法：创建一台虚拟键鼠设备（``uinput``），把 ``input_event`` 写进去，
 内核就会像真实设备一样把事件分发给当前合成器/应用。这是 Wayland 下唯一
@@ -13,11 +14,19 @@ from __future__ import annotations
 import os
 import struct
 import time
+from contextlib import ExitStack
+from importlib import import_module
+from typing import TYPE_CHECKING, Self
 
 from backend.control_channel import protocol
 from backend.errors.base import ElinkError, ErrorCode
 from backend.errors.permission import PermissionDeniedError
 from backend.logging.logger import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    _Ioctl = Callable[[int, int, int], int]
 
 logger = get_logger(__name__)
 
@@ -42,128 +51,146 @@ UI_DEV_CREATE = 0x5501
 UI_DEV_DESTROY = 0x5502
 
 EVENT_STRUCT = struct.Struct("llHHi")
+# uinput_user_dev: name, input_id, ff_effects_max, four zeroed arrays of 64 int32s.
+_USER_DEV = struct.Struct("=80sHHHHI1024x")
+_BUTTONS = {1: BTN_LEFT, 2: BTN_RIGHT, 3: BTN_MIDDLE}
+_WHEEL_STEP = 120
 
 
 class InjectionError(ElinkError):
+    """The virtual device is unavailable or did not accept a complete record."""
+
     code = ErrorCode.IO
 
 
 class UinputInjector:
-    """虚拟键鼠设备。"""
+    """Send relative pointer events to an explicitly authorized Linux device."""
 
     backend = "uinput"
 
     def __init__(self, device_name: str = "elink-virtual-input") -> None:
+        """Delay opening the device until a session actually needs it."""
         self.device_name = device_name
-        self._fd: int | None = None
+        self._device: tuple[int, _Ioctl] | None = None
+        self._wheel = 0
         self.injected = 0
 
     def open(self) -> None:
-        global fcntl
-        import fcntl as _fcntl  # 仅 Linux 提供；延迟导入保证模块在其它平台可导入
+        """Publish the device only after all setup writes and ioctls succeed.
 
-        fcntl = _fcntl
-        try:
-            self._fd = os.open(UINPUT_PATH, os.O_WRONLY | os.O_NONBLOCK)
-        except PermissionError as exc:
-            raise PermissionDeniedError(
-                f"无权写入 {UINPUT_PATH}",
-                detail="sudo usermod -aG input $USER 并重新登录",
-            ) from exc
-        except OSError as exc:
-            raise InjectionError(f"无法打开 {UINPUT_PATH}", detail=str(exc)) from exc
+        Raises:
+            InjectionError: The platform or device is unavailable.
+            PermissionDeniedError: The operating system refused access.
 
-        self._setup_capabilities()
-        self._create_device()
-        logger.info("uinput 虚拟设备已创建: %s", self.device_name)
-
-    def _setup_capabilities(self) -> None:
-        assert self._fd is not None
-        fcntl.ioctl(self._fd, UI_SET_EVBIT, EV_KEY)
-        fcntl.ioctl(self._fd, UI_SET_EVBIT, EV_REL)
-        for code in (BTN_LEFT, BTN_RIGHT, BTN_MIDDLE):
-            fcntl.ioctl(self._fd, UI_SET_KEYBIT, code)
-        for code in (REL_X, REL_Y, REL_WHEEL):
-            fcntl.ioctl(self._fd, UI_SET_RELBIT, code)
-
-    def _create_device(self) -> None:
-        """写 ``uinput_user_dev`` 结构体并创建设备。"""
-        assert self._fd is not None
-        name = self.device_name.encode()[:80].ljust(80, b"\x00")
-        # struct uinput_user_dev { char name[80]; input_id id; ... absmax/absmin... }
-        payload = name + struct.pack("HHH", 0x03, 0x1234, 0x5678)
-        payload += struct.pack("i", 0) * 4  # ff_effects_max
-        payload += struct.pack("i", 0) * 256  # absmax
-        payload += struct.pack("i", 0) * 256  # absmin
-        payload += struct.pack("i", 0) * 256  # absfuzz
-        payload += struct.pack("i", 0) * 256  # absflat
-        os.write(self._fd, payload)
-        fcntl.ioctl(self._fd, UI_DEV_CREATE)
-        time.sleep(0.1)  # 等 udev 建好节点，否则立即写事件会丢
-
-    def close(self) -> None:
-        if self._fd is None:
+        """
+        if self._device is not None:
             return
         try:
-            fcntl.ioctl(self._fd, UI_DEV_DESTROY)
-        except OSError:
-            pass
-        os.close(self._fd)
-        self._fd = None
+            ioctl: _Ioctl = import_module("fcntl").ioctl
+        except ImportError as exc:
+            reason = "uinput 只支持 Linux"
+            raise InjectionError(reason) from exc
+        try:
+            fd = os.open(UINPUT_PATH, os.O_WRONLY | getattr(os, "O_NONBLOCK", 0))
+        except PermissionError as exc:
+            reason = f"无权写入 {UINPUT_PATH}"
+            raise PermissionDeniedError(reason, detail="请检查系统设备权限") from exc
+        except OSError as exc:
+            reason = f"无法打开 {UINPUT_PATH}"
+            raise InjectionError(reason, detail=str(exc)) from exc
 
-    # ---- 注入 ----
+        with ExitStack() as rollback:
+            rollback.callback(os.close, fd)
+            ioctl(fd, UI_SET_EVBIT, EV_KEY)
+            ioctl(fd, UI_SET_EVBIT, EV_REL)
+            for code in _BUTTONS.values():
+                ioctl(fd, UI_SET_KEYBIT, code)
+            for code in (REL_X, REL_Y, REL_WHEEL):
+                ioctl(fd, UI_SET_RELBIT, code)
+            name = self.device_name.encode()[:79]
+            _write(fd, _USER_DEV.pack(name, 0x03, 0x1234, 0x5678, 1, 0))
+            ioctl(fd, UI_DEV_CREATE, 0)
+            time.sleep(0.1)  # Wait for the udev node before sending the first event.
+            self._device = fd, ioctl
+            rollback.pop_all()
+        logger.info("uinput 虚拟设备已创建: %s", self.device_name)
+
+    def close(self) -> None:
+        """Release the file descriptor even if the device was already removed."""
+        if self._device is None:
+            return
+        fd, ioctl = self._device
+        self._device = None
+        self._wheel = 0
+        try:
+            ioctl(fd, UI_DEV_DESTROY, 0)
+        except OSError as exc:
+            logger.debug("uinput 设备销毁失败: %s", exc)
+        finally:
+            os.close(fd)
+
     def inject(self, event: protocol.InputEvent) -> bool:
-        if self._fd is None:
-            raise InjectionError("uinput 设备未打开")
+        """Accept only events supported by the registered pointer capabilities.
 
-        handlers = {
-            protocol.EventType.MOUSE_MOVE: self._move,
-            protocol.EventType.MOUSE_BUTTON: self._button,
-            protocol.EventType.MOUSE_WHEEL: self._wheel,
-            protocol.EventType.KEY: self._key,
-            protocol.EventType.TEXT: self._text,
-        }
-        handler = handlers.get(event.event_type)
-        if handler is None:
+        Returns:
+            False for unsupported input, including unmapped text and keyboard codes.
+
+        Raises:
+            InjectionError: The virtual device is not open.
+
+        """
+        if self._device is None:
+            reason = "uinput 设备未打开"
+            raise InjectionError(reason)
+        fd, _ = self._device
+        if event.event_type == protocol.EventType.MOUSE_MOVE:
+            if event.extra.get("coordinates") == "relative":
+                dx, dy = event.x, event.y
+            elif "dx" in event.extra or "dy" in event.extra:
+                dx, dy = event.extra.get("dx", 0), event.extra.get("dy", 0)
+            else:
+                return False
+            _emit(fd, EV_REL, REL_X, dx)
+            _emit(fd, EV_REL, REL_Y, dy)
+        elif event.event_type == protocol.EventType.MOUSE_BUTTON:
+            button = _BUTTONS.get(event.button)
+            if button is None:
+                return False
+            _emit(fd, EV_KEY, button, int(event.pressed))
+        elif event.event_type == protocol.EventType.MOUSE_WHEEL:
+            self._wheel += event.delta
+            steps = int(self._wheel / _WHEEL_STEP)
+            if not steps:
+                return True
+            _emit(fd, EV_REL, REL_WHEEL, steps)
+            self._wheel -= steps * _WHEEL_STEP
+        else:
             return False
-        handler(event)
+        _emit(fd, EV_SYN, SYN_REPORT, 0)
         self.injected += 1
         return True
 
-    def _emit(self, event_type: int, code: int, value: int) -> None:
-        assert self._fd is not None
-        now = time.time()
-        payload = EVENT_STRUCT.pack(int(now), int((now % 1) * 1_000_000), event_type, code, value)
-        os.write(self._fd, payload)
+    def __enter__(self) -> Self:
+        """Acquire the virtual device for this context.
 
-    def _sync(self) -> None:
-        self._emit(EV_SYN, SYN_REPORT, 0)
+        Returns:
+            This injector with the virtual device open.
 
-    def _move(self, event: protocol.InputEvent) -> None:
-        # uinput 只支持相对移动：这里按「当前位置 -> 目标位置」的差值发送
-        self._emit(EV_REL, REL_X, event.extra.get("dx", 0))
-        self._emit(EV_REL, REL_Y, event.extra.get("dy", 0))
-        self._sync()
-
-    def _button(self, event: protocol.InputEvent) -> None:
-        code = {1: BTN_LEFT, 2: BTN_RIGHT, 3: BTN_MIDDLE}.get(event.button, BTN_LEFT)
-        self._emit(EV_KEY, code, 1 if event.pressed else 0)
-        self._sync()
-
-    def _wheel(self, event: protocol.InputEvent) -> None:
-        self._emit(EV_REL, REL_WHEEL, -event.delta // 120)
-        self._sync()
-
-    def _key(self, event: protocol.InputEvent) -> None:
-        self._emit(EV_KEY, event.key_code, 1 if event.pressed else 0)
-        self._sync()
-
-    def _text(self, event: protocol.InputEvent) -> None:
-        logger.debug("uinput 文本注入需要 keymap（暂未实现）: %r", event.text)
-
-    def __enter__(self) -> "UinputInjector":
+        """
         self.open()
         return self
 
-    def __exit__(self, *exc_info) -> None:
+    def __exit__(self, *_exc_info: object) -> None:
+        """Release the device on context exit."""
         self.close()
+
+
+def _write(fd: int, payload: bytes) -> None:
+    if os.write(fd, payload) != len(payload):
+        reason = "uinput 设备写入不完整"
+        raise InjectionError(reason)
+
+
+def _emit(fd: int, event_type: int, code: int, value: int) -> None:
+    seconds, nanos = divmod(time.time_ns(), 1_000_000_000)
+    _write(fd, EVENT_STRUCT.pack(seconds, nanos // 1000, event_type, code, value))

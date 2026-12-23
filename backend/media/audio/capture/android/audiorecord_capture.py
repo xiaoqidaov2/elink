@@ -65,11 +65,14 @@ class AudioRecordCapture:
 
         channel_mask = CHANNEL_IN_STEREO if self.channels >= 2 else CHANNEL_IN_MONO
         min_buffer = audio_record.getMinBufferSize(
-            self.sample_rate, channel_mask, ENCODING_PCM_16BIT
+            self.sample_rate,
+            channel_mask,
+            ENCODING_PCM_16BIT,
         )
         if min_buffer <= 0:
             raise AudioCaptureError(
-                "AudioRecord.getMinBufferSize 返回非法值", detail=str(min_buffer)
+                "AudioRecord.getMinBufferSize 返回非法值",
+                detail=str(min_buffer),
             )
 
         buffer_size = max(min_buffer, self.frame_bytes * 4)
@@ -127,9 +130,9 @@ class AudioRecordCapture:
             samples=samples,
         )
 
-    def __enter__(self) -> "AudioRecordCapture":
+    def __enter__(self) -> AudioRecordCapture:
         self.open()
         return self
 
-    def __exit__(self, *exc_info) -> None:
+    def __exit__(self, *_exc_info) -> None:
         self.close()

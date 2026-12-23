@@ -1,1 +1,2 @@
-"elink 包：backend/input_capture/linux（显式包，便于打包工具与 IDE 识别）。"
+# Copyright (c) 2026 Elink contributors
+"""Linux 键盘和指针事件采集."""
