@@ -4,7 +4,9 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tests._raises import raises
 from frontend.desktop import wire
+from typing import TypedDict
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = json.loads((ROOT / "protocol/fixtures/v1.json").read_text(encoding="utf-8"))
@@ -77,6 +79,19 @@ class WireTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(wire.session_messages(bytearray(), line + end))
 
+
+class _DiscoveryCase(TypedDict):
+    result: str
+    message: dict[str, object]
+
+class _Limits(TypedDict):
+    datagram: int
+    line: int
+
+class _Fixtures(TypedDict):
+    discovery: list[_DiscoveryCase]
+    session: dict[str, dict[str, object]]
+    limits: _Limits
 
 if __name__ == "__main__":
     unittest.main()
