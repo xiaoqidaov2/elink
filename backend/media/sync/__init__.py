@@ -1,1 +1,2 @@
-"elink 包：backend/media/sync（显式包，便于打包工具与 IDE 识别）。"
+# Copyright (c) 2026 Elink contributors
+"""媒体时钟、音视频同步和 RTP 抖动缓冲."""

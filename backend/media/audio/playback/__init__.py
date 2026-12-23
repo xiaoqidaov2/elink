@@ -1,1 +1,2 @@
-"elink 包：backend/media/audio/playback（显式包，便于打包工具与 IDE 识别）。"
+# Copyright (c) 2026 Elink contributors
+"""各平台的 PCM 播放设备."""

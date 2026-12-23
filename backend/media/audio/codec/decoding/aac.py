@@ -1,4 +1,5 @@
-"""AAC 解码（ADTS -> PCM s16le）。
+# Copyright (c) 2026 Elink contributors
+"""AAC 解码（ADTS -> PCM s16le）.
 
 AAC 每帧固定 1024 采样，因此解码输出按 1024 采样切帧即可，不需要再解析码流。
 """
@@ -10,6 +11,8 @@ from backend.media.stream import CodecId
 
 
 class AacDecoder(FfmpegAudioDecoderBase):
+    """按每声道 1024 个采样输出 AAC 解码帧."""
+
     name = "aac"
     codec = CodecId.AAC.value
 

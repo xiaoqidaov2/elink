@@ -1,4 +1,5 @@
-"""噪声抑制（自适应底噪门限）。
+# Copyright (c) 2026 Elink contributors
+"""基于自适应底噪门限的噪声抑制.
 
 做法是**时域门控**而不是谱减法：
 
@@ -12,14 +13,20 @@
 
 from __future__ import annotations
 
-import array
 import math
-import sys
+from typing import TYPE_CHECKING
 
-from backend.media.frame import Frame
+from backend.media.audio.filter.pcm import frame_samples, scale_s16
+
+if TYPE_CHECKING:
+    from backend.media.frame import Frame
+
+_BYPASS_GAIN = 0.999
 
 
 class NoiseSuppressor:
+    """按帧估计信噪比并平滑降低噪声段的音量."""
+
     name = "noise_suppression"
 
     def __init__(
@@ -28,6 +35,7 @@ class NoiseSuppressor:
         floor_gain: float = 0.12,
         adaptation: float = 0.02,
     ) -> None:
+        """配置抑制阈值、最低增益与底噪跟踪速率."""
         self.threshold_db = threshold_db
         self.floor_gain = floor_gain
         self.adaptation = adaptation
@@ -35,13 +43,13 @@ class NoiseSuppressor:
         self._gain = 1.0
 
     def process(self, frame: Frame) -> Frame:
-        if (frame.sample_format or "s16") != "s16":
-            raise ValueError("NoiseSuppressor 当前只支持 s16 采样格式")
+        """跟踪底噪；增益接近一倍时直接返回原帧.
 
-        samples = array.array("h")
-        samples.frombytes(bytes(frame.data))
-        if sys.byteorder == "big":
-            samples.byteswap()
+        Returns:
+            经门限抑制后的帧或无需处理的原帧。
+
+        """
+        samples = frame_samples(frame, "NoiseSuppressor")
         if not samples:
             return frame
 
@@ -62,22 +70,16 @@ class NoiseSuppressor:
 
         self._gain += (target - self._gain) * 0.3
 
-        if self._gain >= 0.999:
+        if self._gain >= _BYPASS_GAIN:
             return frame
-
-        gain = self._gain
-        out = array.array(
-            "h",
-            (max(-32768, min(32767, int(value * gain))) for value in samples),
-        )
-        if sys.byteorder == "big":
-            out.byteswap()
-        return frame.with_data(out.tobytes())
+        return frame.with_data(scale_s16(samples, self._gain))
 
     @property
     def noise_floor(self) -> float:
+        """当前估计的底噪均方根振幅."""
         return self._noise_rms
 
     def close(self) -> None:
+        """清除底噪和增益历史."""
         self._noise_rms = 1.0
         self._gain = 1.0

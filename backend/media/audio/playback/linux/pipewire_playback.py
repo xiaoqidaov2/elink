@@ -1,4 +1,5 @@
-"""Linux 音频播放（PipeWire）。
+# Copyright (c) 2026 Elink contributors
+"""Linux 音频播放（PipeWire）.
 
 ``pw-cat --playback`` 收 PCM 流；写入时靠管道背压自然限速：管道满时
 ``write`` 会阻塞，播放线程因此不会把队列撑爆（音频不丢帧的落点）。
@@ -7,21 +8,28 @@
 from __future__ import annotations
 
 import shutil
-import subprocess
+from typing import TYPE_CHECKING, Self
 
 from backend.errors.base import ElinkError, ErrorCode
 from backend.logging.logger import get_logger
-from backend.media.codec_io import write_all
-from backend.media.frame import Frame
+from backend.media.pipes import close_device_process, open_media_process, write_all
+
+if TYPE_CHECKING:
+    from backend.media.frame import Frame
+    from backend.media.pipes import MediaProcess
 
 logger = get_logger(__name__)
 
 
 class AudioPlaybackError(ElinkError):
+    """The playback process or input format is unusable."""
+
     code = ErrorCode.IO
 
 
 class PipeWirePlayback:
+    """Stream interleaved signed 16-bit PCM to a Linux output device."""
+
     backend = "pipewire"
 
     def __init__(
@@ -30,16 +38,17 @@ class PipeWirePlayback:
         channels: int = 2,
         target: str = "",
     ) -> None:
+        """Set the output sample format and device."""
         self.sample_rate = sample_rate
         self.channels = channels
         self.target = target
-        self._proc: subprocess.Popen[bytes] | None = None
+        self._proc: MediaProcess | None = None
 
     def _build_command(self) -> list[str]:
-        if shutil.which("pw-cat"):
+        if binary := shutil.which("pw-cat"):
             self.backend = "pw-cat"
             command = [
-                "pw-cat",
+                binary,
                 "--playback",
                 "--format",
                 "s16",
@@ -50,12 +59,14 @@ class PipeWirePlayback:
                 "--raw",
             ]
             if self.target:
-                command += ["--target", self.target]
-            return command + ["-"]
+                command.extend(("--target", self.target))
+            command.append("-")
+            return command
 
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
-            raise AudioPlaybackError("既没有 pw-cat 也没有 ffmpeg，无法播放音频")
+            message = "既没有 pw-cat 也没有 ffmpeg，无法播放音频"
+            raise AudioPlaybackError(message)
         self.backend = "ffmpeg-pulse"
         return [
             ffmpeg,
@@ -77,45 +88,58 @@ class PipeWirePlayback:
         ]
 
     def open(self) -> None:
+        """Start the playback process once.
+
+        Raises:
+            AudioPlaybackError: The playback program could not start.
+
+        """
+        if self._proc is not None:
+            return
         command = self._build_command()
         try:
-            self._proc = subprocess.Popen(
-                command,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-            )
-        except OSError as exc:
-            raise AudioPlaybackError("启动音频播放失败", detail=str(exc)) from exc
+            self._proc = open_media_process(command, mode="playback")
+        except (OSError, ValueError) as exc:
+            message = "启动音频播放失败"
+            raise AudioPlaybackError(message, detail=str(exc)) from exc
         logger.info("音频播放就绪(%s): %dHz/%dch", self.backend, self.sample_rate, self.channels)
 
     def close(self) -> None:
-        proc = self._proc
-        if proc is None:
-            return
-        try:
-            if proc.stdin and not proc.stdin.closed:
-                proc.stdin.close()
-            proc.wait(timeout=3)
-        except (subprocess.TimeoutExpired, OSError):
-            proc.kill()
-        self._proc = None
+        """Send EOF and wait for queued samples to drain before forcing shutdown."""
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            close_device_process(proc, capture=False)
 
     def write(self, frame: Frame) -> None:
+        """Send every byte of one PCM frame.
+
+        Raises:
+            AudioPlaybackError: The format or output pipe is unusable.
+
+        """
         proc = self._proc
         if proc is None or proc.stdin is None:
-            raise AudioPlaybackError("播放器未打开")
+            message = "播放器未打开"
+            raise AudioPlaybackError(message)
         if (frame.sample_format or "s16") != "s16":
-            raise AudioPlaybackError("播放器只接受 s16 PCM")
+            message = "播放器只接受 s16 PCM"
+            raise AudioPlaybackError(message)
         try:
-            write_all(proc.stdin, bytes(frame.data))
-        except (BrokenPipeError, OSError) as exc:
-            raise AudioPlaybackError("写入播放进程失败", detail=str(exc)) from exc
+            write_all(proc.stdin, frame.data)
+        except (OSError, ValueError) as exc:
+            message = "写入播放进程失败"
+            raise AudioPlaybackError(message, detail=str(exc)) from exc
 
-    def __enter__(self) -> "PipeWirePlayback":
+    def __enter__(self) -> Self:
+        """Start playback for the duration of this context.
+
+        Returns:
+            This device ready to accept PCM frames.
+
+        """
         self.open()
         return self
 
-    def __exit__(self, *exc_info) -> None:
+    def __exit__(self, *_exc_info: object) -> None:
+        """Drain the output on context exit."""
         self.close()

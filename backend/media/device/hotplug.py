@@ -1,4 +1,5 @@
-"""设备热插拔监听。
+# Copyright (c) 2026 Elink contributors
+"""设备热插拔监听.
 
 轮询而不是订阅：Windows 有 ``WM_DEVICECHANGE``、Linux 有 udev，但两者都要求
 消息循环/事件源线程，而本项目的设备枚举本身就足够便宜（毫秒级），轮询周期
@@ -10,36 +11,49 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from backend.event.bus import EventBus
 from backend.event.events import Event
 from backend.logging.logger import get_logger
 from backend.media.device.enumerate import DeviceInfo, DeviceKind, enumerate_devices
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from backend.event.bus import EventBus
+
 logger = get_logger(__name__)
+_DEFAULT_KINDS = [DeviceKind.DISPLAY, DeviceKind.CAMERA, DeviceKind.MICROPHONE]
 
 
+@dataclass(frozen=True)
 class DeviceAdded(Event):
+    """携带新设备的标识和类别."""
+
     device: str = ""
     kind: str = ""
 
 
+@dataclass(frozen=True)
 class DeviceRemoved(Event):
+    """携带已移除设备的标识和类别."""
+
     device: str = ""
     kind: str = ""
 
 
 def _snapshot(kinds: list[DeviceKind]) -> dict[str, DeviceInfo]:
-    snapshot: dict[str, DeviceInfo] = {}
-    for kind in kinds:
-        for device in enumerate_devices(kind):
-            snapshot[f"{device.kind.value}:{device.identifier}"] = device
-    return snapshot
+    queries: Sequence[DeviceKind | None] = (None,) if kinds == _DEFAULT_KINDS else kinds
+    return {
+        f"{device.kind.value}:{device.identifier}": device
+        for kind in queries
+        for device in enumerate_devices(kind)
+    }
 
 
 class DeviceWatcher:
-    """周期性比对设备列表并投递事件。"""
+    """周期性比对设备列表并投递事件."""
 
     def __init__(
         self,
@@ -48,34 +62,45 @@ class DeviceWatcher:
         bus: EventBus | None = None,
         on_changed: Callable[[list[DeviceInfo], list[DeviceInfo]], None] | None = None,
     ) -> None:
-        self.kinds = kinds or [DeviceKind.DISPLAY, DeviceKind.CAMERA, DeviceKind.MICROPHONE]
+        """以当前设备列表为基准，仅报告后续变化."""
+        self.kinds = kinds or _DEFAULT_KINDS.copy()
         self.interval_s = interval_s
         self.bus = bus
         self.on_changed = on_changed
         self._stop = threading.Event()
+        self._lifecycle = threading.Lock()
         self._thread: threading.Thread | None = None
         self._known = _snapshot(self.kinds)
 
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._loop, name="device-hotplug", daemon=True)
-        self._thread.start()
+        """启动监听，已运行的监听线程不会重复启动."""
+        with self._lifecycle:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop.clear()
+            worker = threading.Thread(target=self._loop, name="device-hotplug", daemon=True)
+            worker.start()
+            self._thread = worker
         logger.info("设备热插拔监听已启动（间隔 %.1fs）", self.interval_s)
 
     def stop(self) -> None:
-        self._stop.set()
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=self.interval_s + 1)
-        self._thread = None
+        """请求退出，允许订阅者在监听线程中停止监听."""
+        with self._lifecycle:
+            self._stop.set()
+            worker = self._thread
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=self.interval_s + 1)
 
     def poll_once(self) -> tuple[list[DeviceInfo], list[DeviceInfo]]:
+        """比较本次枚举与上次快照.
+
+        Returns:
+            新增和移除的设备列表。
+
+        """
         current = _snapshot(self.kinds)
-        added_keys = current.keys() - self._known.keys()
-        removed_keys = self._known.keys() - current.keys()
-        added = [current[key] for key in added_keys]
-        removed = [self._known[key] for key in removed_keys]
+        added = [device for key, device in current.items() if key not in self._known]
+        removed = [device for key, device in self._known.items() if key not in current]
         self._known = current
         return added, removed
 
@@ -86,15 +111,16 @@ class DeviceWatcher:
             except Exception:
                 logger.exception("设备轮询失败")
                 continue
-            for device in added:
-                logger.info("设备接入: %s", device.name)
-                self._publish(DeviceAdded(device=device.identifier, kind=device.kind.value))
-            for device in removed:
-                logger.info("设备移除: %s", device.name)
-                self._publish(DeviceRemoved(device=device.identifier, kind=device.kind.value))
-            if (added or removed) and self.on_changed is not None:
-                self.on_changed(added, removed)
+            if self._stop.is_set():
+                return
+            self._notify(added, removed)
 
-    def _publish(self, event: Event) -> None:
-        if self.bus is not None:
-            self.bus.publish(event)
+    def _notify(self, added: list[DeviceInfo], removed: list[DeviceInfo]) -> None:
+        for changes, event in ((added, DeviceAdded), (removed, DeviceRemoved)):
+            for device in changes:
+                if self._stop.is_set():
+                    return
+                if self.bus is not None:
+                    self.bus.publish(event(device=device.identifier, kind=device.kind.value))
+        if (added or removed) and self.on_changed is not None and not self._stop.is_set():
+            self.on_changed(added, removed)

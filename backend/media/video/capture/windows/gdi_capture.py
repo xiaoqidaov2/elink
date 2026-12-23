@@ -1,17 +1,35 @@
+# Copyright (c) 2026 Elink contributors
 """Same-monitor Windows fallback, used only after desktop duplication fails."""
+
+from __future__ import annotations
 
 import ctypes as ct
 import time
 from ctypes import wintypes as wt
+from typing import TYPE_CHECKING
 
 from backend.media.frame import Frame
-from backend.media.video.cursor.capture import _BitmapInfo, _BitmapInfoHeader, gdi32, user32
+from backend.media.lifecycle import media_resources
+from backend.media.video.cursor.capture import BitmapInfo, gdi32, user32
 
 from .dxgi_capture import target_display
-from .dxgi_desktop_duplication import CaptureError
+from .errors import CaptureError
+
+if TYPE_CHECKING:
+    from backend.media.device.display import DisplayInfo
+
+    from .dxgi_capture import CaptureRegion
 
 
-class _Monitor(ct.Structure):
+class MonitorInfo(ct.Structure):
+    """Win32 MONITORINFOEXW shared by GDI and Windows Graphics Capture."""
+
+    size: int
+    bounds: wt.RECT
+    work: wt.RECT
+    flags: int
+    name: str
+
     _fields_ = [
         ("size", wt.DWORD),
         ("bounds", wt.RECT),
@@ -20,11 +38,30 @@ class _Monitor(ct.Structure):
         ("name", wt.WCHAR * 32),
     ]
 
+    def matches(self, target: DisplayInfo) -> bool:
+        """Compare the physical monitor to the selected target.
+
+        Returns:
+            True only if both the device name and desktop bounds still match.
+
+        """
+        r = self.bounds
+        return (
+            self.name == target.name
+            and (
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+            )
+            == target.region
+        )
+
 
 user32.GetDC.argtypes, user32.GetDC.restype = [wt.HWND], wt.HDC
 user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
 user32.MonitorFromPoint.argtypes, user32.MonitorFromPoint.restype = [wt.POINT, wt.DWORD], wt.HANDLE
-user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ct.POINTER(_Monitor)]
+user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ct.POINTER(MonitorInfo)]
 user32.OpenInputDesktop.argtypes, user32.OpenInputDesktop.restype = (
     [wt.DWORD, wt.BOOL, wt.DWORD],
     wt.HANDLE,
@@ -46,62 +83,101 @@ gdi32.GdiFlush.argtypes, gdi32.GdiFlush.restype = [], wt.BOOL
 
 
 class GdiCapture:
-    def __init__(self, region, target):
+    """Capture a fixed physical display region using a reusable top-down DIB."""
+
+    def __init__(self, region: CaptureRegion | None, target: DisplayInfo) -> None:
+        """Keep the selected output identity even when capturing a subregion."""
         self.target = target
         self.region = region or target.region
         self.output_name = target.name
-        self.screen = self.dc = self.bitmap = self.previous = None
+        self.monitor: int | None = None
+        self.screen: int | None = None
+        self.dc: int | None = None
+        self.bitmap: int | None = None
+        self.previous: int | None = None
         self.bits = ct.c_void_p()
+        self.timings: dict[str, float] = {}
 
-    def open(self):
+    def open(self) -> Frame:
+        """Acquire the device contexts and verify the first frame.
+
+        Returns:
+            The first owned BGRA frame.
+
+        Raises:
+            CaptureError: The output changed or a GDI resource is unavailable.
+
+        """
         self.close()
         if target_display(self.region) != self.target:
-            raise CaptureError("GDI 目标显示器已改变")
+            message = "GDI 目标显示器已改变"
+            raise CaptureError(message)
         x, y, width, height = self.region
-        self.monitor = user32.MonitorFromPoint(wt.POINT(x, y), 0)
-        try:
+        with media_resources() as resources:
+            resources.callback(self.close)
+            self.monitor = user32.MonitorFromPoint(wt.POINT(x, y), 0)
             self.screen = user32.GetDC(None)
             if not self.screen:
-                raise CaptureError("GDI 无法取得屏幕设备上下文")
+                message = "GDI 无法取得屏幕设备上下文"
+                raise CaptureError(message)
             self.dc = gdi32.CreateCompatibleDC(self.screen)
             if not self.dc:
-                raise CaptureError("GDI 无法创建内存设备上下文")
-            info = _BitmapInfo()
-            info.bmiHeader = _BitmapInfoHeader(
-                biSize=ct.sizeof(_BitmapInfoHeader),
-                biWidth=width,
-                biHeight=-height,
-                biPlanes=1,
-                biBitCount=32,
-            )
-            self.bitmap = gdi32.CreateDIBSection(
-                self.dc, ct.byref(info), 0, ct.byref(self.bits), None, 0
-            )
-            if not self.bitmap or not self.bits:
-                raise CaptureError("GDI 无法创建位图")
-            previous = gdi32.SelectObject(self.dc, self.bitmap)
-            if not previous or previous == ct.c_void_p(-1).value:
-                raise CaptureError("GDI 无法选择位图")
-            self.previous = previous
-            return self.read()
-        except Exception:
-            self.close()
-            raise
+                message = "GDI 无法创建内存设备上下文"
+                raise CaptureError(message)
+            self._select_bitmap(width, height)
+            first = self.read()
+            resources.pop_all()
+            return first
 
-    def read(self):
+    def _select_bitmap(self, width: int, height: int) -> None:
+        info = BitmapInfo.top_down(width, height)
+        self.bitmap = gdi32.CreateDIBSection(
+            self.dc,
+            ct.byref(info),
+            0,
+            ct.byref(self.bits),
+            None,
+            0,
+        )
+        if not self.bitmap or not self.bits:
+            message = "GDI 无法创建位图"
+            raise CaptureError(message)
+        previous: int | None = gdi32.SelectObject(self.dc, self.bitmap)
+        if not previous or previous == ct.c_void_p(-1).value:
+            message = "GDI 无法选择位图"
+            raise CaptureError(message)
+        self.previous = previous
+
+    def _check_monitor(self) -> None:
+        info = MonitorInfo(size=ct.sizeof(MonitorInfo))
+        if not self.monitor or not user32.GetMonitorInfoW(self.monitor, ct.byref(info)):
+            message = "GDI 目标显示器已移除"
+            raise CaptureError(message)
+        if not info.matches(self.target):
+            message = "GDI 目标显示器已改变"
+            raise CaptureError(message)
+
+    def read(self) -> Frame:
+        """Read the original output only while the input desktop is accessible.
+
+        Returns:
+            A writable frame independent of subsequent captures.
+
+        Raises:
+            CaptureError: The display, desktop or bitmap is unavailable.
+
+        """
         start = time.perf_counter()
-        info = _Monitor(size=ct.sizeof(_Monitor))
-        if not self.dc or not user32.GetMonitorInfoW(self.monitor, ct.byref(info)):
-            raise CaptureError("GDI 目标显示器已移除")
-        r = info.bounds
-        if (
-            info.name != self.output_name
-            or (r.left, r.top, r.right - r.left, r.bottom - r.top) != self.target.region
-        ):
-            raise CaptureError("GDI 目标显示器已改变")
-        desktop = user32.OpenInputDesktop(0, False, 1)  # DESKTOP_READOBJECTS; never switch desktops
+        address = self.bits.value
+        if address is None:
+            message = "GDI 目标显示器已移除"
+            raise CaptureError(message)
+        self._check_monitor()
+        # DESKTOP_READOBJECTS; never switch desktops.
+        desktop: int | None = user32.OpenInputDesktop(0, 0, 1)
         if not desktop:
-            raise CaptureError("GDI 交互桌面不可访问")
+            message = "GDI 交互桌面不可访问"
+            raise CaptureError(message)
         try:
             x, y, w, h = self.region
             checked = time.perf_counter()
@@ -109,27 +185,30 @@ class GdiCapture:
                 not gdi32.BitBlt(self.dc, 0, 0, w, h, self.screen, x, y, 0x40CC0020)
                 or not gdi32.GdiFlush()
             ):
-                raise CaptureError("GDI 桌面复制失败", detail=str(ct.WinError(ct.get_last_error())))
+                message = "GDI 桌面复制失败"
+                raise CaptureError(message, detail=str(ct.WinError(ct.get_last_error())))
             blitted = time.perf_counter()
             # Copy the reusable DIB once; only this frame owns the writable pixels.
-            pixels = bytearray((ct.c_ubyte * (w * h * 4)).from_address(self.bits.value))
-            self.timings = dict(
-                gdi_check_ms=(checked - start) * 1000,
-                gdi_blit_ms=(blitted - checked) * 1000,
-                gdi_copy_ms=(time.perf_counter() - blitted) * 1000,
-            )
+            pixels = bytearray((ct.c_ubyte * (w * h * 4)).from_address(address))
+            self.timings = {
+                "gdi_check_ms": (checked - start) * 1000,
+                "gdi_blit_ms": (blitted - checked) * 1000,
+                "gdi_copy_ms": (time.perf_counter() - blitted) * 1000,
+            }
             return Frame(pixels, width=w, height=h, linesize=w * 4)
         finally:
             user32.CloseDesktop(desktop)
 
-    def close(self):
-        if self.previous:
-            gdi32.SelectObject(self.dc, self.previous)
-        if self.bitmap:
-            gdi32.DeleteObject(self.bitmap)
-        if self.dc:
-            gdi32.DeleteDC(self.dc)
-        if self.screen:
-            user32.ReleaseDC(None, self.screen)
-        self.screen = self.dc = self.bitmap = self.previous = None
-        self.bits = ct.c_void_p()
+    def close(self) -> None:
+        """Restore the borrowed bitmap before deleting the DIB and releasing both DCs."""
+        with media_resources() as resources:
+            if self.screen:
+                resources.callback(user32.ReleaseDC, None, self.screen)
+            if self.dc:
+                resources.callback(gdi32.DeleteDC, self.dc)
+            if self.bitmap:
+                resources.callback(gdi32.DeleteObject, self.bitmap)
+            if self.previous:
+                resources.callback(gdi32.SelectObject, self.dc, self.previous)
+            self.screen = self.dc = self.bitmap = self.previous = self.monitor = None
+            self.bits.value = None

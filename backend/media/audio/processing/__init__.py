@@ -1,1 +1,2 @@
-"elink 包：backend/media/audio/processing（显式包，便于打包工具与 IDE 识别）。"
+# Copyright (c) 2026 Elink contributors
+"""回声消除、自动增益与底噪抑制."""

@@ -1,25 +1,31 @@
-"""显示器信息。
+# Copyright (c) 2026 Elink contributors
+"""显示器信息.
 
 采集区域、指针坐标换算、多屏拼接都依赖这里：远端看到的是「某台显示器的
 某块区域」，所以必须能枚举出每台显示器的物理坐标与分辨率，而不是只拿主屏尺寸。
 
-Windows 用 ``EnumDisplayMonitors`` 枚举；其它平台退回主屏尺寸（够用但不完整）。
+Windows 用 ``EnumDisplayMonitors`` 枚举，X11 优先查 xrandr，失败时退回主屏尺寸。
 """
 
 from __future__ import annotations
 
 import ctypes
+import ctypes.util
+import os
+import re
 import sys
-from dataclasses import dataclass
+from ctypes import wintypes
+from dataclasses import dataclass, replace
 
 from backend.logging.logger import get_logger
+from backend.media.pipes import query_device
 
 logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)
 class DisplayInfo:
-    """一台显示器（左上角坐标 + 尺寸，单位为物理像素）。"""
+    """一台显示器（左上角坐标 + 尺寸，单位为物理像素）."""
 
     index: int
     name: str
@@ -32,32 +38,45 @@ class DisplayInfo:
 
     @property
     def region(self) -> tuple[int, int, int, int]:
+        """按左、上、宽、高返回采集区域."""
         return (self.x, self.y, self.width, self.height)
 
     def describe(self) -> str:
+        """生成设备选择列表中的显示名称.
+
+        Returns:
+            含主副屏、分辨率和偏移量的描述。
+
+        """
         flag = "主屏" if self.primary else "副屏"
         return f"#{self.index} {self.name} ({flag}) {self.width}x{self.height}+{self.x}+{self.y}"
 
 
 def list_displays() -> list[DisplayInfo]:
-    """枚举全部显示器；失败时至少返回一台主屏。"""
+    """按平台枚举显示器.
+
+    Returns:
+        可用显示器列表；枚举失败时至少提供一台主屏。
+
+    """
     if sys.platform.startswith("win"):
         displays = _list_windows_displays()
-        if displays:
-            return displays
     elif sys.platform.startswith("linux"):
-        displays = _list_x11_displays()
-        if displays:
-            return displays
-    return [_primary_display()]
+        displays = list_x11_displays()
+    else:
+        displays = []
+    return displays or [_primary_display()]
 
 
 def primary_display() -> DisplayInfo:
+    """选择主显示器.
+
+    Returns:
+        系统标记的主屏，未标记时选择首台显示器。
+
+    """
     displays = list_displays()
-    for display in displays:
-        if display.primary:
-            return display
-    return displays[0]
+    return next((display for display in displays if display.primary), displays[0])
 
 
 def _primary_display() -> DisplayInfo:
@@ -72,58 +91,68 @@ def _primary_display() -> DisplayInfo:
         except (OSError, AttributeError):
             scale = 1.0
     return DisplayInfo(
-        index=0, name="primary", x=0, y=0, width=width, height=height, primary=True, scale=scale
+        index=0,
+        name="primary",
+        x=0,
+        y=0,
+        width=width,
+        height=height,
+        primary=True,
+        scale=scale,
     )
 
 
 def _list_windows_displays() -> list[DisplayInfo]:  # pragma: no cover - 平台相关
-    class RECT(ctypes.Structure):
-        _fields_ = [
-            ("left", ctypes.c_long),
-            ("top", ctypes.c_long),
-            ("right", ctypes.c_long),
-            ("bottom", ctypes.c_long),
-        ]
+    class MonitorInfo(ctypes.Structure):
+        size: int
+        bounds: wintypes.RECT
+        work: wintypes.RECT
+        flags: int
+        name: str
 
-    class MONITORINFOEXW(ctypes.Structure):
         _fields_ = [
-            ("cbSize", ctypes.c_ulong),
-            ("rcMonitor", RECT),
-            ("rcWork", RECT),
-            ("dwFlags", ctypes.c_ulong),
-            ("szDevice", ctypes.c_wchar * 32),
+            ("size", wintypes.DWORD),
+            ("bounds", wintypes.RECT),
+            ("work", wintypes.RECT),
+            ("flags", wintypes.DWORD),
+            ("name", wintypes.WCHAR * 32),
         ]
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     monitors: list[DisplayInfo] = []
     monitor_callback = ctypes.WINFUNCTYPE(
-        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(RECT), ctypes.c_double
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.RECT),
+        ctypes.c_ssize_t,
     )
 
-    def callback(hmonitor, hdc, rect, data):
-        info = MONITORINFOEXW()
-        info.cbSize = ctypes.sizeof(MONITORINFOEXW)
+    user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(MonitorInfo)]
+    user32.GetMonitorInfoW.restype = ctypes.c_int
+    user32.EnumDisplayMonitors.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.RECT),
+        monitor_callback,
+        ctypes.c_ssize_t,
+    ]
+    user32.EnumDisplayMonitors.restype = ctypes.c_int
+
+    def callback(hmonitor: int, _hdc: int | None, _rect: object, _data: int) -> int:
+        info = MonitorInfo()
+        info.size = ctypes.sizeof(MonitorInfo)
         if user32.GetMonitorInfoW(hmonitor, ctypes.byref(info)):
-            width = info.rcMonitor.right - info.rcMonitor.left
-            height = info.rcMonitor.bottom - info.rcMonitor.top
-            try:
-                shcore = ctypes.WinDLL("shcore")
-                shcore.GetDpiForMonitor(
-                    hmonitor, 0, ctypes.byref(ctypes.c_uint()), ctypes.byref(ctypes.c_uint())
-                )
-            except (OSError, AttributeError):
-                pass
+            bounds = info.bounds
             monitors.append(
                 DisplayInfo(
                     index=len(monitors),
-                    name=info.szDevice or f"monitor{len(monitors)}",
-                    x=info.rcMonitor.left,
-                    y=info.rcMonitor.top,
-                    width=width,
-                    height=height,
-                    # MONITORINFOF_PRIMARY = 0x1
-                    primary=bool(info.dwFlags & 0x1),
-                )
+                    name=info.name or f"monitor{len(monitors)}",
+                    x=bounds.left,
+                    y=bounds.top,
+                    width=bounds.right - bounds.left,
+                    height=bounds.bottom - bounds.top,
+                    primary=bool(info.flags & 0x1),
+                ),
             )
         return 1
 
@@ -133,24 +162,18 @@ def _list_windows_displays() -> list[DisplayInfo]:  # pragma: no cover - 平台�
         logger.debug("EnumDisplayMonitors 失败", exc_info=True)
         return []
 
-    if not monitors:
-        return []
-    if not any(monitor.primary for monitor in monitors):
-        monitors[0] = DisplayInfo(
-            index=monitors[0].index,
-            name=monitors[0].name,
-            x=monitors[0].x,
-            y=monitors[0].y,
-            width=monitors[0].width,
-            height=monitors[0].height,
-            primary=True,
-            scale=monitors[0].scale,
-        )
+    if monitors and not any(monitor.primary for monitor in monitors):
+        monitors[0] = replace(monitors[0], primary=True)
     return monitors
 
 
 def virtual_desktop_region() -> tuple[int, int, int, int]:
-    """全部显示器拼成的虚拟桌面区域（多屏采集用）。"""
+    """计算多屏采集区域.
+
+    Returns:
+        包含所有显示器的最小矩形，按左、上、宽、高表示。
+
+    """
     displays = list_displays()
     left = min(display.x for display in displays)
     top = min(display.y for display in displays)
@@ -159,113 +182,74 @@ def virtual_desktop_region() -> tuple[int, int, int, int]:
     return (left, top, right - left, bottom - top)
 
 
-def _list_x11_displays() -> list[DisplayInfo]:  # pragma: no cover - requires X11
-    """Enumerate connected X11 outputs; fall back to the X screen dimensions."""
-    import os
-    import re
-    import shutil
-    import subprocess
+def list_x11_displays() -> list[DisplayInfo]:  # pragma: no cover - requires X11
+    """Enumerate connected outputs on the native X11 desktop.
 
-    if not os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+    Returns:
+        Active monitors, primary first, or the screen size if xrandr is unavailable.
+
+    """
+    display = os.environ.get("DISPLAY")
+    if not display or os.environ.get("WAYLAND_DISPLAY"):
         return []
-    xrandr = shutil.which("xrandr")
-    if xrandr:
-        try:
-            result = subprocess.run(
-                [xrandr, "--query"], capture_output=True, text=True, timeout=3, check=False
-            )
-            outputs = []
-            pattern = re.compile(r"^([^ ]+) connected(?: primary)? (\d+)x(\d+)([+-]\d+)([+-]\d+)")
-            for line in result.stdout.splitlines():
-                match = pattern.match(line)
-                if match:
-                    name, width, height, x, y = match.groups()
-                    outputs.append((name, int(width), int(height), int(x), int(y)))
-            if outputs:
-                primary = next(
-                    (
-                        line.split()[0]
-                        for line in result.stdout.splitlines()
-                        if " connected primary " in line
-                    ),
-                    outputs[0][0],
-                )
-                outputs.sort(key=lambda item: item[0] != primary)
-                return [
-                    DisplayInfo(
-                        index=i,
-                        name=name,
-                        x=x,
-                        y=y,
-                        width=width,
-                        height=height,
-                        primary=name == primary,
-                    )
-                    for i, (name, width, height, x, y) in enumerate(outputs)
-                ]
-        except (OSError, subprocess.SubprocessError):
-            logger.debug("xrandr 显示器枚举失败", exc_info=True)
-    # Use Xlib directly when xrandr is not installed so the primary display size
-    # does not silently fall back to the historical 1920x1080 placeholder.
+    outputs = _xrandr_outputs(query_device("xrandr", "--query", timeout=3))
+    if outputs:
+        return outputs
     try:
-        import ctypes
-        import ctypes.util
-
-        library = ctypes.util.find_library("X11")
-        if library:
-            x11 = ctypes.CDLL(library)
-            x11.XOpenDisplay.restype = ctypes.c_void_p
-            x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-            x11.XDisplayWidth.argtypes = [ctypes.c_void_p, ctypes.c_int]
-            x11.XDisplayWidth.restype = ctypes.c_int
-            x11.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
-            x11.XDisplayHeight.restype = ctypes.c_int
-            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-            display = x11.XOpenDisplay(os.environ["DISPLAY"].encode())
-            if display:
-                try:
-                    width = int(x11.XDisplayWidth(display, 0))
-                    height = int(x11.XDisplayHeight(display, 0))
-                    if width > 0 and height > 0:
-                        return [
-                            DisplayInfo(
-                                index=0,
-                                name="X11 screen",
-                                x=0,
-                                y=0,
-                                width=width,
-                                height=height,
-                                primary=True,
-                            )
-                        ]
-                finally:
-                    x11.XCloseDisplay(display)
+        size = _xlib_size(display)
     except (OSError, AttributeError):
         logger.debug("Xlib 屏幕尺寸探测失败", exc_info=True)
-    xdpyinfo = shutil.which("xdpyinfo")
-    if xdpyinfo:
-        try:
-            result = subprocess.run(
-                [xdpyinfo, "-display", os.environ["DISPLAY"]],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                check=False,
-            )
-            match = re.search(r"dimensions:\s+(\d+)x(\d+)", result.stdout)
-            if match:
-                width, height = map(int, match.groups())
-                return [
-                    DisplayInfo(
-                        index=0,
-                        name="X11 screen",
-                        x=0,
-                        y=0,
-                        width=width,
-                        height=height,
-                        primary=True,
-                    )
-                ]
-        except (OSError, subprocess.SubprocessError):
-            logger.debug("xdpyinfo 屏幕尺寸探测失败", exc_info=True)
-    return []
+        size = None
+    if size is None:
+        output = query_device("xdpyinfo", "-display", display, timeout=3)
+        dimensions = re.search(r"dimensions:\s+(\d+)x(\d+)", output)
+        if not dimensions:
+            return []
+        size = int(dimensions[1]), int(dimensions[2])
+    width, height = size
+    return [DisplayInfo(0, "X11 screen", 0, 0, width, height, primary=True)]
+
+
+def _xrandr_outputs(output: str) -> list[DisplayInfo]:
+    pattern = r"^(\S+) connected( primary)? (\d+)x(\d+)([+-]\d+)([+-]\d+)"
+    matches = sorted(re.finditer(pattern, output, re.MULTILINE), key=lambda item: not item[2])
+    return [
+        DisplayInfo(
+            index=index,
+            name=match[1],
+            x=int(match[5]),
+            y=int(match[6]),
+            width=int(match[3]),
+            height=int(match[4]),
+            primary=index == 0,
+        )
+        for index, match in enumerate(matches)
+    ]
+
+
+def _xlib_size(display: str) -> tuple[int, int] | None:
+    library = ctypes.util.find_library("X11")
+    if not library:
+        return None
+    x11 = ctypes.CDLL(library)
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XDisplayWidth.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XDisplayWidth.restype = ctypes.c_int
+    x11.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XDisplayHeight.restype = ctypes.c_int
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    handle = x11.XOpenDisplay(display.encode())
+    if not handle:
+        return None
+    try:
+        width = int(x11.XDisplayWidth(handle, 0))
+        height = int(x11.XDisplayHeight(handle, 0))
+    finally:
+        x11.XCloseDisplay(handle)
+    return (width, height) if width > 0 and height > 0 else None
+
+
+def _list_x11_displays() -> list[DisplayInfo]:  # pragma: no cover - requires X11
+    """Backward-compatible alias for X11 display enumeration."""
+    return list_x11_displays()

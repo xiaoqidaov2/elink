@@ -44,11 +44,14 @@ class AudioTrackPlayback:
 
         channel_mask = CHANNEL_OUT_STEREO if self.channels >= 2 else CHANNEL_OUT_MONO
         min_buffer = audio_track_cls.getMinBufferSize(
-            self.sample_rate, channel_mask, ENCODING_PCM_16BIT
+            self.sample_rate,
+            channel_mask,
+            ENCODING_PCM_16BIT,
         )
         if min_buffer <= 0:
             raise AudioPlaybackError(
-                "AudioTrack.getMinBufferSize 返回非法值", detail=str(min_buffer)
+                "AudioTrack.getMinBufferSize 返回非法值",
+                detail=str(min_buffer),
             )
 
         attributes = audio_attributes.Builder().setUsage(1).build()  # USAGE_MEDIA
@@ -60,7 +63,7 @@ class AudioTrackPlayback:
             .setEncoding(ENCODING_PCM_16BIT)
             .setSampleRate(self.sample_rate)
             .setChannelMask(channel_mask)
-            .build()
+            .build(),
         )
         builder.setBufferSizeInBytes(min_buffer * 2)
         builder.setTransferMode(1)  # MODE_STREAM
@@ -88,9 +91,9 @@ class AudioTrackPlayback:
         if written < 0:
             raise AudioPlaybackError("AudioTrack.write 失败", detail=str(written))
 
-    def __enter__(self) -> "AudioTrackPlayback":
+    def __enter__(self) -> AudioTrackPlayback:
         self.open()
         return self
 
-    def __exit__(self, *exc_info) -> None:
+    def __exit__(self, *_exc_info) -> None:
         self.close()

@@ -1,4 +1,5 @@
-"""回声消除（NLMS 自适应滤波）。
+# Copyright (c) 2026 Elink contributors
+"""回声消除（NLMS 自适应滤波）.
 
 原理：把「扬声器参考信号」当作输入，把「麦克风信号」当作期望信号，用 NLMS
 估计房间的冲激响应，再从麦克风信号里减掉它的预测值，剩下的就是近端语音。
@@ -13,13 +14,17 @@
 
 from __future__ import annotations
 
-import array
-import sys
+from typing import TYPE_CHECKING
 
-from backend.media.frame import Frame
+from backend.media.audio.filter.pcm import frame_samples, little_endian
+
+if TYPE_CHECKING:
+    from backend.media.frame import Frame
 
 
 class EchoCanceller:
+    """按声道独立更新扬声器参考信号的回声模型."""
+
     name = "aec"
 
     def __init__(
@@ -28,82 +33,73 @@ class EchoCanceller:
         step_size: float = 0.3,
         channels: int = 1,
     ) -> None:
+        """配置滤波器抽头数、步长和参与自适应的声道数.
+
+        Raises:
+            ValueError: 滤波器长度不是正数。
+
+        """
         if filter_length <= 0:
-            raise ValueError("filter_length 必须大于 0")
+            message = "filter_length 必须大于 0"
+            raise ValueError(message)
         self.filter_length = filter_length
         self.step_size = step_size
         self.channels = max(1, channels)
-        self._weights = [[0.0] * filter_length for _ in range(self.channels)]
-        self._history = [[0.0] * filter_length for _ in range(self.channels)]
+        self.reset()
 
     def process(self, near_end: Frame, far_end: Frame | None = None) -> Frame:
-        """``near_end`` 是麦克风信号，``far_end`` 是远端播放参考。
+        """用远端播放参考消除麦克风信号中的回声.
 
-        ``far_end`` 为空时退化为「降噪前的直通」，用于参考信号缺失的场景。
+        Returns:
+            保留未参与自适应的声道；没有参考信号时返回原帧。
+
         """
         if far_end is None:
             return near_end
 
-        near = self._to_float(near_end)
-        far = self._to_float(far_end)
-        channels = min(self.channels, near_end.channels or 1, far_end.channels or 1)
-        frames = min(len(near), len(far)) // max(1, near_end.channels or 1)
+        near = frame_samples(near_end, "EchoCanceller")
+        far = frame_samples(far_end, "EchoCanceller")
+        near_channels = near_end.channels or 1
+        far_channels = far_end.channels or 1
+        channels = min(self.channels, near_channels, far_channels)
+        frames = min(len(near), len(far)) // max(1, near_channels)
         if frames == 0:
             return near_end
 
-        near_channels = near_end.channels or 1
-        far_channels = far_end.channels or 1
-        out = array.array("h", [0]) * (frames * near_channels)
+        # 在独立的近端副本上修改参与自适应的声道，保留原交错顺序。
+        del near[frames * near_channels :]
 
         for channel in range(channels):
             weights = self._weights[channel]
             history = self._history[channel]
 
             for index in range(frames):
-                reference = far[index * far_channels + min(channel, far_channels - 1)]
+                reference = far[index * far_channels + channel]
                 history.insert(0, reference)
                 history.pop()
 
-                predicted = 0.0
+                predicted = energy = 0.0
                 for tap in range(self.filter_length):
-                    predicted += weights[tap] * history[tap]
+                    sample = history[tap]
+                    predicted += weights[tap] * sample
+                    energy += sample * sample
 
-                desired = near[index * near_channels + min(channel, near_channels - 1)]
-                error = desired - predicted
-
-                # NLMS：按参考能量归一化步长
-                energy = 0.0
+                position = index * near_channels + channel
+                error = near[position] - predicted
+                # NLMS：按参考能量归一化步长。
+                adjustment = self.step_size / (energy + 1e-6) * error
                 for tap in range(self.filter_length):
-                    energy += history[tap] * history[tap]
-                norm = self.step_size / (energy + 1e-6)
+                    weights[tap] += adjustment * history[tap]
 
-                for tap in range(self.filter_length):
-                    weights[tap] += norm * error * history[tap]
+                near[position] = max(-32768, min(32767, int(error)))
 
-                out[index * near_channels + channel] = max(-32768, min(32767, int(error)))
-
-        for index in range(frames * near_channels):
-            if index % near_channels >= channels:
-                # 未参与自适应的声道（比如超低音）原样保留
-                out[index] = near[index]
-
-        if sys.byteorder == "big":
-            out.byteswap()
-        return near_end.with_data(out.tobytes())
+        return near_end.with_data(little_endian(near))
 
     def reset(self) -> None:
+        """清除各声道的权重和参考历史."""
         self._weights = [[0.0] * self.filter_length for _ in range(self.channels)]
         self._history = [[0.0] * self.filter_length for _ in range(self.channels)]
 
     def close(self) -> None:
+        """丢弃当前回声模型."""
         self.reset()
-
-    @staticmethod
-    def _to_float(frame: Frame) -> array.array:
-        if (frame.sample_format or "s16") != "s16":
-            raise ValueError("EchoCanceller 当前只支持 s16 采样格式")
-        samples = array.array("h")
-        samples.frombytes(bytes(frame.data))
-        if sys.byteorder == "big":
-            samples.byteswap()
-        return samples

@@ -1,1 +1,2 @@
-"elink 包：backend/media/audio/playback/windows（显式包，便于打包工具与 IDE 识别）。"
+# Copyright (c) 2026 Elink contributors
+"""Windows 低延迟音频播放."""

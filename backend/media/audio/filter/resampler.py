@@ -1,87 +1,88 @@
-"""重采样（线性插值）。
+# Copyright (c) 2026 Elink contributors
+"""逐帧线性插值重采样.
 
 线性插值不是高保真重采样（无抗混叠滤波），但延迟为 0、实现可预测，适合实时
 语音/桌面音频。高保真场景应改用 ffmpeg 的 ``aresample``（本类保留为轻量路径）。
 
-跨帧连续性：保存上一帧最后一个样本，避免帧边界出现相位跳变。
+每帧独立插值；不跨帧保留相位。
 """
 
 from __future__ import annotations
 
 import array
-import sys
+from typing import TYPE_CHECKING
 
-from backend.media.frame import Frame
+from backend.media.audio.filter.pcm import frame_samples, little_endian
+
+if TYPE_CHECKING:
+    from backend.media.frame import Frame
 
 
 class Resampler:
+    """按目标采样率独立重采样每帧，扩展声道时重复末声道."""
+
     name = "resampler"
 
     def __init__(self, target_rate: int, channels: int | None = None) -> None:
+        """指定输出采样率以及可选的声道数.
+
+        Raises:
+            ValueError: 采样率不是正数。
+
+        """
         if target_rate <= 0:
-            raise ValueError("目标采样率必须大于 0")
+            message = "目标采样率必须大于 0"
+            raise ValueError(message)
         self.target_rate = target_rate
         self.channels = channels
-        self._last_sample: list[float] = []
-        self._phase = 0.0
 
     def process(self, frame: Frame) -> Frame:
+        """对相邻采样点插值，末尾不足时使用最后一个采样点.
+
+        Returns:
+            按目标采样率和声道排列的帧；没有完整采样时返回原帧。
+
+        """
         source_rate = frame.sample_rate or 48_000
-        channels = self.channels or frame.channels or 1
+        source_channels = frame.channels or 1
+        channels = self.channels or source_channels
         if source_rate == self.target_rate and channels == frame.channels:
             return frame
-        if (frame.sample_format or "s16") != "s16":
-            raise ValueError("Resampler 当前只支持 s16 采样格式")
-
-        samples = array.array("h")
-        samples.frombytes(bytes(frame.data))
-        if sys.byteorder == "big":
-            samples.byteswap()
-
-        source_frames = len(samples) // max(1, frame.channels or 1)
+        samples = frame_samples(frame, "Resampler")
+        source_frames = len(samples) // max(1, source_channels)
         if source_frames == 0:
             return frame
 
         ratio = self.target_rate / source_rate
-        out_frames = max(1, int(source_frames * ratio))
-
-        if not self._last_sample:
-            self._last_sample = [0.0] * channels
-
-        out = array.array("h", [0]) * (out_frames * channels)
-        source_channels = frame.channels or 1
-
-        for out_index in range(out_frames):
-            position = out_index / ratio
-            left_index = int(position)
-            frac = position - left_index
-            right_index = min(left_index + 1, source_frames - 1)
-
-            for channel in range(channels):
-                source_channel = min(channel, source_channels - 1)
-                left_value = (
-                    self._last_sample[channel]
-                    if left_index < 0
-                    else samples[left_index * source_channels + source_channel]
-                )
-                right_value = samples[right_index * source_channels + source_channel]
-                value = left_value + (right_value - left_value) * frac
-                out[out_index * channels + channel] = max(-32768, min(32767, int(value)))
-
-        self._last_sample = [
-            float(samples[(source_frames - 1) * source_channels + min(c, source_channels - 1)])
-            for c in range(channels)
-        ]
-
-        if sys.byteorder == "big":
-            out.byteswap()
-
+        out, out_frames = _interpolate(samples, source_channels, source_frames, channels, ratio)
         return frame.with_data(
-            out.tobytes(),
+            out,
             sample_rate=self.target_rate,
             channels=channels,
             samples=out_frames,
         )
 
-    def close(self) -> None:
-        self._last_sample = []
+
+def _interpolate(
+    samples: array.array[int],
+    source_channels: int,
+    source_frames: int,
+    channels: int,
+    ratio: float,
+) -> tuple[bytes, int]:
+    count = max(1, int(source_frames * ratio))
+    out = array.array("h", [0]) * (count * channels)
+    last = (source_frames - 1) * source_channels
+    for index in range(count):
+        position = index / ratio
+        left = int(position)
+        position -= left
+        left *= source_channels
+        right = min(left + source_channels, last)
+        target = index * channels
+        for channel in range(channels):
+            offset = min(channel, source_channels - 1)
+            value = samples[left + offset]
+            # 两个 s16 样本的线性插值仍在 s16 范围内。
+            out[target + channel] = int(value + (samples[right + offset] - value) * position)
+    return little_endian(out), count

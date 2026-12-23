@@ -50,7 +50,7 @@ class MediaProjectionCapture:
         if projection is None:
             raise PermissionDeniedError(
                 "缺少 MediaProjection 授权：需先由 Activity 通过 "
-                "MediaProjectionManager.createScreenCaptureIntent() 申请并回调传入"
+                "MediaProjectionManager.createScreenCaptureIntent() 申请并回调传入",
             )
         self.projection = projection
         self.width = width
@@ -148,11 +148,11 @@ class MediaProjectionCapture:
             domain=FrameDomain.CPU,
         )
 
-    def __enter__(self) -> "MediaProjectionCapture":
+    def __enter__(self) -> MediaProjectionCapture:
         self.open()
         return self
 
-    def __exit__(self, *exc_info) -> None:
+    def __exit__(self, *_exc_info) -> None:
         self.close()
 
 

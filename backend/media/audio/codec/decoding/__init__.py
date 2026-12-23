@@ -1,1 +1,2 @@
-"elink 包：backend/media/audio/codec/decoding（显式包，便于打包工具与 IDE 识别）。"
+# Copyright (c) 2026 Elink contributors
+"""将音频码流解码为 PCM."""

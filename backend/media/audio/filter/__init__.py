@@ -1,1 +1,2 @@
-"elink 包：backend/media/audio/filter（显式包，便于打包工具与 IDE 识别）。"
+# Copyright (c) 2026 Elink contributors
+"""交错 PCM 的声道、格式、采样率和电平转换."""

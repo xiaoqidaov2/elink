@@ -1,4 +1,5 @@
-"""Opus 解码（Ogg/Opus -> PCM s16le）。
+# Copyright (c) 2026 Elink contributors
+"""Opus 解码（Ogg/Opus -> PCM s16le）.
 
 Opus 每包固定 960 采样（20ms@48kHz），因此按 960 采样切帧即可。
 注意输入必须是 Ogg 封装；裸 Opus 流（``-f opus`` 之外）缺少 TOC 之外的
@@ -12,6 +13,8 @@ from backend.media.stream import CodecId
 
 
 class OpusDecoder(FfmpegAudioDecoderBase):
+    """按每声道 960 个采样输出 Opus 解码帧."""
+
     name = "opus"
     codec = CodecId.OPUS.value
 
